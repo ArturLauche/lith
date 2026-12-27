@@ -816,6 +816,7 @@ fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Resu
     let mut progress = Instant::now();
     let mut stop_deadline = None;
     while !remaining.is_empty() {
+        let now = Instant::now();
         if stop.load(Ordering::Relaxed) {
             if remaining.len() == bytes.len() {
                 return Err(io::Error::new(
@@ -823,7 +824,6 @@ fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Resu
                     "recording stopped",
                 ));
             }
-            let now = Instant::now();
             if now >= *stop_deadline.get_or_insert(now + Duration::from_millis(500)) {
                 let _ = process.kill();
                 return Err(io::Error::new(
@@ -831,6 +831,13 @@ fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Resu
                     "recording stopped during an FFmpeg write",
                 ));
             }
+        }
+        let progress_deadline = progress + Duration::from_secs(5);
+        if now >= progress_deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "FFmpeg stopped accepting frames",
+            ));
         }
         match stdin.write(remaining) {
             Ok(0) => {
@@ -844,14 +851,32 @@ fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Resu
                 progress = Instant::now();
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if progress.elapsed() > Duration::from_secs(5) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "FFmpeg stopped accepting frames",
-                    ));
+                let deadline =
+                    stop_deadline.map_or(progress_deadline, |stop| stop.min(progress_deadline));
+                let timeout = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, 5) as libc::c_int;
+                let mut pipe = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut pipe, 1, timeout) } < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
                 }
-                std::thread::sleep(Duration::from_millis(5))
+                if pipe.revents & libc::POLLNVAL != 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EBADF));
+                }
+                if pipe.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EPIPE));
+                }
             }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
@@ -1154,6 +1179,7 @@ fn writer(
     let mut child: Option<RecordingProcess> = None;
     let mut format: Option<Format> = None;
     let mut start: Option<Instant> = None;
+    let mut encoder_ready = Instant::now();
     let mut written = 0u64;
     let mut last_frame: Option<Arc<Vec<u8>>> = None;
     let segment_count = settings.duration.div_ceil(SEGMENT_SECONDS) as usize;
@@ -1242,6 +1268,7 @@ fn writer(
                         #[cfg(windows)]
                         windows_microphone.as_ref(),
                     )?));
+                    encoder_ready = Instant::now();
                     #[cfg(test)]
                     {
                         report.lock().unwrap().encoder_pid = child.as_ref().map(|p| p.child.0.id());
@@ -1253,23 +1280,26 @@ fn writer(
                 let Some(process) = child.as_mut() else {
                     continue;
                 };
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let began = *start.get_or_insert_with(|| time.max(encoder_ready));
                 #[cfg(windows)]
                 if let Some(input) = windows_audio.as_mut() {
-                    input.start(time);
+                    input.start(began);
                 }
                 #[cfg(windows)]
                 if let Some(input) = windows_microphone.as_mut() {
-                    input.start(time);
+                    input.start(began);
                 }
                 #[cfg(unix)]
                 if let Some(input) = linux_microphone.as_mut() {
-                    input.start(time);
+                    input.start(began);
                 }
                 #[cfg(target_os = "linux")]
                 if let Some((_, input, _)) = selected_app_audio.as_mut() {
-                    input.start(time);
+                    input.start(began);
                 }
-                let began = *start.get_or_insert(time);
                 let target = (time.saturating_duration_since(began).as_secs_f64()
                     * settings.fps as f64)
                     .floor() as u64;
@@ -1647,6 +1677,42 @@ impl Drop for ClipSnapshot {
     }
 }
 
+const TS_PACKET: usize = 188;
+
+fn run_export_tool(command: &mut tokio::process::Command) -> io::Result<String> {
+    let output = crate::platform::media_output(command, Duration::from_secs(60))?;
+    // Concat can log an unreadable segment at error level and still exit successfully.
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(io::Error::other("FFmpeg clip export failed"));
+    }
+    String::from_utf8(output.stdout).map_err(io::Error::other)
+}
+
+/// Per-stream codec type and packet count, without ffprobe's duplicate program listing.
+fn stream_packets(
+    command: &mut tokio::process::Command,
+    input: impl AsRef<std::ffi::OsStr>,
+) -> io::Result<String> {
+    let output = run_export_tool(
+        command
+            .args([
+                "-v",
+                "error",
+                "-count_packets",
+                "-show_entries",
+                "stream=codec_type,nb_read_packets",
+                "-of",
+                "flat",
+            ])
+            .arg(input),
+    )?;
+    Ok(output
+        .lines()
+        .filter(|line| line.starts_with("streams.stream."))
+        .map(|line| format!("{line}\n"))
+        .collect())
+}
+
 fn export_snapshot(
     snapshot: &Path,
     output_dir: &Path,
@@ -1656,6 +1722,8 @@ fn export_snapshot(
 ) -> io::Result<PathBuf> {
     let mut list = File::create(snapshot.join("concat.txt"))?;
     let mut count = 0;
+    let mut intact = true;
+    let mut sources = Vec::new();
     let mut files: Vec<_> = fs::read_dir(snapshot)?
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -1668,7 +1736,24 @@ fn export_snapshot(
         ));
     }
     for (file, duration) in files.into_iter().zip(durations) {
-        let name = file.file_name().unwrap().to_string_lossy();
+        let mut name = file.file_name().unwrap().to_string_lossy().into_owned();
+        sources.push(name.clone());
+        let size = fs::metadata(&file)?.len();
+        let mut valid = size > 0 && size.is_multiple_of(TS_PACKET as u64);
+        if valid && size < (TS_PACKET * 100) as u64 {
+            let mut bytes = fs::read(&file)?;
+            valid = bytes.chunks(TS_PACKET).all(|p| p[0] == 0x47);
+            // FFmpeg misprobes very short TS as MPEG-PS and concat then ends early with exit 0.
+            // Null packets on a private copy fix the probe; the segment may be a hard link.
+            if valid {
+                let mut null = [0xff; TS_PACKET];
+                null[..4].copy_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
+                bytes.extend(null.repeat(100));
+                name.push_str(".pad");
+                fs::write(snapshot.join(&name), bytes)?;
+            }
+        }
+        intact &= valid;
         writeln!(list, "file '{name}'\nduration {duration:.6}")?;
         count += 1;
     }
@@ -1679,6 +1764,12 @@ fn export_snapshot(
         ));
     }
     drop(list);
+    if !intact {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Corrupt replay segment",
+        ));
+    }
     let temp_dir = output_dir.join(format!(
         ".lith-export-{}-{}",
         std::process::id(),
@@ -1690,7 +1781,7 @@ fn export_snapshot(
     crate::platform::private_dir_builder().create(&temp_dir)?;
     let temp = temp_dir.join("clip.mp4");
     let result = (|| {
-        let mut command = Command::new("ffmpeg");
+        let mut command = tokio::process::Command::new("ffmpeg");
         command
             .args([
                 "-hide_banner",
@@ -1705,7 +1796,11 @@ fn export_snapshot(
                 "-i",
             ])
             .arg(snapshot.join("concat.txt"))
-            .args(["-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-n"]);
+            .args(["-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-n"])
+            // Short segments can overlap their neighbour. Clamp DTS only: setts defaults PTS
+            // to DTS, so video PTS is passed explicitly. Audio PTS equals DTS and moves with it.
+            .args(["-bsf:v", "setts=pts=PTS:dts=max(DTS\\,PREV_OUTDTS+1)"])
+            .args(["-bsf:a", "setts=ts=max(TS\\,PREV_OUTDTS+1)"]);
         for (index, title) in audio_tracks.iter().enumerate() {
             command.args([
                 format!("-metadata:s:a:{index}"),
@@ -1714,22 +1809,26 @@ fn export_snapshot(
                 if index == 0 { "default" } else { "0" }.into(),
             ]);
         }
-        let mut child = EncoderProcess(command.arg(&temp).spawn()?);
-        let began = Instant::now();
-        let status = loop {
-            if let Some(status) = child.0.try_wait()? {
-                break status;
-            }
-            if began.elapsed() > Duration::from_secs(60) {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "FFmpeg clip export timed out",
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        if !status.success() || !fs::metadata(&temp).is_ok_and(|m| m.len() > 0) {
-            return Err(io::Error::other("FFmpeg clip export failed"));
+        run_export_tool(command.arg(&temp))?;
+        // Concat can stop early and still succeed, so count packets independently of it.
+        let expected = stream_packets(
+            tokio::process::Command::new("ffprobe")
+                .current_dir(snapshot)
+                .args(["-f", "mpegts"]),
+            format!("concat:{}", sources.join("|")),
+        )?;
+        let staged = stream_packets(&mut tokio::process::Command::new("ffprobe"), &temp)?;
+        let audio = staged.matches("codec_type=\"audio\"").count();
+        let video = staged.contains("streams.stream.0.codec_type=\"video\"")
+            && staged
+                .lines()
+                .find_map(|line| line.strip_prefix("streams.stream.0.nb_read_packets="))
+                .and_then(|count| count.trim_matches('"').parse::<u64>().ok())
+                .is_some_and(|count| count > 0);
+        if !video || staged != expected || audio != audio_tracks.len() {
+            return Err(io::Error::other(
+                "Exported clip is incomplete; nothing was saved",
+            ));
         }
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1755,6 +1854,39 @@ fn export_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch_dir(label: &str) -> Cleanup {
+        let dir = std::env::temp_dir().join(format!(
+            "lith-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        Cleanup(dir)
+    }
+
+    fn assert_decodes(path: &Path) {
+        assert!(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-xerror", "-f", "mpegts", "-i"])
+                .arg(path)
+                .args(["-f", "null", "-"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn stalled_pipe_is_unblocked_on_stop() {
@@ -1775,6 +1907,87 @@ mod tests {
         drop(input.sender);
         input.thread.join().unwrap();
         assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_frame_reports_closed_encoder_pipe() {
+        let mut child = Command::new("true").stdin(Stdio::piped()).spawn().unwrap();
+        // `wait` closes a piped stdin, so hold it aside to reach the broken pipe itself.
+        let stdin = child.stdin.take();
+        assert!(child.wait().unwrap().success());
+        child.stdin = stdin;
+        let stop = AtomicBool::new(false);
+        let error = write_frame(&mut child, &[1; 1024 * 1024], &stop).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[cfg(unix)]
+    fn stalled_encoder() -> EncoderProcess {
+        EncoderProcess(
+            Command::new("sleep")
+                .arg("30")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_frame_skips_a_frame_when_already_stopped() {
+        let mut child = stalled_encoder();
+        let stop = AtomicBool::new(true);
+        let error = write_frame(&mut child.0, &[1; 1024 * 1024], &stop).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(child.0.try_wait().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_frame_cancels_a_blocked_write() {
+        let mut child = stalled_encoder();
+        let stop = AtomicBool::new(false);
+        let began = Instant::now();
+        let error = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                stop.store(true, Ordering::Relaxed);
+            });
+            write_frame(&mut child.0, &[1; 1024 * 1024], &stop).unwrap_err()
+        });
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(!child.0.wait().unwrap().success());
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_frame_reports_encoder_exit_during_a_blocked_write() {
+        let mut child = EncoderProcess(
+            Command::new("sleep")
+                .arg("0.2")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stop = AtomicBool::new(false);
+        let began = Instant::now();
+        let error = write_frame(&mut child.0, &[1; 1024 * 1024], &stop).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_frame_times_out_without_progress() {
+        let mut child = stalled_encoder();
+        let stop = AtomicBool::new(false);
+        let began = Instant::now();
+        let error = write_frame(&mut child.0, &[1; 1024 * 1024], &stop).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(began.elapsed() >= Duration::from_secs(5));
+        assert!(began.elapsed() < Duration::from_secs(7));
     }
 
     #[cfg(unix)]
@@ -1867,12 +2080,6 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&root).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
         let _cleanup = Cleanup(root.clone());
         let output = root.join("clips");
         let buffer = root.join("synthetic-buffer");
@@ -1971,6 +2178,157 @@ mod tests {
             dropped.load(Ordering::Relaxed),
             report.bytes
         );
+    }
+
+    #[test]
+    fn stale_static_first_frame_completes_a_segment_without_backlog() {
+        let buffer = scratch_dir("stale-frame");
+        let settings = Settings {
+            output: buffer.0.join("clips"),
+            duration: 8,
+            fps: 30,
+            encoder: "Software".into(),
+            audio: false,
+            ..Settings::default()
+        };
+        let mut recorder =
+            FfmpegRecorder::start_in(settings, buffer.0.clone(), |sender, stop, _, _, _| {
+                sender
+                    .try_send(FrameMessage::Format(Format {
+                        width: 320,
+                        height: 180,
+                        pixel: "bgra",
+                    }))
+                    .map_err(io::Error::other)?;
+                let stale = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+                sender
+                    .try_send(FrameMessage::Frame(stale, vec![7; 320 * 180 * 4]))
+                    .map_err(io::Error::other)?;
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(())
+            });
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while recorder.report().available_seconds < 1.8 {
+            assert_eq!(recorder.error.lock().unwrap().clone(), None);
+            assert!(Instant::now() < deadline, "no completed segment");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(recorder.active.load(Ordering::Relaxed));
+        recorder.halt();
+        assert_eq!(recorder.error.lock().unwrap().clone(), None);
+        let segments = completed_segments(&buffer.0, recorder.segment_count()).unwrap();
+        assert_decodes(&segments.last().unwrap().0);
+    }
+
+    #[test]
+    #[ignore = "60 s real-time libx264 qualification"]
+    fn sustains_1080p60_software_recording_for_60_seconds() {
+        use std::sync::atomic::AtomicU32;
+
+        const WIDTH: usize = 1920;
+        const HEIGHT: usize = 1080;
+        const SCROLL: usize = 120;
+
+        let buffer = scratch_dir("1080p60");
+        let settings = Settings {
+            output: buffer.0.join("clips"),
+            duration: 70,
+            fps: 60,
+            bitrate: 8000,
+            encoder: "Software".into(),
+            audio: false,
+            ..Settings::default()
+        };
+        let sent = Arc::new(AtomicU32::new(0));
+        let dropped = Arc::new(AtomicU32::new(0));
+        let mut recorder = {
+            let sent = sent.clone();
+            let dropped = dropped.clone();
+            FfmpegRecorder::start_in(
+                settings,
+                buffer.0.clone(),
+                move |sender, stop, _, fps, queued| {
+                    sender
+                        .try_send(FrameMessage::Format(Format {
+                            width: WIDTH as u32,
+                            height: HEIGHT as u32,
+                            pixel: "bgra",
+                        }))
+                        .map_err(io::Error::other)?;
+                    // A scrolling window over one texture moves every pixel without per-frame drawing.
+                    let texture: Vec<u8> = (0..WIDTH * (HEIGHT + SCROLL) * 4)
+                        .map(|i| {
+                            let (x, y) = (i / 4 % WIDTH, i / 4 / WIDTH);
+                            ((x ^ y) + i % 4 * 64) as u8
+                        })
+                        .collect();
+                    let origin = Instant::now();
+                    let mut index = 0u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        let time =
+                            origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
+                        std::thread::sleep(time.saturating_duration_since(Instant::now()));
+                        if queued.swap(true, Ordering::Relaxed) {
+                            dropped.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            let offset = index as usize % SCROLL * WIDTH * 4;
+                            let frame = texture[offset..offset + WIDTH * HEIGHT * 4].to_vec();
+                            if sender.try_send(FrameMessage::Frame(time, frame)).is_ok() {
+                                sent.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                queued.store(false, Ordering::Relaxed);
+                                dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        index += 1;
+                    }
+                    Ok(())
+                },
+            )
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !recorder.active.load(Ordering::Relaxed) {
+            assert_eq!(recorder.error.lock().unwrap().clone(), None);
+            assert!(Instant::now() < deadline, "recorder never became active");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let began = Instant::now();
+        let sent_before = sent.load(Ordering::Relaxed);
+        let dropped_before = dropped.load(Ordering::Relaxed);
+        let mut previous = 0.0;
+        for checkpoint in 1..=6 {
+            let until = began + Duration::from_secs(checkpoint * 10);
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+            let available = recorder.report().available_seconds;
+            eprintln!(
+                "{}s: {available:.3}s recorded, {} frames accepted, {} dropped",
+                checkpoint * 10,
+                sent.load(Ordering::Relaxed),
+                dropped.load(Ordering::Relaxed)
+            );
+            assert_eq!(recorder.error.lock().unwrap().clone(), None);
+            assert!(recorder.active.load(Ordering::Relaxed));
+            // Completed two-second segments lag the live clock.
+            assert!(available - previous >= 6.0, "recording clock stalled");
+            previous = available;
+        }
+        let accepted = sent.load(Ordering::Relaxed) - sent_before;
+        let drops = dropped.load(Ordering::Relaxed) - dropped_before;
+        recorder.halt();
+        assert_eq!(recorder.error.lock().unwrap().clone(), None);
+        assert_eq!(recorder.warning.lock().unwrap().clone(), None);
+        let available = recorder.report().available_seconds;
+        eprintln!(
+            "synthetic 1920x1080/60 FPS libx264: {available:.3}s recorded, {accepted} frames accepted, {drops} dropped while active"
+        );
+        assert!(available >= 58.0, "recording clock fell behind");
+        assert!(accepted >= 3564, "too few frames accepted");
+        assert!(drops * 100 <= accepted + drops, "over 1% queue drops");
+        let segments = completed_segments(&buffer.0, recorder.segment_count()).unwrap();
+        assert_decodes(&segments.last().unwrap().0);
     }
 
     #[test]
@@ -2384,6 +2742,76 @@ mod tests {
             fs::metadata(path).unwrap().len()
         );
         assert!(!copy_dir.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exports_two_frame_segments_without_truncating() {
+        let root = std::env::temp_dir().join(format!(
+            "lith-export-tail-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let output = root.join("output");
+        fs::create_dir_all(&output).unwrap();
+        for (name, frames, total, audio) in [
+            ("tail", &[120, 2][..], 122, true),
+            ("middle", &[120, 2, 120], 242, true),
+            ("tail-silent", &[120, 2], 122, false),
+            ("middle-silent", &[120, 2, 120], 242, false),
+        ] {
+            let tracks = vec!["Desktop audio".to_owned(); usize::from(audio)];
+            let wrong = vec!["Desktop audio".to_owned(); usize::from(!audio)];
+            let snapshot = root.join(name);
+            fs::create_dir(&snapshot).unwrap();
+            let mut durations = Vec::new();
+            for (index, count) in frames.iter().enumerate() {
+                let duration = f64::from(*count) / 60.0;
+                durations.push(duration);
+                let mut command = Command::new("ffmpeg");
+                command.args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    if audio {
+                        "testsrc2=s=320x180:r=60"
+                    } else {
+                        "color=s=16x16:r=60"
+                    },
+                ]);
+                if audio {
+                    command.args(["-f", "lavfi", "-i", "sine=sample_rate=48000", "-c:a", "aac"]);
+                }
+                let status = command
+                    .args(["-frames:v", &count.to_string(), "-t", &duration.to_string()])
+                    .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                    .arg(snapshot.join(format!("{index:09}.ts")))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            let path = export_snapshot(&snapshot, &output, name, &durations, &tracks).unwrap();
+            let decoded = run_export_tool(
+                tokio::process::Command::new("ffprobe")
+                    .args(["-v", "error", "-count_frames", "-select_streams", "v:0"])
+                    .args(["-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
+                    .arg(&path),
+            )
+            .unwrap();
+            assert_eq!(decoded.trim(), total.to_string(), "{name}");
+            assert!(export_snapshot(&snapshot, &output, "bad", &durations, &wrong).is_err());
+        }
+        let snapshot = root.join("tail-silent");
+        let mut null = [0xff; TS_PACKET];
+        null[..4].copy_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
+        fs::write(snapshot.join("000000001.ts"), null.repeat(100)).unwrap();
+        assert!(export_snapshot(&snapshot, &output, "null-tail", &[2.0, 2.0 / 60.0], &[]).is_err());
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 4);
         fs::remove_dir_all(root).unwrap();
     }
 
