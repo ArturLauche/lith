@@ -1,3 +1,4 @@
+use super::audio_timeline::MicrophoneMute;
 use super::audio_timeline::{Packet, Timeline};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
@@ -94,10 +95,15 @@ pub(super) struct AudioInput {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     errors: Receiver<String>,
+    mute: Option<Arc<MicrophoneMute>>,
 }
 
 impl AudioInput {
-    pub fn open(source: &str, microphone: bool) -> io::Result<Self> {
+    pub fn open(
+        source: &str,
+        microphone: bool,
+        mute: Option<Arc<MicrophoneMute>>,
+    ) -> io::Result<Self> {
         let host = cpal::default_host();
         let default_source = if microphone {
             DEFAULT_MICROPHONE
@@ -161,6 +167,7 @@ impl AudioInput {
         let (packets, input) = mpsc::sync_channel(QUEUE);
         let (send_error, errors) = mpsc::sync_channel(1);
         let stream_error = send_error.clone();
+        let capture_mute = if microphone { mute.clone() } else { None };
         let stream = device
             .build_input_stream_raw(
                 config,
@@ -180,6 +187,9 @@ impl AudioInput {
                                 sample.copy_within(..3, 1);
                                 sample[0] = 0;
                             }
+                        }
+                        if let Some(mute) = &capture_mute {
+                            mute.apply(&mut data_bytes);
                         }
                         let _ = packets.try_send(Packet {
                             time,
@@ -208,6 +218,7 @@ impl AudioInput {
         let (start, origin) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        let worker_mute = mute.clone();
         let worker = thread::spawn(move || {
             let Ok(origin) = origin.recv() else { return };
             let current = || {
@@ -228,7 +239,7 @@ impl AudioInput {
                 position: 0,
                 pending: VecDeque::new(),
             };
-            if let Err(error) = send_audio(pipe, &stopped, input, timeline, current)
+            if let Err(error) = send_audio(pipe, &stopped, input, timeline, current, worker_mute)
                 && !stopped.load(Ordering::Relaxed)
             {
                 let _ = send_error.try_send(error.to_string());
@@ -245,6 +256,7 @@ impl AudioInput {
             stop,
             worker: Some(worker),
             errors,
+            mute,
         })
     }
 
@@ -265,6 +277,9 @@ impl Drop for AudioInput {
         self.start.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+        if let Some(mute) = &self.mute {
+            mute.set_available(false);
         }
     }
 }
@@ -320,6 +335,7 @@ fn send_audio(
     input: Receiver<Packet>,
     mut timeline: Timeline,
     device_unchanged: impl Fn() -> bool,
+    mute: Option<Arc<MicrophoneMute>>,
 ) -> io::Result<()> {
     while !stop.load(Ordering::Relaxed) {
         if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), null_mut()) } != 0 {
@@ -358,6 +374,7 @@ fn send_audio(
             }
         }
         timeline.render(&mut block);
+        let applied_mute = mute.as_ref().map(|mute| mute.apply(&mut block));
         let mut bytes = block.as_slice();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !bytes.is_empty() && !stop.load(Ordering::Relaxed) {
@@ -366,6 +383,11 @@ fn send_audio(
                 0 => return Err(io::Error::other("FFmpeg stopped accepting Windows audio")),
                 count => bytes = &bytes[count..],
             }
+        }
+        if bytes.is_empty()
+            && let (Some(mute), Some(applied_mute)) = (&mute, applied_mute)
+        {
+            mute.acknowledge(applied_mute);
         }
     }
     Ok(())
@@ -404,6 +426,7 @@ mod tests {
                         pending: VecDeque::new(),
                     },
                     || true,
+                    None,
                 )
             });
             let mut command = tokio::process::Command::new("ffmpeg");
@@ -471,6 +494,7 @@ mod tests {
                         pending: VecDeque::new(),
                     },
                     || true,
+                    None,
                 )
             });
             let mut output = [0; 320];

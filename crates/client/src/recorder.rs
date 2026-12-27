@@ -1,9 +1,13 @@
 #[cfg(unix)]
 pub(crate) mod app_audio;
-#[cfg(any(windows, test))]
+#[cfg(target_os = "linux")]
+pub(crate) mod app_capture;
 mod audio_timeline;
+#[cfg(unix)]
+pub(crate) mod linux_audio;
 #[cfg(windows)]
 pub(crate) mod windows_audio;
+use audio_timeline::MicrophoneMute;
 #[cfg(test)]
 use shared::capture::packed_frame;
 use shared::capture::{Format, FrameMessage};
@@ -37,6 +41,10 @@ pub struct Settings {
     pub shortcut: String,
     pub audio: bool,
     pub audio_source: String,
+    #[cfg(target_os = "linux")]
+    pub linux_audio_mode: LinuxAudioMode,
+    #[cfg(target_os = "linux")]
+    pub selected_audio_applications: Vec<String>,
     pub microphone: MicrophoneSettings,
     pub audio_tracks: AudioTrackMode,
     pub filename_prefix: String,
@@ -49,6 +57,23 @@ pub enum AudioTrackMode {
     Mixed,
     Separate,
     MixedAndSeparate,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinuxAudioMode {
+    #[default]
+    Monitor,
+    SelectedApplications,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MicrophoneMuteStatus {
+    #[default]
+    Unavailable,
+    Pending(bool),
+    Confirmed(bool),
 }
 
 impl std::fmt::Display for AudioTrackMode {
@@ -160,6 +185,10 @@ impl Default for Settings {
             shortcut: "F9".into(),
             audio: true,
             audio_source: "@DEFAULT_MONITOR@".into(),
+            #[cfg(target_os = "linux")]
+            linux_audio_mode: LinuxAudioMode::Monitor,
+            #[cfg(target_os = "linux")]
+            selected_audio_applications: Vec::new(),
             microphone: MicrophoneSettings::default(),
             audio_tracks: AudioTrackMode::Mixed,
             filename_prefix: "lith".into(),
@@ -190,6 +219,7 @@ impl Settings {
             || self.width.is_some() != self.height.is_some()
             || self.output.as_os_str().is_empty()
             || (self.audio
+                && monitor_audio_mode(self)
                 && (self.audio_source.trim().is_empty() || self.audio_source.contains('\0')))
             || (self.microphone.enabled
                 && (self.microphone.source.trim().is_empty()
@@ -206,6 +236,18 @@ impl Settings {
             ));
         }
         Ok(())
+    }
+}
+
+fn monitor_audio_mode(settings: &Settings) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        settings.linux_audio_mode == LinuxAudioMode::Monitor
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = settings;
+        true
     }
 }
 
@@ -314,6 +356,8 @@ fn spawn_encoder(
     settings: &Settings,
     encoder_args: &[String],
     segment_start: u32,
+    #[cfg(target_os = "linux")] app_audio: Option<&linux_audio::PcmInput>,
+    #[cfg(unix)] microphone: Option<&linux_audio::AudioInput>,
     #[cfg(windows)] audio: Option<&windows_audio::AudioInput>,
     #[cfg(windows)] microphone: Option<&windows_audio::AudioInput>,
 ) -> io::Result<Child> {
@@ -338,7 +382,7 @@ fn spawn_encoder(
     #[cfg(windows)]
     let mut has_desktop_audio = false;
     #[cfg(unix)]
-    if settings.audio {
+    if settings.audio && monitor_audio_mode(settings) {
         command.args([
             "-thread_queue_size",
             "64",
@@ -349,16 +393,49 @@ fn spawn_encoder(
         ]);
         audio_indices.push(1);
     }
+    #[cfg(target_os = "linux")]
+    if settings.audio && settings.linux_audio_mode == LinuxAudioMode::SelectedApplications {
+        let input = app_audio.ok_or_else(|| {
+            io::Error::other("selected application audio has no isolated PCM input")
+        })?;
+        command
+            .args([
+                "-thread_queue_size",
+                "32",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "1",
+                "-f",
+                input.format,
+                "-ar",
+            ])
+            .arg(input.rate.to_string())
+            .args(["-ac"])
+            .arg(input.channels.to_string())
+            .arg("-i")
+            .arg(&input.path);
+        audio_indices.push(1);
+    }
     #[cfg(unix)]
-    if settings.microphone.enabled && !settings.microphone.muted {
-        command.args([
-            "-thread_queue_size",
-            "64",
-            "-f",
-            "pulse",
-            "-i",
-            &settings.microphone.source,
-        ]);
+    if let Some(microphone) = microphone {
+        command
+            .args([
+                "-thread_queue_size",
+                "32",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "1",
+                "-f",
+                microphone.format,
+                "-ar",
+                &microphone.rate.to_string(),
+                "-ac",
+                &microphone.channels.to_string(),
+                "-i",
+            ])
+            .arg(&microphone.path);
         let index = if settings.audio { 2 } else { 1 };
         audio_indices.push(index);
         microphone_index = Some(index);
@@ -511,26 +588,21 @@ fn audio_output_args(
     if mode != AudioTrackMode::Mixed {
         maps.extend(track_labels.iter().map(|(label, _)| format!("[{label}]")));
     }
+    let output_titles = audio_output_titles(
+        &track_labels
+            .iter()
+            .map(|(_, title)| *title)
+            .collect::<Vec<_>>(),
+        mode,
+    );
     let mut args = vec![
         "-map".into(),
         "0:v:0".into(),
         "-filter_complex".into(),
         filters.join(";"),
     ];
-    for (index, map) in maps.iter().enumerate() {
+    for (index, (map, title)) in maps.iter().zip(output_titles).enumerate() {
         args.extend(["-map".into(), map.clone()]);
-        let title = if mode == AudioTrackMode::Mixed && index == 0
-            || mode == AudioTrackMode::MixedAndSeparate && index == 0
-        {
-            "Mixed"
-        } else {
-            let track_index = if mode == AudioTrackMode::MixedAndSeparate {
-                index - 1
-            } else {
-                index
-            };
-            track_labels[track_index].1
-        };
         args.extend([
             format!("-metadata:s:a:{index}"),
             format!("title={title}"),
@@ -550,6 +622,17 @@ fn audio_output_args(
         "-shortest".into(),
     ]);
     args
+}
+
+fn audio_output_titles(inputs: &[&'static str], mode: AudioTrackMode) -> Vec<&'static str> {
+    let mut titles = Vec::new();
+    if mode != AudioTrackMode::Separate && !inputs.is_empty() {
+        titles.push("Mixed");
+    }
+    if mode != AudioTrackMode::Mixed {
+        titles.extend_from_slice(inputs);
+    }
+    titles
 }
 
 fn segment_time_delta(fps: u32) -> String {
@@ -893,27 +976,69 @@ fn writer(
     warning: Arc<Mutex<Option<String>>>,
     queued: Arc<AtomicBool>,
     report: Arc<Mutex<BufferReport>>,
+    microphone_mute: Arc<MicrophoneMute>,
 ) -> io::Result<()> {
     let (selected, args) = crate::encoder::detect(&settings.encoder)?;
     #[cfg(unix)]
-    if settings.audio && !audio_available(&settings.audio_source) {
+    let monitor_audio = monitor_audio_mode(&settings);
+    #[cfg(unix)]
+    if settings.audio && monitor_audio && !audio_available(&settings.audio_source) {
         *warning.lock().unwrap() =
             Some("Audio source unavailable; recording without audio.".into());
         settings.audio = false;
     }
-    #[cfg(unix)]
-    if settings.microphone.enabled
-        && !settings.microphone.muted
-        && !audio_available(&settings.microphone.source)
+    #[cfg(target_os = "linux")]
+    let mut selected_app_audio = if settings.audio
+        && settings.linux_audio_mode == LinuxAudioMode::SelectedApplications
     {
-        *warning.lock().unwrap() = Some(
-            "Microphone unavailable; recording without microphone audio. Check the selected input in Settings.".into(),
-        );
-        settings.microphone.enabled = false;
-    }
+        match app_capture::Capture::start(settings.selected_audio_applications.clone()) {
+            Ok((capture, chunks, status)) => match linux_audio::PcmInput::open(&dir, chunks) {
+                Ok(input) => Some((capture, input, status)),
+                Err(error) => {
+                    *warning.lock().unwrap() = Some(format!(
+                        "Selected application audio could not open its PCM path; recording without desktop audio: {error}"
+                    ));
+                    settings.audio = false;
+                    None
+                }
+            },
+            Err(error) => {
+                *warning.lock().unwrap() = Some(format!(
+                    "Selected application audio could not start; recording without desktop audio: {error}"
+                ));
+                settings.audio = false;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let mut linux_microphone = if settings.microphone.enabled {
+        match linux_audio::AudioInput::open(
+            &settings.microphone.source,
+            &dir,
+            microphone_mute.clone(),
+        ) {
+            Ok(input) => {
+                microphone_mute.set_available(true);
+                Some(input)
+            }
+            Err(error) => {
+                microphone_mute.set_available(false);
+                *warning.lock().unwrap() =
+                    Some(format!("Recording without Linux microphone: {error}"));
+                settings.microphone.enabled = false;
+                None
+            }
+        }
+    } else {
+        microphone_mute.set_available(false);
+        None
+    };
     #[cfg(windows)]
     let mut windows_audio = if settings.audio {
-        match windows_audio::AudioInput::open(&settings.audio_source, false) {
+        match windows_audio::AudioInput::open(&settings.audio_source, false, None) {
             Ok(input) => Some(input),
             Err(error) => {
                 *warning.lock().unwrap() =
@@ -926,10 +1051,15 @@ fn writer(
         None
     };
     #[cfg(windows)]
-    let mut windows_microphone = if settings.microphone.enabled && !settings.microphone.muted {
-        match windows_audio::AudioInput::open(&settings.microphone.source, true) {
+    let mut windows_microphone = if settings.microphone.enabled {
+        match windows_audio::AudioInput::open(
+            &settings.microphone.source,
+            true,
+            Some(microphone_mute.clone()),
+        ) {
             Ok(input) => Some(input),
             Err(error) => {
+                microphone_mute.set_available(false);
                 *warning.lock().unwrap() =
                     Some(format!("Recording without Windows microphone: {error}"));
                 settings.microphone.enabled = false;
@@ -937,8 +1067,36 @@ fn writer(
             }
         }
     } else {
+        microphone_mute.set_available(false);
         None
     };
+    #[cfg(windows)]
+    if windows_microphone.is_some() {
+        microphone_mute.set_available(true);
+    }
+    let mut audio_inputs = Vec::new();
+    #[cfg(unix)]
+    {
+        if settings.audio {
+            audio_inputs.push("Desktop audio");
+        }
+        if linux_microphone.is_some() {
+            audio_inputs.push("Microphone");
+        }
+    }
+    #[cfg(windows)]
+    {
+        if windows_audio.is_some() {
+            audio_inputs.push("Desktop audio");
+        }
+        if windows_microphone.is_some() {
+            audio_inputs.push("Microphone");
+        }
+    }
+    let audio_tracks = audio_output_titles(&audio_inputs, settings.audio_tracks)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     #[cfg(windows)]
     let audio = match (windows_audio.as_ref(), windows_microphone.as_ref()) {
         (Some(desktop), Some(mic)) => {
@@ -949,23 +1107,49 @@ fn writer(
         (None, None) => "Off".into(),
     };
     #[cfg(unix)]
-    let audio = match (
-        settings.audio,
-        settings.microphone.enabled && !settings.microphone.muted,
-    ) {
+    let microphone_name = linux_microphone
+        .as_ref()
+        .map_or("Microphone", |microphone| microphone.name.as_str());
+    #[cfg(target_os = "linux")]
+    let desktop_audio_name = if settings.linux_audio_mode == LinuxAudioMode::SelectedApplications {
+        if settings.selected_audio_applications.is_empty() {
+            "Selected applications (none)".into()
+        } else {
+            format!(
+                "Selected applications ({})",
+                settings.selected_audio_applications.join(", ")
+            )
+        }
+    } else {
+        settings.audio_source.clone()
+    };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let desktop_audio_name = settings.audio_source.clone();
+    #[cfg(unix)]
+    let audio = match (settings.audio, linux_microphone.is_some()) {
         (true, true) => format!(
             "Desktop · {} + Microphone · {}",
-            settings.audio_source, settings.microphone.source
+            desktop_audio_name, microphone_name
         ),
-        (true, false) => format!("Desktop · {}", settings.audio_source),
-        (false, true) => format!("Microphone · {}", settings.microphone.source),
+        (true, false) => format!("Desktop · {desktop_audio_name}"),
+        (false, true) => format!("Microphone · {microphone_name}"),
         (false, false) => "Off".into(),
     };
-    let has_audio = settings.audio || (settings.microphone.enabled && !settings.microphone.muted);
+    let has_audio = settings.audio || {
+        #[cfg(unix)]
+        {
+            linux_microphone.is_some()
+        }
+        #[cfg(windows)]
+        {
+            windows_microphone.is_some()
+        }
+    };
     {
         let mut report = report.lock().unwrap();
         report.encoder = selected.clone();
         report.audio = audio;
+        report.audio_tracks = audio_tracks;
     }
     let mut child: Option<RecordingProcess> = None;
     let mut format: Option<Format> = None;
@@ -993,9 +1177,40 @@ fn writer(
             .as_ref()
             .and_then(windows_audio::AudioInput::error)
         {
+            microphone_mute.set_available(false);
             *warning.lock().unwrap() = Some(format!(
                 "Windows microphone stopped: {error}. Recording continues with silence on the microphone input."
             ));
+        }
+        #[cfg(unix)]
+        if let Some(error) = linux_microphone
+            .as_ref()
+            .and_then(linux_audio::AudioInput::error)
+        {
+            microphone_mute.set_available(false);
+            *warning.lock().unwrap() = Some(format!(
+                "Linux microphone stopped: {error}. Recording continues with silence on the microphone input."
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((_, input, statuses)) = selected_app_audio.as_mut() {
+            if let Some(error) = input.error() {
+                *warning.lock().unwrap() = Some(format!(
+                    "Selected application PCM input stopped: {error}. Recording continues with silence."
+                ));
+            }
+            for status in statuses.try_iter() {
+                let mut current = warning.lock().unwrap();
+                if let Some(message) = status.warning {
+                    *current = Some(message);
+                } else if current.as_deref().is_some_and(|message| {
+                    message.starts_with("Selected application audio unavailable")
+                        || message.starts_with("Selected application allowlist")
+                        || message.starts_with("PipeWire application discovery is stale")
+                }) {
+                    *current = None;
+                }
+            }
         }
         match receiver.recv_timeout(Duration::from_millis(50)) {
             Ok(FrameMessage::Format(next)) => {
@@ -1018,6 +1233,10 @@ fn writer(
                         &settings,
                         &args,
                         0,
+                        #[cfg(target_os = "linux")]
+                        selected_app_audio.as_ref().map(|(_, input, _)| input),
+                        #[cfg(unix)]
+                        linux_microphone.as_ref(),
                         #[cfg(windows)]
                         windows_audio.as_ref(),
                         #[cfg(windows)]
@@ -1040,6 +1259,14 @@ fn writer(
                 }
                 #[cfg(windows)]
                 if let Some(input) = windows_microphone.as_mut() {
+                    input.start(time);
+                }
+                #[cfg(unix)]
+                if let Some(input) = linux_microphone.as_mut() {
+                    input.start(time);
+                }
+                #[cfg(target_os = "linux")]
+                if let Some((_, input, _)) = selected_app_audio.as_mut() {
                     input.start(time);
                 }
                 let began = *start.get_or_insert(time);
@@ -1165,6 +1392,8 @@ pub struct BufferReport {
     encoder_pid: Option<u32>,
     pub encoder: String,
     pub audio: String,
+    audio_tracks: Vec<String>,
+    pub microphone_mute: MicrophoneMuteStatus,
     pub bytes: u64,
     pub available_seconds: f64,
 }
@@ -1181,6 +1410,7 @@ pub struct FfmpegRecorder {
     pub warning: Arc<Mutex<Option<String>>>,
     pub active: Arc<AtomicBool>,
     report: Arc<Mutex<BufferReport>>,
+    microphone_mute: Arc<MicrophoneMute>,
 }
 
 impl FfmpegRecorder {
@@ -1229,6 +1459,7 @@ impl FfmpegRecorder {
         + Send
         + 'static,
     ) -> Self {
+        let microphone_mute = MicrophoneMute::new(settings.microphone.muted);
         let gate = Arc::new(Mutex::new(()));
         let error = Arc::new(Mutex::new(None));
         let warning = Arc::new(Mutex::new(None));
@@ -1247,6 +1478,8 @@ impl FfmpegRecorder {
             let warning = warning.clone();
             let queued = queued.clone();
             let report = report.clone();
+            let writer_mute = microphone_mute.clone();
+            let mute_status = microphone_mute.clone();
             std::thread::spawn(move || {
                 if let Err(e) = writer(
                     receiver,
@@ -1258,7 +1491,9 @@ impl FfmpegRecorder {
                     warning,
                     queued,
                     report,
+                    writer_mute,
                 ) {
+                    mute_status.set_available(false);
                     if !stop.load(Ordering::Relaxed) {
                         error.lock().unwrap().get_or_insert_with(|| e.to_string());
                     }
@@ -1296,11 +1531,21 @@ impl FfmpegRecorder {
             warning,
             active,
             report,
+            microphone_mute,
         }
     }
 
     pub fn report(&self) -> BufferReport {
-        self.report.lock().unwrap().clone()
+        let mut report = self.report.lock().unwrap().clone();
+        report.microphone_mute = self.microphone_mute.status();
+        report
+    }
+
+    pub fn request_microphone_mute(&self, muted: bool) -> Result<(), String> {
+        if !self.settings.microphone.enabled {
+            return Err("Microphone recording is disabled".into());
+        }
+        self.microphone_mute.request(muted).map_err(str::to_owned)
     }
 
     fn segment_count(&self) -> usize {
@@ -1325,6 +1570,7 @@ impl FfmpegRecorder {
             output: self.settings.output.clone(),
             prefix: self.settings.filename_prefix.clone(),
             segments: files.iter().map(|(_, duration)| *duration).collect(),
+            audio_tracks: self.report.lock().unwrap().audio_tracks.clone(),
             copies: Vec::new(),
         };
         let mut bytes = 0u64;
@@ -1345,6 +1591,7 @@ impl FfmpegRecorder {
 
     pub fn halt(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.microphone_mute.set_available(false);
         let _ = self.sender.try_send(FrameMessage::Stop);
         if let Some(thread) = self.capture.take() {
             let _ = thread.join();
@@ -1375,6 +1622,7 @@ pub struct ClipSnapshot {
     output: PathBuf,
     prefix: String,
     segments: Vec<f64>,
+    audio_tracks: Vec<String>,
     copies: Vec<(File, PathBuf)>,
 }
 
@@ -1383,7 +1631,13 @@ impl ClipSnapshot {
         for (mut input, destination) in self.copies.drain(..) {
             io::copy(&mut input, &mut File::create_new(destination)?)?;
         }
-        export_snapshot(&self.dir, &self.output, &self.prefix, &self.segments)
+        export_snapshot(
+            &self.dir,
+            &self.output,
+            &self.prefix,
+            &self.segments,
+            &self.audio_tracks,
+        )
     }
 }
 
@@ -1398,6 +1652,7 @@ fn export_snapshot(
     output_dir: &Path,
     prefix: &str,
     durations: &[f64],
+    audio_tracks: &[String],
 ) -> io::Result<PathBuf> {
     let mut list = File::create(snapshot.join("concat.txt"))?;
     let mut count = 0;
@@ -1435,25 +1690,31 @@ fn export_snapshot(
     crate::platform::private_dir_builder().create(&temp_dir)?;
     let temp = temp_dir.join("clip.mp4");
     let result = (|| {
-        let mut child = EncoderProcess(
-            Command::new("ffmpeg")
-                .args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-nostdin",
-                    "-xerror",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "1",
-                    "-i",
-                ])
-                .arg(snapshot.join("concat.txt"))
-                .args(["-c", "copy", "-n"])
-                .arg(&temp)
-                .spawn()?,
-        );
+        let mut command = Command::new("ffmpeg");
+        command
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-xerror",
+                "-f",
+                "concat",
+                "-safe",
+                "1",
+                "-i",
+            ])
+            .arg(snapshot.join("concat.txt"))
+            .args(["-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-n"]);
+        for (index, title) in audio_tracks.iter().enumerate() {
+            command.args([
+                format!("-metadata:s:a:{index}"),
+                format!("handler_name={title}"),
+                format!("-disposition:a:{index}"),
+                if index == 0 { "default" } else { "0" }.into(),
+            ]);
+        }
+        let mut child = EncoderProcess(command.arg(&temp).spawn()?);
         let began = Instant::now();
         let status = loop {
             if let Some(status) = child.0.try_wait()? {
@@ -1779,6 +2040,8 @@ mod tests {
         let mut settings = Settings::default();
         assert!(!settings.microphone.enabled);
         assert_eq!(settings.microphone.volume, 100);
+        #[cfg(target_os = "linux")]
+        assert_eq!(settings.linux_audio_mode, LinuxAudioMode::Monitor);
         assert!(settings.validate().is_ok());
         settings.fps = 0;
         assert!(settings.validate().is_err());
@@ -1795,6 +2058,11 @@ mod tests {
         assert_eq!(settings.microphone.source, "@DEFAULT_SOURCE@");
         assert_eq!(settings.microphone.volume, 100);
         assert_eq!(settings.audio_tracks, AudioTrackMode::Mixed);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(settings.linux_audio_mode, LinuxAudioMode::Monitor);
+            assert!(settings.selected_audio_applications.is_empty());
+        }
     }
 
     #[cfg(unix)]
@@ -1943,7 +2211,7 @@ mod tests {
         fs::create_dir_all(&output).unwrap();
         fs::write(snapshot.join("000000002.ts"), b"invalid").unwrap();
         fs::write(snapshot.join("000000001.ts"), b"invalid").unwrap();
-        assert!(export_snapshot(&snapshot, &output, "lith", &[2.0, 2.0]).is_err());
+        assert!(export_snapshot(&snapshot, &output, "lith", &[2.0, 2.0], &[]).is_err());
         assert_eq!(
             fs::read_to_string(snapshot.join("concat.txt")).unwrap(),
             "file '000000001.ts'\nduration 2.000000\nfile '000000002.ts'\nduration 2.000000\n"
@@ -2014,7 +2282,8 @@ mod tests {
         assert_eq!(segments.len(), 2);
         let durations: Vec<f64> = segments.into_iter().map(|(_, duration)| duration).collect();
         assert_ne!(durations[0], 2.0);
-        let path = export_snapshot(&snapshot, &output, "replay", &durations).unwrap();
+        let tracks = vec!["Desktop audio".to_owned()];
+        let path = export_snapshot(&snapshot, &output, "replay", &durations, &tracks).unwrap();
         assert!(
             path.file_name()
                 .unwrap()
@@ -2083,12 +2352,12 @@ mod tests {
             }
         }
         assert_eq!(last.len(), 2);
-        let second = export_snapshot(&snapshot, &output, "replay", &durations).unwrap();
+        let second = export_snapshot(&snapshot, &output, "replay", &durations, &tracks).unwrap();
         assert_ne!(path, second);
         fs::write(snapshot.join("seg_999999999.ts"), b"corrupt segment").unwrap();
         let mut corrupt = durations.clone();
         corrupt.push(2.0);
-        assert!(export_snapshot(&snapshot, &output, "replay", &corrupt).is_err());
+        assert!(export_snapshot(&snapshot, &output, "replay", &corrupt, &tracks).is_err());
         assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
 
         let copy_dir = root.join("copy-snapshot");
@@ -2105,6 +2374,7 @@ mod tests {
             output,
             prefix: "copied".into(),
             segments: durations,
+            audio_tracks: tracks,
             copies,
         }
         .save()
@@ -2114,6 +2384,85 @@ mod tests {
             fs::metadata(path).unwrap().len()
         );
         assert!(!copy_dir.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exports_mixed_audio_with_matching_handler_names() {
+        let root = std::env::temp_dir().join(format!(
+            "lith-export-tracks-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        for (mode, expected_audio) in [
+            (AudioTrackMode::Mixed, vec!["Mixed"]),
+            (
+                AudioTrackMode::MixedAndSeparate,
+                vec!["Mixed", "Desktop audio"],
+            ),
+        ] {
+            let snapshot = root.join(mode.to_string());
+            let output = snapshot.join("output");
+            fs::create_dir_all(&snapshot).unwrap();
+            fs::create_dir(&output).unwrap();
+            let segment = snapshot.join("seg_000000000.ts");
+            let status = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=64x64:r=10:d=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=1",
+                ])
+                .args(audio_output_args(&[1], None, 100, mode))
+                .args([
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-t", "1", "-f", "mpegts",
+                ])
+                .arg(&segment)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{mode}");
+            let tracks = audio_output_titles(&["Desktop audio"], mode)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let rendered = export_snapshot(&snapshot, &output, "replay", &[1.0], &tracks).unwrap();
+            let probe = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type:stream_tags=handler_name",
+                    "-of",
+                    "compact=p=0:nk=0",
+                ])
+                .arg(rendered)
+                .output()
+                .unwrap();
+            assert!(probe.status.success());
+            let streams = String::from_utf8(probe.stdout).unwrap();
+            let audio = streams
+                .lines()
+                .filter(|line| line.starts_with("codec_type=audio"))
+                .collect::<Vec<_>>();
+            assert_eq!(audio.len(), expected_audio.len(), "{streams}");
+            for (stream, title) in audio.iter().zip(expected_audio) {
+                assert!(
+                    stream.contains(&format!("tag:handler_name={title}")),
+                    "{streams}"
+                );
+            }
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

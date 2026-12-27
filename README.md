@@ -16,7 +16,7 @@ V0.1 preparation is in progress. The build and synthetic export tests can run wi
 - Rust toolchain supporting edition 2024, Cargo, `pkg-config`, C compiler, and Clang/libclang for PipeWire bindings
 - A writable XDG runtime directory or XDG cache directory
 
-On Debian/Ubuntu, the build packages are typically `libpipewire-0.3-dev`, `libspa-0.2-dev`, `libclang-dev`, `pkg-config`, and `build-essential`. Runtime packages vary by desktop; install `ffmpeg`, `pipewire`, `xdg-desktop-portal`, and the matching portal backend. No network service or account is used.
+On Debian/Ubuntu, the build packages are typically `libpipewire-0.3-dev`, `libspa-0.2-dev`, `libasound2-dev`, `libclang-dev`, `pkg-config`, and `build-essential`. Runtime packages vary by desktop; install `ffmpeg`, `pipewire`, `xdg-desktop-portal`, and the matching portal backend. No network service or account is used.
 
 ## Build and install
 

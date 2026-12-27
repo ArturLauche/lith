@@ -12,6 +12,8 @@ pub struct Clip {
     pub date: u64,
     pub created: bool,
     identity: (u64, u64),
+    modified_ns: u128,
+    pub category: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +56,13 @@ pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
             date: date.map_or(0, |d| d.as_secs()),
             created: created.is_some(),
             identity: file_identity(&entry.path(), &metadata).map_err(|e| e.to_string())?,
+            modified_ns: metadata
+                .modified()
+                .map_err(|e| e.to_string())?
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_nanos(),
+            category: crate::game_detection::category(&entry.path()),
         });
     }
     clips.sort_by_key(|clip| std::cmp::Reverse(clip.date));
@@ -198,12 +207,19 @@ fn file_identity(path: &Path, _metadata: &fs::Metadata) -> io::Result<(u64, u64)
 pub(super) fn check_file(dir: &Path, clip: &Clip) -> io::Result<()> {
     let path = &clip.path;
     let metadata = fs::symlink_metadata(path)?;
+    let modified_ns = metadata
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
     if path.parent() != Some(dir)
         || !path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
         || !metadata.file_type().is_file()
         || file_identity(path, &metadata)? != clip.identity
+        || metadata.len() != clip.size
+        || modified_ns != clip.modified_ns
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -226,10 +242,22 @@ pub fn rename(dir: &Path, clip: &Clip, name: &str) -> Result<(), String> {
     crate::platform::rename_new(path, &target).map_err(|e| e.to_string())
 }
 
+pub fn set_manual_category(dir: &Path, clip: &Clip, category: Option<&str>) -> Result<(), String> {
+    check_file(dir, clip).map_err(|e| e.to_string())?;
+    crate::game_detection::set_manual_category(&clip.path, category)
+}
+
 pub fn delete(dir: &Path, clip: &Clip) -> Result<(), String> {
-    check_file(dir, clip)
-        .and_then(|_| fs::remove_file(&clip.path))
-        .map_err(|e| e.to_string())
+    check_file(dir, clip).map_err(|e| e.to_string())?;
+    fs::remove_file(&clip.path).map_err(|e| e.to_string())?;
+    crate::game_detection::remove_category_for(
+        &clip.path,
+        clip.identity.0,
+        clip.identity.1,
+        clip.size,
+        clip.modified_ns,
+    )
+    .map_err(|e| format!("Clip deleted, but its category metadata could not be removed: {e}"))
 }
 
 #[cfg(unix)]
@@ -352,6 +380,78 @@ mod tests {
         assert!(output.status.success());
         assert!(duration_ns(&path).unwrap() >= 1_900_000_000);
         preview_at(&path, 1_000_000_000).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn categories_survive_rename_and_reject_replacement_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "lith-category-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("clip.mp4");
+        fs::write(&path, b"original clip").unwrap();
+        let clip = scan(&dir).unwrap().remove(0);
+        crate::game_detection::store_auto_category(
+            &path,
+            &crate::game_detection::Game {
+                app_id: "570".into(),
+                name: "Dota 2".into(),
+                install_dir: PathBuf::new(),
+            },
+        )
+        .unwrap();
+        set_manual_category(&dir, &clip, Some("Favorite")).unwrap();
+        crate::game_detection::store_auto_category(
+            &path,
+            &crate::game_detection::Game {
+                app_id: "730".into(),
+                name: "Different game".into(),
+                install_dir: PathBuf::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(scan(&dir).unwrap()[0].category.as_deref(), Some("Favorite"));
+
+        rename(&dir, &clip, "renamed").unwrap();
+        let renamed = scan(&dir).unwrap().remove(0);
+        assert_eq!(renamed.category.as_deref(), Some("Favorite"));
+        set_manual_category(&dir, &renamed, None).unwrap();
+        assert_eq!(scan(&dir).unwrap()[0].category.as_deref(), Some("Dota 2"));
+
+        let metadata_file = fs::read_dir(dir.join(".lith-categories"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::write(&metadata_file, "not valid metadata").unwrap();
+        assert_eq!(scan(&dir).unwrap()[0].category, None);
+        crate::game_detection::store_auto_category(
+            &renamed.path,
+            &crate::game_detection::Game {
+                app_id: "570".into(),
+                name: "Dota 2".into(),
+                install_dir: PathBuf::new(),
+            },
+        )
+        .unwrap();
+
+        let current = scan(&dir).unwrap().remove(0);
+        delete(&dir, &current).unwrap();
+        assert_eq!(
+            fs::read_dir(dir.join(".lith-categories")).unwrap().count(),
+            0
+        );
+        let replacement_path = dir.join("renamed.mp4");
+        fs::write(&replacement_path, b"replacement is longer").unwrap();
+        assert_eq!(scan(&dir).unwrap()[0].category, None);
+        delete(&dir, &scan(&dir).unwrap().remove(0)).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 }

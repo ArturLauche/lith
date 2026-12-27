@@ -14,6 +14,7 @@ pub struct Preferences {
     pub mode: String,
     pub accent: String,
     pub export_presets: Vec<String>,
+    pub auto_game_detection: bool,
 }
 
 impl Default for Preferences {
@@ -23,6 +24,7 @@ impl Default for Preferences {
             mode: "System".into(),
             accent: "Lavender".into(),
             export_presets: ["8", "10", "25"].map(String::from).to_vec(),
+            auto_game_detection: false,
         }
     }
 }

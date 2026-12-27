@@ -3,6 +3,7 @@ mod hotkey;
 #[cfg(windows)]
 use hotkey::shortcut_task;
 mod encoder;
+mod game_detection;
 mod platform;
 mod recorder;
 mod smart_export;
@@ -17,7 +18,7 @@ use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 use ashpd::desktop::{PersistMode, Session, SessionPortal};
 #[cfg(unix)]
 use futures_util::StreamExt;
-use recorder::{FfmpegRecorder, Settings};
+use recorder::{FfmpegRecorder, MicrophoneMuteStatus, Settings};
 #[cfg(unix)]
 use std::fs::OpenOptions;
 use std::io;
@@ -40,6 +41,7 @@ pub struct Status {
     pub target_seconds: u32,
     pub encoder: String,
     pub audio: String,
+    pub microphone_mute: MicrophoneMuteStatus,
     pub shortcut: String,
     pub shortcut_hint: String,
     pub exporting: bool,
@@ -50,6 +52,8 @@ pub struct Status {
 pub enum Command {
     Start(Settings),
     Stop,
+    SetMicrophoneMute(bool),
+    SetAutoGameDetection(bool),
     Save(Option<oneshot::Sender<Result<PathBuf, String>>>),
     Shutdown,
 }
@@ -352,6 +356,7 @@ async fn run_backend(
         (socket_stop, socket_task)
     };
     let mut recorder: Option<Arc<Mutex<FfmpegRecorder>>> = None;
+    let mut auto_game_detection = false;
     let mut failed = false;
     #[cfg(unix)]
     let mut screencast_session = None;
@@ -403,12 +408,14 @@ async fn run_backend(
                                 status.target_seconds = settings.duration;
                                 status.encoder.clear();
                                 status.audio.clear();
+                                status.microphone_mute = MicrophoneMuteStatus::Unavailable;
                             }
                             let trigger = settings.shortcut.clone();
                             let (cancel, stop) = oneshot::channel();
                             starting = Some((cancel, tokio::spawn(start_capture(settings, stop)), trigger));
                         }
                         Some(Command::Stop) => {
+                            status.lock().unwrap().microphone_mute = MicrophoneMuteStatus::Unavailable;
                             if let Some((cancel, task, _)) = starting.take() {
                                 cancel_start(cancel, task).await;
                             }
@@ -424,8 +431,29 @@ async fn run_backend(
                             status.target_seconds = 0;
                             status.encoder.clear();
                             status.audio.clear();
+                            status.microphone_mute = MicrophoneMuteStatus::Unavailable;
                             status.shortcut = shortcut_status().into();
                             status.shortcut_hint.clear();
+                        }
+                        Some(Command::SetMicrophoneMute(muted)) => {
+                            let result = recorder.as_ref().ok_or_else(|| "Recording has not started".to_owned())
+                                .and_then(|rec| rec.lock().unwrap().request_microphone_mute(muted));
+                            let mut state = status.lock().unwrap();
+                            match result {
+                                Ok(()) => {
+                                    state.microphone_mute = MicrophoneMuteStatus::Pending(muted);
+                                    if state.notice.starts_with("Microphone mute unavailable:") {
+                                        state.notice.clear();
+                                    }
+                                }
+                                Err(error) => {
+                                    state.microphone_mute = MicrophoneMuteStatus::Unavailable;
+                                    state.notice = format!("Microphone mute unavailable: {error}");
+                                }
+                            }
+                        }
+                        Some(Command::SetAutoGameDetection(enabled)) => {
+                            auto_game_detection = enabled;
                         }
                         Some(Command::Save(reply)) => {
                             if export.as_ref().is_some_and(|job| !job.is_finished()) {
@@ -433,12 +461,23 @@ async fn run_backend(
                                 if let Some(reply) = reply { let _ = reply.send(Err("export already in progress".into())); }
                             } else if let Some(rec) = recorder.as_ref().cloned() {
                                 let status = status.clone();
+                                let auto_game_detection = auto_game_detection;
                                 status.lock().unwrap().exporting = true;
                                 let snapshot = tokio::task::spawn_blocking(move || rec.lock().unwrap().snapshot())
                                     .await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()));
                                 export = Some(tokio::spawn(async move {
                                     let result = match snapshot {
-                                        Ok(snapshot) => tokio::task::spawn_blocking(move || snapshot.save())
+                                        Ok(snapshot) => tokio::task::spawn_blocking(move || {
+                                            let path = snapshot.save().map_err(|error| error.to_string())?;
+                                            let classification_error = if auto_game_detection {
+                                                let roots = game_detection::steam_library_roots();
+                                                game_detection::detect_current_user(&roots)
+                                                    .and_then(|game| game_detection::store_auto_category(&path, &game).err())
+                                            } else {
+                                                None
+                                            };
+                                            Ok::<_, String>((path, classification_error))
+                                        })
                                             .await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string())),
                                         Err(e) => Err(e),
                                     };
@@ -446,15 +485,18 @@ async fn run_backend(
                                         let mut status = status.lock().unwrap();
                                         status.exporting = false;
                                         status.notice = match &result {
-                                            Ok(path) => {
+                                            Ok((path, category_error)) => {
                                                 status.last_export = Some(path.clone());
                                                 status.export_revision = status.export_revision.wrapping_add(1);
-                                                format!("Saved {}", path.display())
+                                                category_error.as_ref().map_or_else(
+                                                    || format!("Saved {}", path.display()),
+                                                    |error| format!("Saved {}; categorization failed: {error}", path.display()),
+                                                )
                                             }
                                             Err(e) => format!("Export failed: {e}"),
                                         };
                                     }
-                                    if let Some(reply) = reply { let _ = reply.send(result); }
+                                    if let Some(reply) = reply { let _ = reply.send(result.map(|(path, _)| path)); }
                                 }));
                             } else {
                                 status.lock().unwrap().notice = "Buffer is stopped".into();
@@ -528,6 +570,7 @@ async fn run_backend(
                             }
                             failed = true;
                             let mut state = status.lock().unwrap();
+                            state.microphone_mute = MicrophoneMuteStatus::Unavailable;
                             state.notice = error;
                             state.state = "Recording failed".into();
                             state.shortcut = "Inactive after recording failure".into();
@@ -536,6 +579,7 @@ async fn run_backend(
                             let report = rec.report();
                             let mut state = status.lock().unwrap();
                             (state.encoder, state.audio) = (report.encoder, report.audio);
+                            state.microphone_mute = report.microphone_mute;
                             (state.available_seconds, state.buffer_bytes) = (report.available_seconds, report.bytes);
                             if let Some(warning) = rec.warning.lock().unwrap().take() {
                                 state.notice = warning;

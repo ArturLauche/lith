@@ -1,5 +1,74 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
+
+use super::MicrophoneMuteStatus;
+
+pub(super) struct MicrophoneMute {
+    requested: AtomicBool,
+    applied: AtomicU8,
+    available: AtomicBool,
+}
+
+impl MicrophoneMute {
+    pub fn new(initially_muted: bool) -> Arc<Self> {
+        Arc::new(Self {
+            requested: AtomicBool::new(initially_muted),
+            applied: AtomicU8::new(0),
+            available: AtomicBool::new(false),
+        })
+    }
+
+    pub fn requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+
+    pub fn apply(&self, block: &mut [u8]) -> bool {
+        let muted = self.requested();
+        if muted {
+            block.fill(0);
+        }
+        muted
+    }
+
+    pub fn acknowledge(&self, muted: bool) {
+        self.applied
+            .store(if muted { 2 } else { 1 }, Ordering::Release);
+    }
+
+    pub fn request(&self, muted: bool) -> Result<(), &'static str> {
+        if !self.available.load(Ordering::Acquire) {
+            return Err("Microphone input is unavailable");
+        }
+        self.requested.store(muted, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn set_available(&self, available: bool) {
+        self.available.store(available, Ordering::Release);
+        if !available {
+            self.applied.store(0, Ordering::Release);
+        }
+    }
+
+    pub fn status(&self) -> MicrophoneMuteStatus {
+        if !self.available.load(Ordering::Acquire) {
+            return MicrophoneMuteStatus::Unavailable;
+        }
+        let requested = self.requested();
+        let applied = match self.applied.load(Ordering::Acquire) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        };
+        if applied == Some(requested) {
+            MicrophoneMuteStatus::Confirmed(requested)
+        } else {
+            MicrophoneMuteStatus::Pending(requested)
+        }
+    }
+}
 
 pub(super) struct Packet {
     pub time: Instant,
@@ -51,6 +120,53 @@ impl Timeline {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn microphone_mute_waits_for_a_complete_block_before_confirmation() {
+        let mute = MicrophoneMute::new(true);
+        assert_eq!(mute.status(), MicrophoneMuteStatus::Unavailable);
+        mute.set_available(true);
+        assert_eq!(mute.status(), MicrophoneMuteStatus::Pending(true));
+
+        let mut captured_while_muted = [42; 4];
+        assert!(mute.apply(&mut captured_while_muted));
+        assert_eq!(captured_while_muted, [0; 4]);
+        mute.acknowledge(true);
+        assert_eq!(mute.status(), MicrophoneMuteStatus::Confirmed(true));
+
+        mute.request(false).unwrap();
+        assert_eq!(mute.status(), MicrophoneMuteStatus::Pending(false));
+        assert!(!mute.apply(&mut captured_while_muted));
+        assert_eq!(captured_while_muted, [0; 4]);
+        mute.acknowledge(false);
+        assert_eq!(mute.status(), MicrophoneMuteStatus::Confirmed(false));
+        mute.set_available(false);
+        assert_eq!(mute.status(), MicrophoneMuteStatus::Unavailable);
+    }
+
+    #[test]
+    fn microphone_samples_captured_while_muted_stay_silent_after_unmute() {
+        let mute = MicrophoneMute::new(true);
+        mute.set_available(true);
+        let origin = Instant::now();
+        let mut captured = vec![42; 8];
+        mute.apply(&mut captured);
+        let mut timeline = Timeline {
+            origin,
+            rate: 1000,
+            frame_bytes: 2,
+            position: 0,
+            pending: VecDeque::from([Packet {
+                time: origin,
+                data: captured,
+            }]),
+        };
+        mute.request(false).unwrap();
+        let mut output = [0; 8];
+        timeline.render(&mut output);
+        mute.apply(&mut output);
+        assert_eq!(output, [0; 8]);
+    }
 
     #[test]
     fn aligns_packets_and_pads_gaps_without_shifting_audio() {
