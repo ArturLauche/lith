@@ -34,7 +34,7 @@ impl App {
 
     /// Whether the running recorder last reported something other than routine progress.
     pub(super) fn warned(&self) -> bool {
-        self.engine() == Engine::Recording && is_warning(&self.shown.notice)
+        self.engine() == Engine::Recording && self.shown.warning && !self.shown.notice.is_empty()
     }
 
     pub(super) fn overview(&self) -> Element<'_, Message> {
@@ -301,38 +301,5 @@ impl App {
             column![replay, actions].spacing(20).into()
         };
         container(body).padding(28).style(style::surface).into()
-    }
-}
-
-/// shortcut: notices carry no severity, so anything unrecognized counts as a warning. Replace this
-/// once `Status` says how serious a notice is.
-fn is_warning(notice: &str) -> bool {
-    let routine = [
-        "Saved ",
-        "Recovered ",
-        "Finishing recording",
-        "Lith will ask for a screen",
-        "Export already in progress",
-    ];
-    !notice.is_empty()
-        && (notice.contains("; categorization failed")
-            || !routine.iter().any(|start| notice.starts_with(start)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_routine_notices_leave_the_engine_looking_healthy() {
-        assert!(!is_warning(""));
-        assert!(!is_warning("Saved /clips/a.mp4"));
-        assert!(!is_warning("Finishing recording…"));
-        assert!(is_warning(
-            "Saved /clips/a.mp4; categorization failed: denied"
-        ));
-        assert!(is_warning(
-            "Recording resumed with Software after an interruption"
-        ));
     }
 }

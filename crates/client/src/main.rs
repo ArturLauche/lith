@@ -38,6 +38,8 @@ use tokio::sync::{mpsc, oneshot};
 pub struct Status {
     pub state: String,
     pub notice: String,
+    /// Whether the notice reports a problem rather than routine progress.
+    pub warning: bool,
     pub available_seconds: f64,
     pub buffer_bytes: u64,
     pub target_seconds: u32,
@@ -71,6 +73,7 @@ impl Status {
     /// Show a notice and keep it in the bounded log.
     fn note(&mut self, message: impl Into<String>) {
         self.notice = message.into();
+        self.warning = false;
         if self.log.len() == LOG_LIMIT {
             self.log.pop_front();
         }
@@ -78,6 +81,12 @@ impl Status {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |time| time.as_secs());
         self.log.push_back((now, self.notice.clone()));
+    }
+
+    /// Show a notice about a problem.
+    fn warn(&mut self, message: impl Into<String>) {
+        self.note(message);
+        self.warning = true;
     }
 }
 
@@ -134,7 +143,7 @@ fn main() -> iced::Result {
             backend_sender,
             backend_status.clone(),
         )) {
-            backend_status.lock().unwrap().note(e.to_string());
+            backend_status.lock().unwrap().warn(e.to_string());
         }
     });
     let result = ui::run(sender.clone(), status);
@@ -423,7 +432,7 @@ fn finish_recording(
                 status.last_export = clips.last().cloned();
                 status.export_revision = status.export_revision.wrapping_add(1);
             }
-            Err(error) => status.note(format!("Recording failed: {error}")),
+            Err(error) => status.warn(format!("Recording failed: {error}")),
         }
     })
 }
@@ -439,7 +448,7 @@ fn recover_recordings(settings: &Settings, status: Arc<Mutex<Status>>) {
                     status.note(format!("Recovered {}", clip.display()));
                     status.export_revision = status.export_revision.wrapping_add(1);
                 }
-                Err(error) => status.note(format!("Could not recover a recording: {error}")),
+                Err(error) => status.warn(format!("Could not recover a recording: {error}")),
             }
         }
     });
@@ -468,7 +477,7 @@ async fn run_backend(
                 socket_status
                     .lock()
                     .unwrap()
-                    .note(format!("Clip command unavailable: {e}"));
+                    .warn(format!("Clip command unavailable: {e}"));
             }
         });
         (socket_stop, socket_task)
@@ -586,7 +595,7 @@ async fn run_backend(
                                 }
                                 Err(error) => {
                                     state.microphone_mute = MicrophoneMuteStatus::Unavailable;
-                                    state.note(format!("Microphone mute unavailable: {error}"));
+                                    state.warn(format!("Microphone mute unavailable: {error}"));
                                 }
                             }
                         }
@@ -595,7 +604,7 @@ async fn run_backend(
                                 let active = recorder.as_ref().filter(|_| !failed);
                                 match active.map(|rec| rec.lock().unwrap().start_recording()) {
                                     Some(Ok(started)) => recording = Some(started),
-                                    Some(Err(error)) => status.lock().unwrap().note(format!("Could not start recording: {error}")),
+                                    Some(Err(error)) => status.lock().unwrap().warn(format!("Could not start recording: {error}")),
                                     None => status.lock().unwrap().note("Start the buffer before recording"),
                                 }
                             }
@@ -660,7 +669,11 @@ async fn run_backend(
                                             }
                                             Err(e) => format!("Export failed: {e}"),
                                         };
-                                        status.note(notice);
+                                        if matches!(&result, Ok((_, None))) {
+                                            status.note(notice);
+                                        } else {
+                                            status.warn(notice);
+                                        }
                                     }
                                     if let Some(reply) = reply { let _ = reply.send(result.map(|(path, _)| path)); }
                                 }));
@@ -722,7 +735,7 @@ async fn run_backend(
                                 }
                             }
                             Ok(None) => status.lock().unwrap().state = "Stopped".into(),
-                            Err(e) => { let mut state = status.lock().unwrap(); state.state = "Stopped".into(); state.note(e); }
+                            Err(e) => { let mut state = status.lock().unwrap(); state.state = "Stopped".into(); state.warn(e); }
                         }
                     }
                     _ = tick.tick() => {
@@ -743,7 +756,7 @@ async fn run_backend(
                             failed = true;
                             let mut state = status.lock().unwrap();
                             state.microphone_mute = MicrophoneMuteStatus::Unavailable;
-                            state.note(error);
+                            state.warn(error);
                             state.state = "Recording failed".into();
                             state.shortcut = "Inactive after recording failure".into();
                             state.shortcut_hint.clear();
@@ -759,7 +772,7 @@ async fn run_backend(
                             state.frames_skipped = report.skipped;
                             state.storage_free = report.storage_free;
                             if let Some(warning) = rec.take_warning() {
-                                state.note(warning);
+                                state.warn(warning);
                             }
                             if !failed && rec.is_active() {
                                 state.state = "Recording".into();
