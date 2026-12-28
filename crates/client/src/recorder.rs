@@ -5,6 +5,7 @@ pub(crate) mod app_capture;
 mod audio_timeline;
 #[cfg(unix)]
 pub(crate) mod linux_audio;
+pub(crate) mod session;
 #[cfg(windows)]
 pub(crate) mod windows_audio;
 use audio_timeline::MicrophoneMute;
@@ -896,6 +897,12 @@ fn completed_segments(dir: &Path, count: usize) -> io::Result<(u32, Vec<(PathBuf
     Ok((0, Vec::new()))
 }
 
+fn is_segment_name(name: &str) -> bool {
+    name.strip_prefix("seg_")
+        .and_then(|name| name.strip_suffix(".ts"))
+        .is_some_and(|number| number.len() >= 9 && number.bytes().all(|c| c.is_ascii_digit()))
+}
+
 fn indexed_segments(dir: &Path, index: &Path) -> io::Result<Vec<(PathBuf, f64)>> {
     let csv = match fs::read_to_string(index) {
         Ok(csv) => csv,
@@ -923,10 +930,7 @@ fn indexed_segments(dir: &Path, index: &Path) -> io::Result<Vec<(PathBuf, f64)>>
         if !duration.is_finite()
             || duration <= 0.0
             || fields.next().is_some()
-            || !name
-                .strip_prefix("seg_")
-                .and_then(|s| s.strip_suffix(".ts"))
-                .is_some_and(|s| s.len() >= 9 && s.bytes().all(|c| c.is_ascii_digit()))
+            || !is_segment_name(name)
         {
             return Err(invalid());
         }
@@ -1142,6 +1146,8 @@ struct Shared {
     gate: Arc<Mutex<()>>,
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    /// Set once the last encoder has exited and its segments are final.
+    done: Arc<AtomicBool>,
     warning: Arc<Mutex<Option<String>>>,
     queued: Arc<FrameGate>,
     report: Arc<Mutex<BufferReport>>,
@@ -1547,6 +1553,7 @@ impl FfmpegRecorder {
             gate: Arc::default(),
             active: Arc::default(),
             stop: Arc::default(),
+            done: Arc::default(),
             warning: Arc::default(),
             queued: Arc::default(),
             report: Arc::default(),
@@ -1571,6 +1578,7 @@ impl FfmpegRecorder {
                     shared.active.store(false, Ordering::Relaxed);
                     shared.stop.store(true, Ordering::Relaxed);
                 }
+                shared.done.store(true, Ordering::Relaxed);
             })
         };
         let capture = {
@@ -1676,6 +1684,16 @@ impl FfmpegRecorder {
         Ok(snapshot)
     }
 
+    /// Keep everything from now on as a clip, independent of the replay length.
+    pub fn start_recording(&self) -> io::Result<session::Recording> {
+        session::Recording::start(
+            self.dir.clone(),
+            self.settings.output.clone(),
+            self.settings.filename_prefix.clone(),
+            self.shared.clone(),
+        )
+    }
+
     pub fn halt(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.microphone_mute.set_available(false);
@@ -1736,8 +1754,8 @@ impl Drop for ClipSnapshot {
 
 const TS_PACKET: usize = 188;
 
-fn run_export_tool(command: &mut tokio::process::Command) -> io::Result<String> {
-    let output = crate::platform::media_output(command, Duration::from_secs(60))?;
+fn run_export_tool(command: &mut tokio::process::Command, limit: Duration) -> io::Result<String> {
+    let output = crate::platform::media_output(command, limit)?;
     // Concat can log an unreadable segment at error level and still exit successfully.
     if !output.status.success() || !output.stderr.is_empty() {
         return Err(io::Error::other("FFmpeg clip export failed"));
@@ -1745,11 +1763,12 @@ fn run_export_tool(command: &mut tokio::process::Command) -> io::Result<String> 
     String::from_utf8(output.stdout).map_err(io::Error::other)
 }
 
-/// Per-stream codec type and packet count, without ffprobe's duplicate program listing.
+/// Codec type and packet count per stream.
 fn stream_packets(
     command: &mut tokio::process::Command,
     input: impl AsRef<std::ffi::OsStr>,
-) -> io::Result<String> {
+    limit: Duration,
+) -> io::Result<Vec<(String, u64)>> {
     let output = run_export_tool(
         command
             .args([
@@ -1762,12 +1781,22 @@ fn stream_packets(
                 "flat",
             ])
             .arg(input),
+        limit,
     )?;
-    Ok(output
-        .lines()
-        .filter(|line| line.starts_with("streams.stream."))
-        .map(|line| format!("{line}\n"))
-        .collect())
+    // Only top-level streams; ffprobe repeats them inside each MPEG-TS program.
+    let values = |key: &str| {
+        output
+            .lines()
+            .filter(|line| line.starts_with("streams.stream."))
+            .filter_map(|line| line.split_once(key))
+            .map(|(_, value)| value.trim_matches('"').to_owned())
+            .collect::<Vec<_>>()
+    };
+    values(".codec_type=")
+        .into_iter()
+        .zip(values(".nb_read_packets="))
+        .map(|(kind, count)| Ok((kind, count.parse().map_err(io::Error::other)?)))
+        .collect()
 }
 
 fn export_snapshot(
@@ -1777,10 +1806,6 @@ fn export_snapshot(
     durations: &[f64],
     audio_tracks: &[String],
 ) -> io::Result<PathBuf> {
-    let mut list = File::create(snapshot.join("concat.txt"))?;
-    let mut count = 0;
-    let mut intact = true;
-    let mut sources = Vec::new();
     let mut files: Vec<_> = fs::read_dir(snapshot)?
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -1792,13 +1817,34 @@ fn export_snapshot(
             "Export snapshot and segment index disagree",
         ));
     }
-    for (file, duration) in files.into_iter().zip(durations) {
+    let segments = files
+        .into_iter()
+        .zip(durations.iter().copied())
+        .collect::<Vec<_>>();
+    export_segments(snapshot, &segments, output_dir, prefix, audio_tracks)
+}
+
+/// Join segments that sit directly in `snapshot` into one verified, newly named clip.
+fn export_segments(
+    snapshot: &Path,
+    segments: &[(PathBuf, f64)],
+    output_dir: &Path,
+    prefix: &str,
+    audio_tracks: &[String],
+) -> io::Result<PathBuf> {
+    let mut list = File::create(snapshot.join("concat.txt"))?;
+    let mut count = 0;
+    let mut intact = true;
+    let mut sources = Vec::new();
+    let mut total = 0;
+    for (file, duration) in segments {
         let mut name = file.file_name().unwrap().to_string_lossy().into_owned();
         sources.push(name.clone());
-        let size = fs::metadata(&file)?.len();
+        let size = fs::metadata(file)?.len();
+        total += size;
         let mut valid = size > 0 && size.is_multiple_of(TS_PACKET as u64);
         if valid && size < (TS_PACKET * 100) as u64 {
-            let mut bytes = fs::read(&file)?;
+            let mut bytes = fs::read(file)?;
             valid = bytes.chunks(TS_PACKET).all(|p| p[0] == 0x47);
             // FFmpeg misprobes very short TS as MPEG-PS and concat then ends early with exit 0.
             // Null packets on a private copy fix the probe; the segment may be a hard link.
@@ -1866,22 +1912,36 @@ fn export_snapshot(
                 if index == 0 { "default" } else { "0" }.into(),
             ]);
         }
-        run_export_tool(command.arg(&temp))?;
+        // Assume at least 50 MB/s so long recordings get enough time.
+        let limit = Duration::from_secs(60 + total / 50_000_000);
+        run_export_tool(command.arg(&temp), limit)?;
         // Concat can stop early and still succeed, so count packets independently of it.
-        let expected = stream_packets(
-            tokio::process::Command::new("ffprobe")
-                .current_dir(snapshot)
-                .args(["-f", "mpegts"]),
-            format!("concat:{}", sources.join("|")),
-        )?;
-        let staged = stream_packets(&mut tokio::process::Command::new("ffprobe"), &temp)?;
-        let audio = staged.matches("codec_type=\"audio\"").count();
-        let video = staged.contains("streams.stream.0.codec_type=\"video\"")
-            && staged
-                .lines()
-                .find_map(|line| line.strip_prefix("streams.stream.0.nb_read_packets="))
-                .and_then(|count| count.trim_matches('"').parse::<u64>().ok())
-                .is_some_and(|count| count > 0);
+        // The concat protocol opens every file at once, so stay well below the descriptor limit.
+        let mut expected: Vec<(String, u64)> = Vec::new();
+        for batch in sources.chunks(200) {
+            let streams = stream_packets(
+                tokio::process::Command::new("ffprobe")
+                    .current_dir(snapshot)
+                    .args(["-f", "mpegts"]),
+                format!("concat:{}", batch.join("|")),
+                limit,
+            )?;
+            if expected.is_empty() {
+                expected = streams;
+                continue;
+            }
+            if expected.len() != streams.len() {
+                return Err(io::Error::other("Replay segments have different tracks"));
+            }
+            for (sum, (_, count)) in expected.iter_mut().zip(streams) {
+                sum.1 += count;
+            }
+        }
+        let staged = stream_packets(&mut tokio::process::Command::new("ffprobe"), &temp, limit)?;
+        let audio = staged.iter().filter(|(kind, _)| kind == "audio").count();
+        let video = staged
+            .first()
+            .is_some_and(|(kind, count)| kind == "video" && *count > 0);
         if !video || staged != expected || audio != audio_tracks.len() {
             return Err(io::Error::other(
                 "Exported clip is incomplete; nothing was saved",
@@ -2291,6 +2351,66 @@ mod tests {
         assert_eq!(recorder.error.lock().unwrap().clone(), None);
         let (_, segments) = completed_segments(&buffer.0, recorder.segment_count()).unwrap();
         assert_decodes(&segments.last().unwrap().0);
+    }
+
+    #[test]
+    fn continuous_recording_outlives_the_replay_and_recovers() {
+        let buffer = scratch_dir("session");
+        let output = scratch_dir("session-clips");
+        let settings = Settings {
+            output: output.0.clone(),
+            duration: 2,
+            fps: 30,
+            encoder: "Software".into(),
+            audio: false,
+            ..Settings::default()
+        };
+        let mut recorder =
+            FfmpegRecorder::start_in(settings, buffer.0.clone(), |sender, stop, _, _, queued| {
+                sender
+                    .try_send(FrameMessage::Format(Format {
+                        width: 320,
+                        height: 180,
+                        pixel: "bgra",
+                    }))
+                    .map_err(io::Error::other)?;
+                while !stop.load(Ordering::Relaxed) {
+                    if queued.claim() {
+                        sender
+                            .try_send(FrameMessage::Frame(Instant::now(), vec![9; 320 * 180 * 4]))
+                            .map_err(io::Error::other)?;
+                    }
+                    std::thread::sleep(Duration::from_millis(33));
+                }
+                Ok(())
+            });
+        let recording = recorder.start_recording().unwrap();
+        std::thread::sleep(Duration::from_secs(9));
+        // Copied segments of a process that died are joined on the next start.
+        let live = fs::read_dir(&output.0).unwrap().next().unwrap().unwrap();
+        let orphan = output.0.join(".lith-recording-4294967295-0");
+        fs::create_dir(&orphan).unwrap();
+        for entry in fs::read_dir(live.path()).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), orphan.join(entry.file_name())).unwrap();
+        }
+        let clips = recording.finish().unwrap();
+        recorder.stop();
+        assert_eq!(clips.len(), 1);
+        let recovered = session::recover(&output.0, "lith");
+        assert_eq!(recovered.len(), 1);
+        for clip in [&clips[0], recovered[0].as_ref().unwrap()] {
+            let streams = stream_packets(
+                &mut tokio::process::Command::new("ffprobe"),
+                clip,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            // Four seconds or more, although the replay holds two.
+            assert!(streams[0].1 >= 120, "{streams:?}");
+        }
+        // Only the two clips remain; working folders are gone.
+        assert_eq!(fs::read_dir(&output.0).unwrap().count(), 2);
     }
 
     #[test]
@@ -3084,6 +3204,7 @@ mod tests {
                     .args(["-v", "error", "-count_frames", "-select_streams", "v:0"])
                     .args(["-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
                     .arg(&path),
+                Duration::from_secs(10),
             )
             .unwrap();
             assert_eq!(decoded.trim(), total.to_string(), "{name}");
