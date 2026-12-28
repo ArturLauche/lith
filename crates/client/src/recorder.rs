@@ -558,7 +558,17 @@ fn audio_output_args(
             },
         ]);
     }
-    args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "160k".into()]);
+    args.extend([
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "160k".into(),
+        // Runs in one series are joined without re-encoding, whatever device each one used.
+        "-ar".into(),
+        "48000".into(),
+        "-ac".into(),
+        "2".into(),
+    ]);
     args
 }
 
@@ -895,6 +905,19 @@ fn completed_segments(dir: &Path, count: usize) -> io::Result<(u32, Vec<(PathBuf
         }
     }
     Ok((0, Vec::new()))
+}
+
+/// Every finished segment with its series, in recording order.
+fn all_segments(dir: &Path) -> io::Result<Vec<(u32, PathBuf, f64)>> {
+    let mut segments = Vec::new();
+    for (series, index) in segment_indexes(dir)? {
+        segments.extend(
+            indexed_segments(dir, &index)?
+                .into_iter()
+                .map(|(path, duration)| (series, path, duration)),
+        );
+    }
+    Ok(segments)
 }
 
 fn is_segment_name(name: &str) -> bool {
@@ -1439,22 +1462,34 @@ fn record(
         report.run_written = 0;
     }
     video.previous = start.map(|began| (began, written));
+    let length = Duration::from_secs_f64(written as f64 / fps);
     match (&end, child) {
         // Dropping the process kills it; its unfinished segment is not in the index.
         (End::EncoderFailed(_), _) | (_, None) => {}
         (End::Stopped, Some(process)) => {
             shared.active.store(false, Ordering::Relaxed);
-            finish_encoder(process, inputs)?;
+            finish_encoder(process, inputs, length)?;
         }
         (_, Some(process)) => {
-            let _ = finish_encoder(process, inputs);
+            let _ = finish_encoder(process, inputs, length);
         }
     }
     Ok(end)
 }
 
-fn finish_encoder(mut process: RecordingProcess, inputs: AudioInputs) -> io::Result<()> {
+fn finish_encoder(
+    mut process: RecordingProcess,
+    mut inputs: AudioInputs,
+    length: Duration,
+) -> io::Result<()> {
     process.close_input();
+    // Audio runs slightly behind video, so let it catch up to the last frame.
+    for input in [&mut inputs.desktop, &mut inputs.microphone]
+        .into_iter()
+        .flatten()
+    {
+        input.finish(length);
+    }
     // FFmpeg exits once every input has ended.
     drop(inputs);
     let began = Instant::now();
@@ -1871,7 +1906,13 @@ fn export_segments(
     prefix: &str,
     audio_tracks: &[String],
 ) -> io::Result<PathBuf> {
-    let mut list = File::create(snapshot.join("concat.txt"))?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    // New files only: a recovered folder may hold anything under a fixed name.
+    let list_path = snapshot.join(format!("concat-{nonce}.txt"));
+    let mut list = File::create_new(&list_path)?;
     let mut count = 0;
     let mut intact = true;
     let mut sources = Vec::new();
@@ -1891,8 +1932,8 @@ fn export_segments(
                 let mut null = [0xff; TS_PACKET];
                 null[..4].copy_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
                 bytes.extend(null.repeat(100));
-                name.push_str(".pad");
-                fs::write(snapshot.join(&name), bytes)?;
+                name = format!("{nonce}-{name}.pad");
+                File::create_new(snapshot.join(&name))?.write_all(&bytes)?;
             }
         }
         intact &= valid;
@@ -1912,14 +1953,7 @@ fn export_segments(
             "Corrupt replay segment",
         ));
     }
-    let temp_dir = output_dir.join(format!(
-        ".lith-export-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
+    let temp_dir = output_dir.join(format!(".lith-export-{}-{nonce}", std::process::id()));
     crate::platform::private_dir_builder().create(&temp_dir)?;
     let temp = temp_dir.join("clip.mp4");
     let result = (|| {
@@ -1937,7 +1971,7 @@ fn export_segments(
                 "1",
                 "-i",
             ])
-            .arg(snapshot.join("concat.txt"))
+            .arg(&list_path)
             .args(["-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-n"])
             // Short segments can overlap their neighbour. Clamp DTS only: setts defaults PTS
             // to DTS, so video PTS is passed explicitly. Audio PTS equals DTS and moves with it.
@@ -2486,12 +2520,17 @@ mod tests {
         std::thread::sleep(Duration::from_secs(9));
         // Copied segments of a process that died are joined on the next start.
         let live = fs::read_dir(&output.0).unwrap().next().unwrap().unwrap();
-        let orphan = output.0.join(".lith-recording-4294967295-0");
+        assert!(
+            session::recover(&output.0, "lith").is_empty(),
+            "took a live recording"
+        );
+        let orphan = output.0.join(".lith-recording-1-0");
         fs::create_dir(&orphan).unwrap();
         for entry in fs::read_dir(live.path()).unwrap() {
             let entry = entry.unwrap();
             fs::copy(entry.path(), orphan.join(entry.file_name())).unwrap();
         }
+        fs::write(orphan.join("concat.txt"), b"keep").unwrap();
         let clips = recording.finish().unwrap();
         recorder.stop();
         assert_eq!(clips.len(), 1);
@@ -2507,8 +2546,11 @@ mod tests {
             // Four seconds or more, although the replay holds two.
             assert!(streams[0].1 >= 120, "{streams:?}");
         }
-        // Only the two clips remain; working folders are gone.
-        assert_eq!(fs::read_dir(&output.0).unwrap().count(), 2);
+        // Working folders are gone, except where someone else's file was kept.
+        assert_eq!(fs::read_dir(&output.0).unwrap().count(), 3);
+        let kept = fs::read_dir(&orphan).unwrap().collect::<Vec<_>>();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read(orphan.join("concat.txt")).unwrap(), b"keep");
     }
 
     #[test]
@@ -2691,6 +2733,20 @@ mod tests {
                 .unwrap_or_else(|| panic!("no {key} in {log}"))
         };
         let (video, audio) = (value("black_end:"), value("silence_start: "));
+        recorder.halt();
+        let (_, segments) = completed_segments(&buffer.0, 100).unwrap();
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream=duration"])
+            .args(["-of", "csv=p=0"])
+            .arg(&segments.last().unwrap().0)
+            .output()
+            .unwrap();
+        let ends = String::from_utf8_lossy(&probe.stdout)
+            .split_whitespace()
+            .filter_map(|value| value.trim_matches(',').parse::<f64>().ok())
+            .collect::<Vec<_>>();
+        eprintln!("final segment stream durations {ends:?}");
+        assert!((ends[0] - ends[1]).abs() < 0.06, "tail cut: {ends:?}");
         recorder.stop();
         eprintln!("video cue {video:.3}s, audio cue {audio:.3}s");
         assert!((video - audio).abs() < 0.1, "video {video}, audio {audio}");
@@ -3071,8 +3127,13 @@ mod tests {
         fs::write(snapshot.join("000000002.ts"), b"invalid").unwrap();
         fs::write(snapshot.join("000000001.ts"), b"invalid").unwrap();
         assert!(export_snapshot(&snapshot, &output, "lith", &[2.0, 2.0], &[]).is_err());
+        let list = fs::read_dir(&snapshot)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "txt"))
+            .unwrap();
         assert_eq!(
-            fs::read_to_string(snapshot.join("concat.txt")).unwrap(),
+            fs::read_to_string(list).unwrap(),
             "file '000000001.ts'\nduration 2.000000\nfile '000000002.ts'\nduration 2.000000\n"
         );
         assert_eq!(fs::read_dir(output).unwrap().count(), 0);

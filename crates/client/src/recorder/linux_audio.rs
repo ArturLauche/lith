@@ -1,4 +1,4 @@
-use super::audio_timeline::{MicrophoneMute, Packet, SampleClock, Timeline};
+use super::audio_timeline::{MicrophoneMute, Packet, SampleClock, Timeline, TimelineEnd};
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -32,6 +32,7 @@ pub(super) struct AudioInput {
     child: Arc<Mutex<Option<Child>>>,
     connected: Arc<AtomicBool>,
     start: Option<SyncSender<Instant>>,
+    end: Arc<TimelineEnd>,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
@@ -172,6 +173,7 @@ impl AudioInput {
             child,
             connected,
             start: None,
+            end: Arc::default(),
             stop: stop.clone(),
             reader: None,
             writer: None,
@@ -190,12 +192,13 @@ impl AudioInput {
         let (start, origin) = mpsc::sync_channel(1);
         audio.start = Some(start);
         let path = audio.path.clone();
+        let end = audio.end.clone();
         audio.writer = Some(
             thread::Builder::new()
                 .name("lith-audio-write".into())
                 .spawn(move || {
                     let Ok(origin) = origin.recv() else { return };
-                    if let Err(error) = send_audio(path, &stop, input, initial, origin, &mute)
+                    if let Err(error) = send_audio(path, &stop, &end, input, initial, origin, &mute)
                         && !stop.load(Ordering::Relaxed)
                     {
                         let _ = writer_error.try_send(error.to_string());
@@ -214,6 +217,22 @@ impl AudioInput {
     /// Whether the source delivered samples since it last failed.
     pub fn connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
+    }
+
+    /// Send audio up to the end of a video of `length`, then close the encoder input.
+    pub fn finish(&mut self, length: Duration) {
+        self.end.set(length, self.rate);
+        self.start.take();
+        // A dead encoder never reads, so leave a stuck writer to the stop flag in `drop`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self
+            .writer
+            .as_ref()
+            .is_some_and(|writer| !writer.is_finished())
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     pub fn error(&self) -> Option<String> {
@@ -352,6 +371,7 @@ fn read_source(
 fn send_audio(
     path: PathBuf,
     stop: &AtomicBool,
+    end: &TimelineEnd,
     input: Receiver<Packet>,
     initial: Packet,
     origin: Instant,
@@ -386,6 +406,10 @@ fn send_audio(
             thread::sleep(wait.min(Duration::from_millis(10)));
             continue;
         }
+        let length = end.clip(&timeline, block.len());
+        if length == 0 {
+            break;
+        }
         for packet in input.try_iter().take(QUEUE) {
             if timeline.pending.len() < QUEUE {
                 timeline.pending.push_back(packet);
@@ -393,7 +417,7 @@ fn send_audio(
         }
         timeline.render(&mut block);
         let applied = mute.apply(&mut block);
-        write_block(&mut pipe, &block, stop)?;
+        write_block(&mut pipe, &block[..length], stop)?;
         mute.acknowledge(applied);
     }
     Ok(())
@@ -579,6 +603,42 @@ mod tests {
             .count();
         eprintln!("{} samples, {jumps} discontinuities", samples.len());
         assert_eq!(jumps, 0);
+        drop(input);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finishing_ends_at_the_video_length_and_survives_a_dead_encoder() {
+        let root = root();
+        let open = || {
+            let mute = MicrophoneMute::new(false);
+            AudioInput::from_command("Synthetic", &root, mute, synthetic_source(3)).unwrap()
+        };
+        let mut unread = open();
+        unread.start(Instant::now());
+        let began = Instant::now();
+        unread.finish(Duration::from_secs(1));
+        drop(unread);
+        assert!(began.elapsed() < Duration::from_secs(4));
+
+        let mut input = open();
+        let mut output = Command::new("cat")
+            .arg(&input.path)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = output.stdout.take().unwrap();
+        let reader = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).unwrap();
+            bytes.len()
+        });
+        input.start(Instant::now());
+        thread::sleep(Duration::from_millis(500));
+        // Not a whole number of blocks, and later than what has been written so far.
+        input.finish(Duration::from_millis(507));
+        assert_eq!(reader.join().unwrap(), 507 * 48 * FRAME_BYTES);
+        output.wait().unwrap();
         drop(input);
         fs::remove_dir_all(root).unwrap();
     }

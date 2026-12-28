@@ -348,16 +348,23 @@ fn store_screen_token(token: &str) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let path = screen_token_path().ok_or_else(|| io::Error::other("no state directory"))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    OpenOptions::new()
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("no state directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(".screen-token-{}", std::process::id()));
+    let _ = std::fs::remove_file(&temporary);
+    let result = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(path)?
-        .write_all(token.as_bytes())
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(token.as_bytes()))
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
 }
 
 #[cfg(unix)]
@@ -411,14 +418,16 @@ async fn start_capture(settings: Settings, mut stop: oneshot::Receiver<()>) -> C
 fn finish_recording(
     recording: Recording,
     recorder: Option<Arc<Mutex<FfmpegRecorder>>>,
+    earlier: Option<tokio::task::JoinHandle<()>>,
     status: Arc<Mutex<Status>>,
 ) -> tokio::task::JoinHandle<()> {
+    recording.request_stop();
     {
         let mut status = status.lock().unwrap();
         status.recording_seconds = None;
         status.note("Finishing recording…");
     }
-    tokio::task::spawn_blocking(move || {
+    let finish = move || {
         let result = recording.finish();
         drop(recorder);
         let mut status = status.lock().unwrap();
@@ -434,6 +443,12 @@ fn finish_recording(
             }
             Err(error) => status.warn(format!("Recording failed: {error}")),
         }
+    };
+    tokio::spawn(async move {
+        if let Some(earlier) = earlier {
+            let _ = earlier.await;
+        }
+        let _ = tokio::task::spawn_blocking(finish).await;
     })
 }
 
@@ -559,8 +574,7 @@ async fn run_backend(
                                 let halted = rec.clone();
                                 let _ = tokio::task::spawn_blocking(move || halted.lock().unwrap().halt()).await;
                                 if let Some(recording) = recording.take() {
-                                    if let Some(earlier) = finishing.take() { let _ = earlier.await; }
-                                    finishing = Some(finish_recording(recording, Some(rec), status.clone()));
+                                    finishing = Some(finish_recording(recording, Some(rec), finishing.take(), status.clone()));
                                 } else {
                                     // An earlier recording may still be collecting from this buffer.
                                     let earlier = finishing.take();
@@ -611,8 +625,7 @@ async fn run_backend(
                         }
                         Some(Command::SetRecording(false)) => {
                             if let Some(recording) = recording.take() {
-                                if let Some(earlier) = finishing.take() { let _ = earlier.await; }
-                                finishing = Some(finish_recording(recording, None, status.clone()));
+                                finishing = Some(finish_recording(recording, None, finishing.take(), status.clone()));
                             }
                         }
                         Some(Command::SetAutoGameDetection(enabled)) => {
@@ -741,7 +754,7 @@ async fn run_backend(
                     _ = tick.tick() => {
                         // A full disk or a failed recorder ends the recording by itself.
                         if let Some(ended) = recording.take_if(|recording| recording.is_finished()) {
-                            finishing = Some(finish_recording(ended, None, status.clone()));
+                            finishing = Some(finish_recording(ended, None, finishing.take(), status.clone()));
                         }
                         status.lock().unwrap().recording_seconds =
                             recording.as_ref().map(|recording| recording.started.elapsed().as_secs());
@@ -794,7 +807,7 @@ async fn run_backend(
             let _ = finishing.await;
         }
         if let Some(recording) = recording.take() {
-            let _ = finish_recording(recording, Some(rec), status.clone()).await;
+            let _ = finish_recording(recording, Some(rec), None, status.clone()).await;
         } else {
             let _ = tokio::task::spawn_blocking(move || drop(rec)).await;
         }

@@ -27,7 +27,15 @@ impl MicrophoneMute {
     }
 
     pub fn apply(&self, block: &mut [u8]) -> bool {
-        let muted = self.requested();
+        let mut muted = self.requested();
+        if !muted {
+            // Withdraw an earlier mute confirmation before live samples can be written, then look
+            // again: a request after this point sees "pending" until a silent block is out.
+            let _ = self
+                .applied
+                .compare_exchange(2, 0, Ordering::AcqRel, Ordering::Acquire);
+            muted = self.requested();
+        }
         if muted {
             block.fill(0);
         }
@@ -80,6 +88,8 @@ pub(super) struct Packet {
 }
 
 /// Largest disagreement between sample count and arrival time that counts as scheduling jitter.
+// shortcut: a source clock that drifts from the system clock jumps once per 80 ms of drift, about
+// every 25 minutes at 50 ppm; resample if long recordings show it.
 #[cfg(unix)]
 const MAX_JITTER: Duration = Duration::from_millis(80);
 
@@ -104,6 +114,32 @@ impl SampleClock {
             .unwrap_or(observed);
         self.next = Some(start + duration);
         start
+    }
+}
+
+/// Where a timeline ends, set once the last video frame is known.
+pub(super) struct TimelineEnd(std::sync::atomic::AtomicI64);
+
+impl Default for TimelineEnd {
+    fn default() -> Self {
+        Self(i64::MAX.into())
+    }
+}
+
+impl TimelineEnd {
+    pub fn set(&self, length: std::time::Duration, rate: u32) {
+        let position = (length.as_secs_f64() * f64::from(rate)).round() as i64;
+        self.0.store(position, Ordering::Release);
+    }
+
+    /// Bytes of the next block that belong before the end; zero once the timeline is complete.
+    pub fn clip(&self, timeline: &Timeline, block: usize) -> usize {
+        let left = self
+            .0
+            .load(Ordering::Acquire)
+            .saturating_sub(timeline.position);
+        let frames = (block / timeline.frame_bytes) as i64;
+        left.clamp(0, frames) as usize * timeline.frame_bytes
     }
 }
 
@@ -171,6 +207,13 @@ mod tests {
         assert_eq!(captured_while_muted, [0; 4]);
         mute.acknowledge(false);
         assert_eq!(mute.status(), MicrophoneMuteStatus::Confirmed(false));
+        // Muting while a live block is still being written must not look confirmed.
+        mute.request(true).unwrap();
+        mute.acknowledge(true);
+        mute.request(false).unwrap();
+        assert!(!mute.apply(&mut captured_while_muted));
+        mute.request(true).unwrap();
+        assert_eq!(mute.status(), MicrophoneMuteStatus::Pending(true));
         mute.set_available(false);
         assert_eq!(mute.status(), MicrophoneMuteStatus::Unavailable);
     }

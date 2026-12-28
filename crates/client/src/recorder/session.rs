@@ -1,6 +1,6 @@
 //! Continuous recording: finished replay segments are copied beside the clips and joined on stop.
 
-use super::{Shared, completed_segments, export_segments};
+use super::{Shared, all_segments, export_segments};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 const PREFIX: &str = ".lith-recording-";
 const INDEX: &str = "index.csv";
 const TRACKS: &str = "tracks.txt";
+/// Held while a Lith process owns the folder; the system releases it if the process dies.
+const LOCK: &str = "lock";
 /// Copy often enough that pruning, which keeps at least two spare segments, never wins.
 const POLL: Duration = Duration::from_millis(500);
-/// Stop recording before the clip folder's disk is full. Joining needs a second copy.
+/// Space left free in the clip folder beyond what joining the recording needs.
 const MIN_FREE: u64 = 512 * 1024 * 1024;
 
 pub struct Recording {
@@ -64,6 +66,12 @@ impl Recording {
     }
 }
 
+struct Folder {
+    path: PathBuf,
+    series: u32,
+    lock: File,
+}
+
 fn collect(
     buffer: &Path,
     output: &Path,
@@ -74,65 +82,64 @@ fn collect(
     // Segments finished before the start are replay, not recording.
     let mut last = {
         let _lock = shared.gate.lock().unwrap();
-        newest(&completed_segments(buffer, usize::MAX)?.1)
+        all_segments(buffer)?.pop().map(|(_, path, _)| path)
     };
-    let mut series = None;
-    let mut folder: Option<PathBuf> = None;
-    let mut folders = Vec::new();
+    let mut folders: Vec<Folder> = Vec::new();
+    let mut staged = 0;
     let mut deadline = None;
-    loop {
+    'recording: loop {
         // Read before copying, so the final segments of a stopped recorder are still collected.
         let ended = shared.done.load(Ordering::Relaxed);
-        let (current, segments) = {
+        let segments = {
             let _lock = shared.gate.lock().unwrap();
             // Keep what was copied if the buffer disappears.
-            let Ok((current, segments)) = completed_segments(buffer, usize::MAX) else {
+            let Ok(segments) = all_segments(buffer) else {
                 break;
             };
             // Open files stay readable after pruning.
-            let segments = segments
+            segments
                 .into_iter()
-                .filter(|(path, _)| Some(path) > last.as_ref())
-                .map(|(path, duration)| Ok((File::open(&path)?, path, duration)))
-                .collect::<io::Result<Vec<_>>>()?;
-            (current, segments)
+                .filter(|(_, path, _)| Some(path) > last.as_ref())
+                .map(|(series, path, duration)| Ok((File::open(&path)?, series, path, duration)))
+                .collect::<io::Result<Vec<_>>>()?
         };
         let copied = !segments.is_empty();
-        for (mut source, path, duration) in segments {
-            if series != Some(current) || folder.is_none() {
-                series = Some(current);
+        for (mut source, series, path, duration) in segments {
+            // Joining writes a second copy while the first still exists.
+            let size = source.metadata()?.len();
+            let needed = staged + size * 2 + MIN_FREE;
+            if crate::platform::free_space(output).is_some_and(|free| free < needed) {
+                *shared.warning.lock().unwrap() =
+                    Some("Recording stopped: the clip folder is almost full.".into());
+                break 'recording;
+            }
+            if folders.last().is_none_or(|folder| folder.series != series) {
                 let tracks = shared
                     .report
                     .lock()
                     .unwrap()
                     .audio_tracks
-                    .get(&current)
+                    .get(&series)
                     .cloned();
-                let next = create_folder(output, &tracks.unwrap_or_default())?;
-                folders.push(next.clone());
-                folder = Some(next);
+                folders.push(create_folder(output, series, &tracks.unwrap_or_default())?);
             }
-            if let (Some(folder), Some(name)) = (&folder, path.file_name()) {
-                let mut target = File::create_new(folder.join(name))?;
+            if let (Some(folder), Some(name)) = (folders.last(), path.file_name()) {
+                let mut target = File::create_new(folder.path.join(name))?;
                 io::copy(&mut source, &mut target)?;
+                staged += size;
                 // Listed only once complete, so recovery never sees a partial segment.
                 writeln!(
                     OpenOptions::new()
                         .append(true)
                         .create(true)
-                        .open(folder.join(INDEX))?,
+                        .open(folder.path.join(INDEX))?,
                     "{},{duration:.6}",
                     name.to_string_lossy()
                 )?;
             }
             last = Some(path);
         }
-        let full = crate::platform::free_space(output).is_some_and(|free| free < MIN_FREE);
-        if full {
-            *shared.warning.lock().unwrap() =
-                Some("Recording stopped: the clip folder is almost full.".into());
-        }
-        if ended || full {
+        if ended {
             break;
         }
         if stop.load(Ordering::Relaxed) {
@@ -148,7 +155,7 @@ fn collect(
     }
     let mut clips = Vec::new();
     for folder in folders {
-        clips.push(join(&folder, output, prefix)?);
+        clips.push(join(&folder.path, folder.lock, output, prefix)?);
     }
     if clips.is_empty() {
         return Err(io::Error::other("Nothing was recorded"));
@@ -156,17 +163,15 @@ fn collect(
     Ok(clips)
 }
 
-fn newest(segments: &[(PathBuf, f64)]) -> Option<PathBuf> {
-    segments.last().map(|(path, _)| path.clone())
-}
-
-fn create_folder(output: &Path, tracks: &[String]) -> io::Result<PathBuf> {
+fn create_folder(output: &Path, series: u32, tracks: &[String]) -> io::Result<Folder> {
     for nonce in 0..1000 {
-        let folder = output.join(format!("{PREFIX}{}-{nonce}", std::process::id()));
-        match crate::platform::private_dir_builder().create(&folder) {
+        let path = output.join(format!("{PREFIX}{}-{nonce}", std::process::id()));
+        match crate::platform::private_dir_builder().create(&path) {
             Ok(()) => {
-                fs::write(folder.join(TRACKS), tracks.join("\n"))?;
-                return Ok(folder);
+                let lock = File::create_new(path.join(LOCK))?;
+                lock.try_lock().map_err(io::Error::other)?;
+                fs::write(path.join(TRACKS), tracks.join("\n"))?;
+                return Ok(Folder { path, series, lock });
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -175,31 +180,70 @@ fn create_folder(output: &Path, tracks: &[String]) -> io::Result<PathBuf> {
     Err(io::Error::other("Could not create a recording folder"))
 }
 
-/// Join a recording folder into a clip. The folder is removed only after the clip is published.
-fn join(folder: &Path, output: &Path, prefix: &str) -> io::Result<PathBuf> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid recording index");
+/// Join a locked recording folder into a clip, then remove the files Lith put there.
+fn join(folder: &Path, lock: File, output: &Path, prefix: &str) -> io::Result<PathBuf> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid recording folder");
+    let regular = |path: &Path| fs::symlink_metadata(path).is_ok_and(|file| file.is_file());
+    if !regular(&folder.join(INDEX)) || !regular(&folder.join(TRACKS)) {
+        return Err(invalid());
+    }
     let segments = fs::read_to_string(folder.join(INDEX))?
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'))
         .map(|line| {
             let (name, duration) = line.trim_end().split_once(',').ok_or_else(invalid)?;
-            if !super::is_segment_name(name) {
+            let path = folder.join(name);
+            if !super::is_segment_name(name) || !regular(&path) {
                 return Err(invalid());
             }
             let duration = duration.parse::<f64>().map_err(|_| invalid())?;
-            Ok((folder.join(name), duration))
+            Ok((path, duration))
         })
         .collect::<io::Result<Vec<_>>>()?;
     let tracks = fs::read_to_string(folder.join(TRACKS))?
         .lines()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let clip = export_segments(folder, &segments, output, prefix, &tracks)?;
-    let _ = fs::remove_dir_all(folder);
+    // Export intermediates get their own folder, so nothing else here is touched.
+    let staging = output.join(format!(
+        ".lith-join-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    crate::platform::private_dir_builder().create(&staging)?;
+    let result = (|| {
+        let staged = segments
+            .iter()
+            .map(|(path, duration)| {
+                let target = staging.join(path.file_name().ok_or_else(invalid)?);
+                // Filesystems without hard links need the copy; exports there use more space.
+                if let Some(mut source) = crate::platform::snapshot_file(path, &target)? {
+                    io::copy(&mut source, &mut File::create_new(&target)?)?;
+                }
+                Ok((target, *duration))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        export_segments(&staging, &staged, output, prefix, &tracks)
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    let clip = result?;
+    // Without its index the folder is no longer recoverable, so remove that first.
+    let _ = fs::remove_file(folder.join(INDEX));
+    for (path, _) in &segments {
+        let _ = fs::remove_file(path);
+    }
+    let _ = fs::remove_file(folder.join(TRACKS));
+    drop(lock);
+    let _ = fs::remove_file(folder.join(LOCK));
+    // Fails, and keeps the folder, if anything else is in it.
+    let _ = fs::remove_dir(folder);
     Ok(clip)
 }
 
-/// Join recordings left in the clip folder by a Lith process that no longer runs.
+/// Join recordings that a Lith process left in the clip folder when it died.
 pub fn recover(output: &Path, prefix: &str) -> Vec<Result<PathBuf, String>> {
     let Ok(entries) = fs::read_dir(output) else {
         return Vec::new();
@@ -207,18 +251,22 @@ pub fn recover(output: &Path, prefix: &str) -> Vec<Result<PathBuf, String>> {
     entries
         .filter_map(Result::ok)
         .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .strip_prefix(PREFIX)
-                .and_then(|name| name.split('-').next()?.parse().ok())
-                .is_some_and(|pid| !super::process_may_be_alive(pid))
+            entry.file_name().to_string_lossy().starts_with(PREFIX)
                 && entry.file_type().is_ok_and(|kind| kind.is_dir())
                 && entry.path().join(INDEX).exists()
         })
-        .map(|entry| {
-            join(&entry.path(), output, prefix)
-                .map_err(|error| format!("{}: {error}", entry.path().display()))
+        .filter_map(|entry| {
+            let folder = entry.path();
+            let lock = OpenOptions::new()
+                .write(true)
+                .open(folder.join(LOCK))
+                .ok()?;
+            // Another recording or recovery owns this folder.
+            lock.try_lock().ok()?;
+            Some(
+                join(&folder, lock, output, prefix)
+                    .map_err(|error| format!("{}: {error}", folder.display())),
+            )
         })
         .collect()
 }

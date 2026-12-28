@@ -1,5 +1,5 @@
 use super::audio_timeline::MicrophoneMute;
-use super::audio_timeline::{Packet, Timeline};
+use super::audio_timeline::{Packet, Timeline, TimelineEnd};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::fs::File;
@@ -92,6 +92,7 @@ pub(super) struct AudioInput {
     pub channels: u16,
     _stream: cpal::Stream,
     start: Option<SyncSender<Instant>>,
+    end: Arc<TimelineEnd>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     errors: Receiver<String>,
@@ -218,6 +219,8 @@ impl AudioInput {
         let (start, origin) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        let end = Arc::new(TimelineEnd::default());
+        let worker_end = end.clone();
         let worker_mute = mute.clone();
         let worker = thread::spawn(move || {
             let Ok(origin) = origin.recv() else { return };
@@ -239,8 +242,15 @@ impl AudioInput {
                 position: 0,
                 pending: VecDeque::new(),
             };
-            if let Err(error) = send_audio(pipe, &stopped, input, timeline, current, worker_mute)
-                && !stopped.load(Ordering::Relaxed)
+            if let Err(error) = send_audio(
+                pipe,
+                &stopped,
+                &worker_end,
+                input,
+                timeline,
+                current,
+                worker_mute,
+            ) && !stopped.load(Ordering::Relaxed)
             {
                 let _ = send_error.try_send(error.to_string());
             }
@@ -253,6 +263,7 @@ impl AudioInput {
             channels: config.channels,
             _stream: stream,
             start: Some(start),
+            end,
             stop,
             worker: Some(worker),
             errors,
@@ -263,6 +274,22 @@ impl AudioInput {
     pub fn start(&mut self, time: Instant) {
         if let Some(start) = self.start.take() {
             let _ = start.try_send(time);
+        }
+    }
+
+    /// Send audio up to the end of a video of `length`, then close the encoder input.
+    pub fn finish(&mut self, length: Duration) {
+        self.end.set(length, self.rate);
+        self.start.take();
+        // A dead encoder never reads, so leave a stuck worker to the stop flag in `drop`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -332,6 +359,7 @@ fn open_pipe(path: &str) -> io::Result<File> {
 fn send_audio(
     mut pipe: File,
     stop: &AtomicBool,
+    end: &TimelineEnd,
     input: Receiver<Packet>,
     mut timeline: Timeline,
     device_unchanged: impl Fn() -> bool,
@@ -368,6 +396,10 @@ fn send_audio(
             thread::sleep(wait.min(Duration::from_millis(10)));
             continue;
         }
+        let length = end.clip(&timeline, block.len());
+        if length == 0 {
+            break;
+        }
         for packet in input.try_iter().take(QUEUE) {
             if timeline.pending.len() < QUEUE {
                 timeline.pending.push_back(packet);
@@ -375,7 +407,7 @@ fn send_audio(
         }
         timeline.render(&mut block);
         let applied_mute = mute.as_ref().map(|mute| mute.apply(&mut block));
-        let mut bytes = block.as_slice();
+        let mut bytes = &block[..length];
         let deadline = Instant::now() + Duration::from_secs(5);
         while !bytes.is_empty() && !stop.load(Ordering::Relaxed) {
             match pipe.write(bytes)? {
@@ -417,6 +449,7 @@ mod tests {
                 send_audio(
                     pipe,
                     audio_stop,
+                    &TimelineEnd::default(),
                     input,
                     Timeline {
                         origin,
@@ -485,6 +518,7 @@ mod tests {
                 send_audio(
                     pipe,
                     audio_stop,
+                    &TimelineEnd::default(),
                     input,
                     Timeline {
                         origin,
