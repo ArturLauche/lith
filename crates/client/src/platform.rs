@@ -128,6 +128,33 @@ pub fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     Ok(path)
 }
 
+/// Free bytes for this user on the filesystem that holds `path`.
+pub fn free_space(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+        (unsafe { libc::statvfs(path.as_ptr(), &mut stats) } == 0)
+            .then(|| stats.f_bavail as u64 * stats.f_frsize as u64)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let path = wide_path(path).ok()?;
+        let mut free = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free)
+    }
+}
+
 pub fn publish(source: &Path, destination: &Path) -> io::Result<()> {
     match fs::hard_link(source, destination) {
         Ok(()) => Ok(()),

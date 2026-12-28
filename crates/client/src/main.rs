@@ -438,6 +438,9 @@ async fn run_backend(
                                 status.available_seconds = 0.0;
                                 status.buffer_bytes = 0;
                                 status.target_seconds = settings.duration;
+                                status.target_fps = settings.fps;
+                                status.source.clear();
+                                (status.frames_written, status.frames_dropped, status.frames_skipped) = (0, 0, 0);
                                 status.encoder.clear();
                                 status.audio.clear();
                                 status.microphone_mute = MicrophoneMuteStatus::Unavailable;
@@ -614,10 +617,15 @@ async fn run_backend(
                             (state.encoder, state.audio) = (report.encoder, report.audio);
                             state.microphone_mute = report.microphone_mute;
                             (state.available_seconds, state.buffer_bytes) = (report.available_seconds, report.bytes);
-                            if let Some(warning) = rec.warning.lock().unwrap().take() {
+                            state.source = report.source;
+                            state.frames_written = report.written;
+                            state.frames_dropped = report.dropped;
+                            state.frames_skipped = report.skipped;
+                            state.storage_free = report.storage_free;
+                            if let Some(warning) = rec.take_warning() {
                                 state.note(warning);
                             }
-                            if !failed && rec.active.load(std::sync::atomic::Ordering::Relaxed) {
+                            if !failed && rec.is_active() {
                                 state.state = "Recording".into();
                             }
                         }

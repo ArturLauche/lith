@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(any(unix, test))]
+use std::time::Duration;
 use std::time::Instant;
 
 use super::MicrophoneMuteStatus;
@@ -38,11 +40,13 @@ impl MicrophoneMute {
     }
 
     pub fn request(&self, muted: bool) -> Result<(), &'static str> {
-        if !self.available.load(Ordering::Acquire) {
-            return Err("Microphone input is unavailable");
-        }
+        // Keep the choice even while disconnected, so a returning microphone respects it.
         self.requested.store(muted, Ordering::Release);
-        Ok(())
+        if self.available.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err("Microphone input is unavailable; the choice applies if it returns")
+        }
     }
 
     pub fn set_available(&self, available: bool) {
@@ -73,6 +77,34 @@ impl MicrophoneMute {
 pub(super) struct Packet {
     pub time: Instant,
     pub data: Vec<u8>,
+}
+
+/// Largest disagreement between sample count and arrival time that counts as scheduling jitter.
+#[cfg(unix)]
+const MAX_JITTER: Duration = Duration::from_millis(80);
+
+/// Stamps untimed PCM by sample count, so arrival jitter cannot open gaps between blocks.
+#[cfg(unix)]
+#[derive(Default)]
+pub(super) struct SampleClock {
+    next: Option<Instant>,
+}
+
+#[cfg(unix)]
+impl SampleClock {
+    /// Start time of a block of `duration` that finished arriving at `arrival`.
+    pub fn stamp(&mut self, arrival: Instant, duration: Duration) -> Instant {
+        let observed = arrival.checked_sub(duration).unwrap_or(arrival);
+        let start = self
+            .next
+            .filter(|next| {
+                next.saturating_duration_since(observed) <= MAX_JITTER
+                    && observed.saturating_duration_since(*next) <= MAX_JITTER
+            })
+            .unwrap_or(observed);
+        self.next = Some(start + duration);
+        start
+    }
 }
 
 pub(super) struct Timeline {
@@ -119,7 +151,6 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn microphone_mute_waits_for_a_complete_block_before_confirmation() {
@@ -193,5 +224,42 @@ mod tests {
         timeline.render(&mut block);
         assert_eq!(block, [4, 4, 5, 5, 0, 0, 0, 0]);
         assert!(timeline.pending.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bursty_blocks_render_without_gaps() {
+        const RATE: u32 = 48_000;
+        const FRAMES: usize = 960;
+        let origin = Instant::now();
+        let period = Duration::from_millis(20);
+        // PipeWire delivers 1024-sample quanta, so 960-sample blocks complete unevenly.
+        let mut clock = SampleClock::default();
+        let mut pending = VecDeque::new();
+        for block in 0..200u32 {
+            let quanta = (f64::from(block + 1) * 960.0 / 1024.0).ceil();
+            let arrival = origin + Duration::from_secs_f64(quanta * 1024.0 / f64::from(RATE));
+            pending.push_back(Packet {
+                time: clock.stamp(arrival, period),
+                data: vec![1; FRAMES * 2],
+            });
+        }
+        let mut timeline = Timeline {
+            origin,
+            rate: RATE,
+            frame_bytes: 2,
+            position: 0,
+            pending,
+        };
+        let mut output = vec![0; FRAMES * 2 * 190];
+        timeline.render(&mut output);
+        let first = output.iter().position(|&sample| sample == 1).unwrap();
+        assert!(output[first..].iter().all(|&sample| sample == 1));
+
+        // A real device gap still re-anchors instead of shifting later audio.
+        let mut clock = SampleClock::default();
+        clock.stamp(origin + period, period);
+        let late = origin + Duration::from_millis(500);
+        assert_eq!(clock.stamp(late, period), late - period);
     }
 }

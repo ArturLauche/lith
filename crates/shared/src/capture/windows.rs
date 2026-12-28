@@ -155,13 +155,7 @@ impl GraphicsCaptureApiHandler for Handler {
         {
             return Err(io::Error::other("unsupported Windows capture format"));
         }
-        if let Some(previous) = self.format {
-            if previous != format {
-                return Err(io::Error::other(
-                    "Windows capture size changed; restart capture",
-                ));
-            }
-        } else {
+        if self.format != Some(format) {
             self.sender
                 .try_send(FrameMessage::Format(format))
                 .map_err(io::Error::other)?;

@@ -3,11 +3,6 @@ use std::io;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-pub(crate) fn ffmpeg_ok(args: &[&str]) -> bool {
-    ffmpeg_probe(args).unwrap_or(false)
-}
-
 fn ffmpeg_probe(args: &[&str]) -> io::Result<bool> {
     let mut child = Command::new("ffmpeg")
         .args(args)
