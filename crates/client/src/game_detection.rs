@@ -275,13 +275,8 @@ struct Manifest {
     install_dir: String,
 }
 
-/// Identifies a game only when exactly one installed manifest contains the executable or cwd.
-pub fn detect_paths(
-    executable: Option<&Path>,
-    working_directory: Option<&Path>,
-    library_roots: &[PathBuf],
-) -> Option<Game> {
-    let mut matches = Vec::new();
+fn installed_games(library_roots: &[PathBuf]) -> Vec<Game> {
+    let mut games = Vec::new();
     for root in library_roots {
         let steamapps = root.join("steamapps");
         let Ok(entries) = fs::read_dir(&steamapps) else {
@@ -322,23 +317,36 @@ pub fn detect_paths(
             let Some(manifest) = parse_manifest(&text, id) else {
                 continue;
             };
-            let install_dir = steamapps.join("common").join(&manifest.install_dir);
-            let contained = [executable, working_directory]
-                .into_iter()
-                .flatten()
-                .any(|path| path_is_within(path, &install_dir));
-            if contained {
-                matches.push(Game {
-                    app_id: manifest.app_id,
-                    name: manifest.name,
-                    install_dir,
-                });
+            // Steam's compatibility tools run beside every Proton game and are not games.
+            if ["Steam Linux Runtime", "Proton ", "Steamworks Common"]
+                .iter()
+                .any(|tool| manifest.name.starts_with(tool))
+            {
+                continue;
             }
+            let install_dir = steamapps.join("common").join(&manifest.install_dir);
+            games.push(Game {
+                app_id: manifest.app_id,
+                name: manifest.name,
+                install_dir,
+            });
         }
     }
-    matches.sort_by(|a, b| a.app_id.cmp(&b.app_id));
+    games.sort_by(|a, b| a.app_id.cmp(&b.app_id));
+    games
+}
+
+/// Identifies a game only when exactly one installed manifest contains the path.
+fn detect_path(path: &Path, games: &[Game]) -> Option<Game> {
+    let mut matches = games
+        .iter()
+        .filter(|game| path_is_within(path, &game.install_dir))
+        .collect::<Vec<_>>();
     matches.dedup_by(|a, b| a.app_id == b.app_id);
-    (matches.len() == 1).then(|| matches.remove(0))
+    match matches[..] {
+        [game] => Some(game.clone()),
+        _ => None,
+    }
 }
 
 #[cfg(windows)]
@@ -470,6 +478,7 @@ fn tokenize_vdf(text: &str) -> Option<Vec<String>> {
 pub fn detect_current_user(library_roots: &[PathBuf]) -> Option<Game> {
     use std::os::unix::fs::MetadataExt;
     let uid = unsafe { libc::geteuid() };
+    let games = installed_games(library_roots);
     let mut found: Option<Game> = None;
     let mut ambiguous = false;
     for entry in fs::read_dir("/proc").ok()?.flatten() {
@@ -501,7 +510,7 @@ pub fn detect_current_user(library_roots: &[PathBuf]) -> Option<Game> {
                 )
             });
         if is_wine {
-            if let Some(game) = detect_paths(None, cwd.as_deref(), library_roots) {
+            if let Some(game) = cwd.as_deref().and_then(|path| detect_path(path, &games)) {
                 if found
                     .as_ref()
                     .is_some_and(|existing| existing.app_id != game.app_id)
@@ -510,7 +519,10 @@ pub fn detect_current_user(library_roots: &[PathBuf]) -> Option<Game> {
                 }
                 found = Some(game);
             }
-        } else if let Some(game) = detect_paths(executable.as_deref(), None, library_roots) {
+        } else if let Some(game) = executable
+            .as_deref()
+            .and_then(|path| detect_path(path, &games))
+        {
             if found
                 .as_ref()
                 .is_some_and(|existing| existing.app_id != game.app_id)
@@ -536,6 +548,7 @@ pub fn detect_current_user(library_roots: &[PathBuf]) -> Option<Game> {
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
+    let games = installed_games(library_roots);
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return None;
@@ -557,7 +570,7 @@ pub fn detect_current_user(library_roots: &[PathBuf]) -> Option<Game> {
                 != 0
             {
                 let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize]));
-                if let Some(game) = detect_paths(Some(&path), None, library_roots) {
+                if let Some(game) = detect_path(&path, &games) {
                     if found
                         .as_ref()
                         .is_some_and(|existing| existing.app_id != game.app_id)
@@ -606,7 +619,7 @@ mod tests {
         write_manifest(&steamapps, "570", MODERN);
         let exe = root.join("steamapps/common/Fixture Game/bin/game.exe");
         assert_eq!(
-            detect_paths(Some(&exe), None, std::slice::from_ref(&root))
+            detect_path(&exe, &installed_games(std::slice::from_ref(&root)))
                 .unwrap()
                 .app_id,
             "570"
@@ -619,9 +632,14 @@ mod tests {
         let (root, steamapps) = fixture();
         write_manifest(&steamapps, "570", MODERN);
         let cwd = root.join("steamapps/common/Fixture Game");
-        assert!(detect_paths(None, Some(&cwd), std::slice::from_ref(&root)).is_some());
+        assert!(detect_path(&cwd, &installed_games(std::slice::from_ref(&root))).is_some());
+        let runtime = MODERN
+            .replace("570", "1628350")
+            .replace("Dota 2", "Steam Linux Runtime 3.0 (sniper)");
+        write_manifest(&steamapps, "1628350", &runtime);
+        assert_eq!(installed_games(std::slice::from_ref(&root)).len(), 1);
         write_manifest(&steamapps, "730", &MODERN.replace("570", "730"));
-        assert!(detect_paths(None, Some(&cwd), std::slice::from_ref(&root)).is_none());
+        assert!(detect_path(&cwd, &installed_games(std::slice::from_ref(&root))).is_none());
         write_manifest(&steamapps, "999", "not vdf");
         assert!(
             parse_manifest(
