@@ -1,5 +1,5 @@
 use super::app_audio;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -11,7 +11,11 @@ use std::time::{Duration, Instant};
 const FRAMES: usize = 960;
 const SAMPLES: usize = FRAMES * 2;
 const MAX_TAPS: usize = 8;
-const SCAN_INTERVAL: Duration = Duration::from_millis(250);
+/// Blocks buffered per application before mixing, so uneven delivery does not cause dropouts.
+const PREBUFFER: usize = 3;
+const MAX_BUFFERED: usize = 8;
+const PERIOD: Duration = Duration::from_millis(20);
+const RECONNECT: Duration = Duration::from_millis(250);
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const DISCOVERY_STALE_AFTER: Duration = Duration::from_secs(2);
 
@@ -91,10 +95,34 @@ impl Drop for Capture {
     }
 }
 
+/// Releases one block per mixer tick once enough are queued to ride out delivery jitter.
+#[derive(Default)]
+struct JitterBuffer {
+    blocks: VecDeque<[i16; SAMPLES]>,
+    primed: bool,
+}
+
+impl JitterBuffer {
+    fn push(&mut self, block: [i16; SAMPLES]) {
+        self.blocks.push_back(block);
+        if self.blocks.len() > MAX_BUFFERED {
+            self.blocks.drain(..self.blocks.len() - PREBUFFER);
+        }
+    }
+
+    fn pop(&mut self) -> Option<[i16; SAMPLES]> {
+        self.primed |= self.blocks.len() >= PREBUFFER;
+        let block = self.primed.then(|| self.blocks.pop_front()).flatten();
+        self.primed = block.is_some();
+        block
+    }
+}
+
 struct Tap {
     app_id: String,
     child: Child,
     frames: Receiver<[i16; SAMPLES]>,
+    buffer: JitterBuffer,
     reader_alive: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
 }
@@ -107,6 +135,7 @@ impl Tap {
                 "--rate=48000",
                 "--channels=2",
                 "--format=s16",
+                "--latency=20ms",
                 "--target",
             ])
             .arg(serial.to_string())
@@ -120,7 +149,7 @@ impl Tap {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("pw-record did not provide its raw audio output"))?;
-        let (frames_tx, frames_rx) = mpsc::sync_channel(2);
+        let (frames_tx, frames_rx) = mpsc::sync_channel(MAX_BUFFERED);
         let reader_alive = Arc::new(AtomicBool::new(true));
         let thread_alive = reader_alive.clone();
         let reader = thread::Builder::new()
@@ -138,6 +167,7 @@ impl Tap {
             app_id: app_id.to_owned(),
             child,
             frames: frames_rx,
+            buffer: JitterBuffer::default(),
             reader_alive,
             reader: Some(reader),
         })
@@ -178,11 +208,15 @@ fn resolve(
     stop: Arc<AtomicBool>,
     enabled: bool,
 ) {
-    while !stop.load(Ordering::Relaxed) {
-        if enabled {
-            let _ = sender.try_send(app_audio::discover());
+    while enabled && !stop.load(Ordering::Relaxed) {
+        let result = app_audio::watch(|applications| {
+            let _ = sender.try_send(Ok(applications));
+            !stop.load(Ordering::Relaxed)
+        });
+        if let Err(error) = result {
+            let _ = sender.try_send(Err(error));
         }
-        thread::sleep(SCAN_INTERVAL);
+        thread::sleep(RECONNECT);
     }
 }
 
@@ -193,12 +227,12 @@ fn run(
     resolved: Receiver<Result<Vec<app_audio::Application>, String>>,
     stop: Arc<AtomicBool>,
 ) {
-    let period = Duration::from_millis(20);
     let mut due = Instant::now();
     let mut next_status = Instant::now();
     let mut last_resolution = Instant::now();
     let mut taps = HashMap::<(String, u64), Tap>::new();
     let mut discovery_stale = false;
+    let mut overflow = false;
 
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -207,7 +241,7 @@ fn run(
             latest = Some(update);
         }
         if let Some(Ok(applications)) = latest {
-            refresh_taps(&selected, applications, &mut taps);
+            overflow = refresh_taps(&selected, applications, &mut taps);
             last_resolution = now;
             discovery_stale = false;
         }
@@ -221,12 +255,11 @@ fn run(
 
         if now >= due {
             let mut mixed = [0i32; SAMPLES];
-            for tap in taps.values() {
-                let mut newest = None;
+            for tap in taps.values_mut() {
                 while let Ok(samples) = tap.frames.try_recv() {
-                    newest = Some(samples);
+                    tap.buffer.push(samples);
                 }
-                if let Some(samples) = newest {
+                if let Some(samples) = tap.buffer.pop() {
                     mix_into(&mut mixed, &samples);
                 }
             }
@@ -237,18 +270,19 @@ fn run(
                     .map(|sample| sample.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
             );
             let _ = pcm.try_send(PcmChunk {
-                timestamp: due,
+                timestamp: due.checked_sub(PERIOD * PREBUFFER as u32).unwrap_or(due),
                 samples,
             });
-            due = if now.duration_since(due) > period {
-                now + period
+            // Catch up after a short stall; skipping ticks would drop buffered audio.
+            due = if now.duration_since(due) > PERIOD * MAX_BUFFERED as u32 {
+                now + PERIOD
             } else {
-                due + period
+                due + PERIOD
             };
         }
 
         if now >= next_status {
-            let current = make_status(&selected, &taps, discovery_stale);
+            let current = make_status(&selected, &taps, discovery_stale, overflow);
             let _ = status.try_send(current);
             next_status = now + STATUS_INTERVAL;
         }
@@ -259,28 +293,24 @@ fn run(
     }
 }
 
+/// Start and stop taps to match the selection. Returns whether streams exceeded the tap limit.
 fn refresh_taps(
     selected: &[String],
     applications: Vec<app_audio::Application>,
     taps: &mut HashMap<(String, u64), Tap>,
-) {
+) -> bool {
     let by_id = applications
         .into_iter()
         .filter(|application| application.stable)
         .map(|application| (application.id.clone(), application))
         .collect::<HashMap<_, _>>();
     let mut desired = Vec::new();
-    let mut overflow = false;
     for app_id in selected {
         let Some(application) = by_id.get(app_id) else {
             continue;
         };
         if !application.stable || application.serials.len() != application.streams.len() {
             continue;
-        }
-        if desired.len() + application.serials.len() > MAX_TAPS {
-            overflow = true;
-            break;
         }
         desired.extend(
             application
@@ -290,30 +320,20 @@ fn refresh_taps(
                 .map(|serial| (app_id.clone(), serial)),
         );
     }
-    if overflow {
-        taps.clear();
-        return;
-    }
+    let overflow = desired.len() > MAX_TAPS;
+    desired.truncate(MAX_TAPS);
     let wanted = desired.iter().cloned().collect::<HashSet<_>>();
     taps.retain(|key, _| wanted.contains(key));
-    let mut failed = false;
     for (app_id, serial) in desired {
         let key = (app_id.clone(), serial);
         if let std::collections::hash_map::Entry::Vacant(entry) = taps.entry(key) {
-            match Tap::start(&app_id, serial) {
-                Ok(tap) => {
-                    entry.insert(tap);
-                }
-                Err(_) => {
-                    failed = true;
-                    break;
-                }
+            // A failed tap is retried on the next refresh and reported as unavailable until then.
+            if let Ok(tap) = Tap::start(&app_id, serial) {
+                entry.insert(tap);
             }
         }
     }
-    if failed {
-        taps.clear();
-    }
+    overflow
 }
 
 fn mix_into(destination: &mut [i32], source: &[i16; SAMPLES]) {
@@ -326,6 +346,7 @@ fn make_status(
     selected: &[String],
     taps: &HashMap<(String, u64), Tap>,
     discovery_stale: bool,
+    overflow: bool,
 ) -> SourceStatus {
     let active = taps
         .values()
@@ -355,6 +376,11 @@ fn make_status(
                     unavailable.join(", ")
                 )
             })
+        })
+        .or_else(|| {
+            overflow.then(|| {
+                format!("Selected applications opened more than {MAX_TAPS} streams; the rest are not recorded.")
+            })
         });
     SourceStatus {
         active_applications,
@@ -375,7 +401,7 @@ mod tests {
 
     #[test]
     fn selected_application_status_is_silent_and_explicit_when_missing() {
-        let status = make_status(&["missing.app".into()], &HashMap::new(), false);
+        let status = make_status(&["missing.app".into()], &HashMap::new(), false, false);
         assert_eq!(status.unavailable_applications, ["missing.app"]);
         assert!(
             status
@@ -388,7 +414,7 @@ mod tests {
 
     #[test]
     fn stale_discovery_stops_selected_capture() {
-        let status = make_status(&["selected.app".into()], &HashMap::new(), true);
+        let status = make_status(&["selected.app".into()], &HashMap::new(), true, false);
         assert_eq!(status.unavailable_applications, ["selected.app"]);
         assert!(
             status
@@ -401,7 +427,7 @@ mod tests {
 
     #[test]
     fn empty_allowlist_is_silence_with_warning() {
-        let status = make_status(&[], &HashMap::new(), false);
+        let status = make_status(&[], &HashMap::new(), false, false);
         assert!(status.active_applications.is_empty());
         assert!(
             status
@@ -410,6 +436,33 @@ mod tests {
                 .unwrap()
                 .contains("allowlist is empty")
         );
+    }
+
+    #[test]
+    fn jitter_buffer_loses_nothing_with_uneven_delivery() {
+        for quantum in [256u32, 512, 1024, 2048] {
+            let mut buffer = JitterBuffer::default();
+            let (mut received, mut next, mut played) = (0, 0i16, Vec::new());
+            for tick in 1..=500u32 {
+                // Whole quanta that arrived by this 960-frame tick.
+                let arrived = tick * FRAMES as u32 / quantum * quantum;
+                while received + FRAMES as u32 <= arrived {
+                    buffer.push([next; SAMPLES]);
+                    next += 1;
+                    received += FRAMES as u32;
+                }
+                played.push(buffer.pop().map(|block| block[0]));
+            }
+            let first = played.iter().position(Option::is_some).unwrap();
+            assert!(first <= 6);
+            for (index, block) in played[first..].iter().enumerate() {
+                assert_eq!(*block, Some(index as i16), "quantum {quantum}");
+            }
+        }
+        let mut buffer = JitterBuffer::default();
+        (0..100).for_each(|block| buffer.push([block; SAMPLES]));
+        assert!(buffer.blocks.len() <= MAX_BUFFERED);
+        assert_eq!(buffer.blocks.back().unwrap()[0], 99);
     }
 
     #[test]
@@ -481,6 +534,11 @@ mod tests {
             statuses.try_iter().collect::<Vec<_>>()
         );
         assert!(selected_440 > 1_000.0);
+        let mut silence = selected
+            .chunk_by(|a, b| (*a == 0) == (*b == 0))
+            .filter(|run| run[0] == 0)
+            .map(<[i16]>::len);
+        assert!(silence.all(|run| run < 32), "dropout in selected audio");
         // The finite capture window leaks a little energy into the other tone bin.
         assert!(forbidden_880 < selected_440 * 0.01);
 
