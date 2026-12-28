@@ -19,6 +19,7 @@ use ashpd::desktop::{PersistMode, Session, SessionPortal};
 #[cfg(unix)]
 use futures_util::StreamExt;
 use recorder::{FfmpegRecorder, MicrophoneMuteStatus, Settings};
+use std::collections::VecDeque;
 #[cfg(unix)]
 use std::fs::OpenOptions;
 use std::io;
@@ -47,6 +48,34 @@ pub struct Status {
     pub exporting: bool,
     pub export_revision: u64,
     pub last_export: Option<PathBuf>,
+    /// Negotiated capture size and pixel format; empty until capture starts.
+    pub source: String,
+    pub target_fps: u32,
+    pub frames_written: u64,
+    /// Captured frames discarded because the encoder was busy.
+    pub frames_dropped: u64,
+    /// Output slots skipped after an encoder stall longer than two seconds.
+    pub frames_skipped: u64,
+    /// Free bytes on the filesystem that holds the replay buffer.
+    pub storage_free: Option<u64>,
+    /// Recent notices as Unix seconds and text, oldest first.
+    pub log: VecDeque<(u64, String)>,
+}
+
+const LOG_LIMIT: usize = 100;
+
+impl Status {
+    /// Show a notice and keep it in the bounded log.
+    fn note(&mut self, message: impl Into<String>) {
+        self.notice = message.into();
+        if self.log.len() == LOG_LIMIT {
+            self.log.pop_front();
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs());
+        self.log.push_back((now, self.notice.clone()));
+    }
 }
 
 pub enum Command {
@@ -97,7 +126,7 @@ fn main() -> iced::Result {
             backend_sender,
             backend_status.clone(),
         )) {
-            backend_status.lock().unwrap().notice = e.to_string();
+            backend_status.lock().unwrap().note(e.to_string());
         }
     });
     let result = ui::run(sender.clone(), status);
@@ -350,7 +379,10 @@ async fn run_backend(
         let (socket_stop, socket_cancel) = oneshot::channel();
         let socket_task = tokio::spawn(async move {
             if let Err(e) = socket_server(socket_sender, socket_cancel).await {
-                socket_status.lock().unwrap().notice = format!("Clip command unavailable: {e}");
+                socket_status
+                    .lock()
+                    .unwrap()
+                    .note(format!("Clip command unavailable: {e}"));
             }
         });
         (socket_stop, socket_task)
@@ -448,7 +480,7 @@ async fn run_backend(
                                 }
                                 Err(error) => {
                                     state.microphone_mute = MicrophoneMuteStatus::Unavailable;
-                                    state.notice = format!("Microphone mute unavailable: {error}");
+                                    state.note(format!("Microphone mute unavailable: {error}"));
                                 }
                             }
                         }
@@ -457,7 +489,7 @@ async fn run_backend(
                         }
                         Some(Command::Save(reply)) => {
                             if export.as_ref().is_some_and(|job| !job.is_finished()) {
-                                status.lock().unwrap().notice = "Export already in progress".into();
+                                status.lock().unwrap().note("Export already in progress");
                                 if let Some(reply) = reply { let _ = reply.send(Err("export already in progress".into())); }
                             } else if let Some(rec) = recorder.as_ref().cloned() {
                                 let status = status.clone();
@@ -484,7 +516,7 @@ async fn run_backend(
                                     {
                                         let mut status = status.lock().unwrap();
                                         status.exporting = false;
-                                        status.notice = match &result {
+                                        let notice = match &result {
                                             Ok((path, category_error)) => {
                                                 status.last_export = Some(path.clone());
                                                 status.export_revision = status.export_revision.wrapping_add(1);
@@ -495,11 +527,12 @@ async fn run_backend(
                                             }
                                             Err(e) => format!("Export failed: {e}"),
                                         };
+                                        status.note(notice);
                                     }
                                     if let Some(reply) = reply { let _ = reply.send(result.map(|(path, _)| path)); }
                                 }));
                             } else {
-                                status.lock().unwrap().notice = "Buffer is stopped".into();
+                                status.lock().unwrap().note("Buffer is stopped");
                                 if let Some(reply) = reply { let _ = reply.send(Err("buffer is stopped".into())); }
                             }
                         }
@@ -556,7 +589,7 @@ async fn run_backend(
                                 }
                             }
                             Ok(None) => status.lock().unwrap().state = "Stopped".into(),
-                            Err(e) => { let mut state = status.lock().unwrap(); state.state = "Stopped".into(); state.notice = e; }
+                            Err(e) => { let mut state = status.lock().unwrap(); state.state = "Stopped".into(); state.note(e); }
                         }
                     }
                     _ = tick.tick() => {
@@ -571,7 +604,7 @@ async fn run_backend(
                             failed = true;
                             let mut state = status.lock().unwrap();
                             state.microphone_mute = MicrophoneMuteStatus::Unavailable;
-                            state.notice = error;
+                            state.note(error);
                             state.state = "Recording failed".into();
                             state.shortcut = "Inactive after recording failure".into();
                             state.shortcut_hint.clear();
@@ -582,7 +615,7 @@ async fn run_backend(
                             state.microphone_mute = report.microphone_mute;
                             (state.available_seconds, state.buffer_bytes) = (report.available_seconds, report.bytes);
                             if let Some(warning) = rec.warning.lock().unwrap().take() {
-                                state.notice = warning;
+                                state.note(warning);
                             }
                             if !failed && rec.active.load(std::sync::atomic::Ordering::Relaxed) {
                                 state.state = "Recording".into();
