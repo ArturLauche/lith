@@ -56,7 +56,7 @@ cargo build --locked --release -p lith-client
 ./packaging/package-windows.ps1
 ```
 
-Open **Settings → Audio**, enable desktop audio, and choose the default playback device or a specific output. Lith uses WASAPI loopback, so the selected device is a sound output. When an active output disappears or the system default changes while recording the default, Lith reopens the current device and continues recording. If a device fails at startup, Lith can continue video-only and shows a warning.
+Open **Recording**, enable desktop audio, and choose the default playback device or a specific output. Lith uses WASAPI loopback, so the selected device is a sound output. When an active output disappears or the system default changes while recording the default, Lith reopens the current device and continues recording. If a device fails at startup, Lith can continue video-only and shows a warning.
 
 Set the global Save replay shortcut under **Settings → Shortcuts**, for example `Ctrl+Shift+F9`. The shortcut is registered when the buffer starts and released when it stops. If Windows reports a conflict, change the shortcut and restart the buffer. Ctrl+S with Lith focused and the Save clip button still work.
 
@@ -64,24 +64,24 @@ Windows preferences use `%APPDATA%\Lith`, replay storage uses `%LOCALAPPDATA%\Li
 
 ## Use
 
-1. Open **Settings** to choose a quality preset or set resolution, FPS, bitrate, and replay duration yourself. `Source` uses the captured dimensions. Recording settings take effect the next time you start the buffer.
-2. On **Home**, start the buffer and, on Linux, approve the ScreenCast prompt. The replay meter counts finished segments, including during warm-up.
-3. Use **Save clip** or the shortcut shown on Home. Successful saves appear in **Clips**.
+1. Open **Recording** to choose a quality preset or set resolution, FPS, bitrate, and replay duration yourself. `Source` uses the captured dimensions. Recording settings take effect the next time you start the buffer.
+2. On **Overview**, start the buffer and, on Linux, approve the ScreenCast prompt. The replay meter counts finished segments, including during warm-up.
+3. Use **Save replay** or the shortcut shown on Overview. Successful saves appear in **Clips**.
 4. Open **Clips** to search and sort the current output folder or open, rename, and delete an existing MP4. Delete removes the file after confirmation.
 
 Select a clip and use **Smart Export** to set a maximum size in MB (1 MB = 1,000,000 bytes). Choose a preset or enter a custom size. Edit the presets under **Settings → Storage**. Lith shows progress and saves an H.264 MP4 copy beside the original, preserving every audio track. **Auto** uses your recorder encoder preference and detects VAAPI or NVENC when that preference is Auto. **Hardware** probes VAAPI and NVENC regardless of the recorder preference. The export can fall back to **Software**, and the success message shows which encoder wrote the copy. A very small target can require several attempts or fail with a prompt to increase the limit.
 
 Settings are stored in `$XDG_CONFIG_HOME/lith/settings.toml`, which defaults to `$HOME/.config/lith/settings.toml`. Appearance can follow the system theme or use a fixed light or dark theme.
 
-The Clips page browses the configured output folder. Changing that folder takes effect for capture on the next start. If you save from the current buffer after changing folders, use **Open** next to the saved clip on Home to reach it.
+The Clips page browses the configured output folder. Changing that folder takes effect for capture on the next start. If you save from the current buffer after changing folders, use **Open** next to the saved clip on Overview to reach it.
 
-Use Ctrl+1 through Ctrl+3 to switch pages, Ctrl+R to start or stop recording on Home, and Ctrl+S to save a clip or apply settings. In Clips, Ctrl+F focuses search, and the arrow keys select a clip when focus is outside a text field.
+Use Ctrl+1 through Ctrl+6 to switch pages in sidebar order, Ctrl+R to start or stop the buffer on Overview, and Ctrl+S to save a clip or apply settings. In Clips, Ctrl+F focuses search, and the arrow keys select a clip when focus is outside a text field.
 
 Desktop audio is enabled by default for new installations. Use **Record desktop audio** to change it. On Linux, enter `@DEFAULT_MONITOR@` or a playback monitor source name. The Windows page lists available output endpoints.
 
-Microphone recording is off by default. Enable **Record microphone** in Settings to select a PulseAudio-compatible input, set its recording gain, or mute it. The gain affects Lith's recorded mix and does not change the system microphone volume. On Windows, Lith lists available input devices. If a microphone cannot start, Lith continues without it and reports a warning. **Audio tracks** can be **Mixed**, **Separate**, or **Mixed + separate**; the last mode puts the compatible mix first, followed by desktop and microphone tracks. On Linux, **Selected applications** records only the playback applications you choose, up to eight streams at once. A live input meter is not available yet. If a microphone or output disappears on Linux, Lith records silence and reconnects when it returns.
+Microphone recording is off by default. Enable **Record microphone** under Recording to select a PulseAudio-compatible input, set its recording gain, or mute it. The gain affects Lith's recorded mix and does not change the system microphone volume. On Windows, Lith lists available input devices. If a microphone cannot start, Lith continues without it and reports a warning. **Audio tracks** can be **Mixed**, **Separate**, or **Mixed + separate**; the last mode puts the compatible mix first, followed by desktop and microphone tracks. On Linux, **Selected applications** under Recording records only the playback applications you choose, up to eight streams at once. A live input meter is not available yet. If a microphone or output disappears on Linux, Lith records silence and reconnects when it returns.
 
-If the audio source cannot start, Lith reports the problem and records video only. If the encoder crashes or stalls, Lith starts it again and keeps the finished segments; **Auto** then falls back to software encoding. After repeated failures within a minute the buffer stops, and **Save clip** still recovers the completed segments.
+If the audio source cannot start, Lith reports the problem and records video only. If the encoder crashes or stalls, Lith starts it again and keeps the finished segments; **Auto** then falls back to software encoding. After repeated failures within a minute the buffer stops, and **Save replay** still recovers the completed segments.
 
 **Record** keeps everything from that moment as a clip while the replay buffer keeps running. Segments are copied into a hidden folder beside your clips as they finish, then joined when you stop. A capture size change splits the recording into separate clips. If Lith or the desktop crashes, the next buffer start joins what was copied. Recording ends by itself when less than 512 MiB is free.
 
@@ -117,7 +117,7 @@ Configure a compositor keybinding to run that command. For example, in Sway add 
 | GNOME, KDE, Sway, Hyprland | Unverified individually |
 | Windows | Cross-target compilation and synthetic tests pass; native WGC and WASAPI runtime checks pending |
 
-Capture accepts BGRx, BGRA, RGBx and RGBA raw frames. After a resolution change, **Save clip** returns the older replay until the new size has a finished segment. Capturing several monitors at once is not implemented. On Linux, Lith remembers the approved screen; the desktop decides whether to prompt again. Export uses completed segments at a nominal two-second cadence. Saving waits up to a few seconds for the segment that covers the moment you pressed save. Clip length is approximate, particularly at low frame rates and during warm-up.
+Capture accepts BGRx, BGRA, RGBx and RGBA raw frames. After a resolution change, **Save replay** returns the older replay until the new size has a finished segment. Capturing several monitors at once is not implemented. On Linux, Lith remembers the approved screen; the desktop decides whether to prompt again. Export uses completed segments at a nominal two-second cadence. Saving waits up to a few seconds for the segment that covers the moment you pressed save. Clip length is approximate, particularly at low frame rates and during warm-up.
 
 ## Troubleshooting
 
