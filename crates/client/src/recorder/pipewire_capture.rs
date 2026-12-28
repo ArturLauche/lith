@@ -66,6 +66,8 @@ pub(super) fn capture(
                 let pixel = match info.format() {
                     VideoFormat::BGRx => "bgr0",
                     VideoFormat::BGRA => "bgra",
+                    VideoFormat::RGBx => "rgb0",
+                    VideoFormat::RGBA => "rgba",
                     _ => {
                         *error.lock().unwrap() = Some("unsupported PipeWire pixel format".into());
                         stop.store(true, Ordering::Relaxed);
@@ -153,7 +155,22 @@ pub(super) fn capture(
                         alternatives: vec![
                             pw::spa::utils::Id(VideoFormat::BGRx.as_raw()),
                             pw::spa::utils::Id(VideoFormat::BGRA.as_raw()),
+                            pw::spa::utils::Id(VideoFormat::RGBx.as_raw()),
+                            pw::spa::utils::Id(VideoFormat::RGBA.as_raw()),
                         ],
+                    },
+                ))),
+            },
+            // Without a ceiling a compositor may copy every refresh of a fast display.
+            Property {
+                key: FormatProperties::VideoMaxFramerate.as_raw(),
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(ChoiceValue::Fraction(Choice(
+                    pw::spa::utils::ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: pw::spa::utils::Fraction { num: fps, denom: 1 },
+                        min: pw::spa::utils::Fraction { num: 1, denom: 1 },
+                        max: pw::spa::utils::Fraction { num: fps, denom: 1 },
                     },
                 ))),
             },
