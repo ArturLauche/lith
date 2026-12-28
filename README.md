@@ -54,11 +54,11 @@ cargo build --locked --release -p lith-client
 ./packaging/package-windows.ps1
 ```
 
-Open **Settings → Audio**, enable desktop audio, and choose the default playback device or a specific output. Lith uses WASAPI loopback, so the selected device is a sound output. When an active output disappears or the system default changes while recording the default, Lith stops the buffer and keeps completed segments available. Save any replay you need, then restart recording with the current device. If a device fails at startup, Lith can continue video-only and shows a warning.
+Open **Settings → Audio**, enable desktop audio, and choose the default playback device or a specific output. Lith uses WASAPI loopback, so the selected device is a sound output. When an active output disappears or the system default changes while recording the default, Lith reopens the current device and continues recording. If a device fails at startup, Lith can continue video-only and shows a warning.
 
 Set the global Save replay shortcut under **Settings → Shortcuts**, for example `Ctrl+Shift+F9`. The shortcut is registered when the buffer starts and released when it stops. If Windows reports a conflict, change the shortcut and restart the buffer. Ctrl+S with Lith focused and the Save clip button still work.
 
-Windows preferences use `%APPDATA%\Lith`, replay storage uses `%LOCALAPPDATA%\Lith\Replay`, and the default clip folder is `%USERPROFILE%\Videos\Lith`. A display size change stops capture and leaves completed segments available to save. Native Windows capture and audio still need a Windows desktop test.
+Windows preferences use `%APPDATA%\Lith`, replay storage uses `%LOCALAPPDATA%\Lith\Replay`, and the default clip folder is `%USERPROFILE%\Videos\Lith`. A display size change continues in a new segment series. Native Windows capture and audio still need a Windows desktop test.
 
 ## Use
 
@@ -77,11 +77,13 @@ Use Ctrl+1 through Ctrl+3 to switch pages, Ctrl+R to start or stop recording on 
 
 Desktop audio is enabled by default for new installations. Use **Record desktop audio** to change it. On Linux, enter `@DEFAULT_MONITOR@` or a playback monitor source name. The Windows page lists available output endpoints.
 
-Microphone recording is off by default. Enable **Record microphone** in Settings to select a PulseAudio-compatible input, set its recording gain, or mute it. The gain affects Lith's recorded mix and does not change the system microphone volume. On Windows, Lith lists available input devices. If a microphone cannot start, Lith continues without it and reports a warning. **Audio tracks** can be **Mixed**, **Separate**, or **Mixed + separate**; the last mode puts the compatible mix first, followed by desktop and microphone tracks. Linux Settings shows active PipeWire playback applications; use **Refresh applications** to update the snapshot. Application-specific isolation and a live input meter are not available yet.
+Microphone recording is off by default. Enable **Record microphone** in Settings to select a PulseAudio-compatible input, set its recording gain, or mute it. The gain affects Lith's recorded mix and does not change the system microphone volume. On Windows, Lith lists available input devices. If a microphone cannot start, Lith continues without it and reports a warning. **Audio tracks** can be **Mixed**, **Separate**, or **Mixed + separate**; the last mode puts the compatible mix first, followed by desktop and microphone tracks. On Linux, **Selected applications** records only the playback applications you choose, up to eight streams at once. A live input meter is not available yet. If a microphone or output disappears on Linux, Lith records silence and reconnects when it returns.
 
-If the audio source cannot start, Lith reports the problem and records video only. If recording fails after starting, use **Save clip** to recover the completed segments before starting a new buffer.
+If the audio source cannot start, Lith reports the problem and records video only. If the encoder crashes or stalls, Lith starts it again and keeps the finished segments; **Auto** then falls back to software encoding. After repeated failures within a minute the buffer stops, and **Save clip** still recovers the completed segments.
 
-The default output is `$XDG_VIDEOS_DIR/Lith` when that variable is available, otherwise `$HOME/Videos/Lith`. The replay buffer lives in a private `lith` directory under `$XDG_RUNTIME_DIR`, or under the XDG cache directory when runtime storage is unavailable. Lith removes its active buffer when stopped and cleans buffers left by dead processes on the next start. A small queue drops frames if encoding cannot keep up. Longer encoder stalls may appear as repeated frames in the clip.
+**Record** keeps everything from that moment as a clip while the replay buffer keeps running. Segments are copied into a hidden folder beside your clips as they finish, then joined when you stop. A capture size change splits the recording into separate clips. If Lith or the desktop crashes, the next buffer start joins what was copied. Recording ends by itself when less than 512 MiB is free.
+
+The default output is `$XDG_VIDEOS_DIR/Lith` when that variable is available, otherwise `$HOME/Videos/Lith`. The replay buffer lives in a private `lith` directory under `$XDG_RUNTIME_DIR`, which is usually memory. When twice the expected replay does not fit there, Lith uses the XDG cache directory on disk. Lith removes its active buffer when stopped and cleans buffers left by dead processes on the next start. A small queue drops frames if encoding cannot keep up, and Diagnostics counts them. Stalls under two seconds appear as repeated frames; longer ones leave a jump in the clip.
 
 Lith prunes old segments against a 512 MiB live buffer budget. High bitrate settings can shorten the retained history. An export can temporarily keep its selected segments on disk while recording continues.
 
@@ -108,13 +110,11 @@ Configure a compositor keybinding to run that command. For example, in Sway add 
 | CLI socket save | Verified the stopped-buffer response against a running instance in virtual KWin |
 | VAAPI and NVENC | Runtime probe implemented; no GPU has been verified |
 | Software `libx264` | Runtime fallback implemented; end-to-end playback verification pending |
-| Desktop audio | Synthetic AAC export tested; live PulseAudio and PipeWire capture and sync unverified |
+| Desktop audio | Captured from a private PipeWire graph in tests: no dropouts, and audio within 0.1 s of video. Real devices unverified |
 | GNOME, KDE, Sway, Hyprland | Unverified individually |
 | Windows | Cross-target compilation and synthetic tests pass; native WGC and WASAPI runtime checks pending |
 
-Capture currently accepts negotiated BGRx and BGRA raw frames. A format or resolution change during recording stops the buffer with an error. Restart it to renegotiate. Multiple audio tracks, per-application audio isolation, and multi-monitor selection are not implemented. Export uses completed segments at a nominal two-second cadence. Clip length is approximate, particularly at low frame rates and during warm-up. The newest partial segment is omitted.
-
-Choose an output filesystem that supports hard links. Lith uses them to publish finished clips without replacing an existing file.
+Capture accepts BGRx, BGRA, RGBx and RGBA raw frames. After a resolution change, **Save clip** returns the older replay until the new size has a finished segment. Capturing several monitors at once is not implemented. On Linux, Lith remembers the approved screen; the desktop decides whether to prompt again. Export uses completed segments at a nominal two-second cadence. Clip length is approximate, particularly at low frame rates and during warm-up. The newest partial segment is omitted.
 
 ## Development checks
 
