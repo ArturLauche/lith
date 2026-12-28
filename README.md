@@ -31,6 +31,8 @@ The install script places `lith-client` and a desktop entry under `${PREFIX:-$HO
 cargo run --release -p lith-client
 ```
 
+`./packaging/package-linux.sh` builds `target/lith-linux-x86_64.tar.gz` from the release binary. Unpack it and run `lith/packaging/install.sh`. The binary links PipeWire and ALSA dynamically and needs a glibc at least as new as the build machine's.
+
 The server crate is a scaffold and is not part of the recorder or release package.
 
 ## Windows preview
@@ -108,13 +110,25 @@ Configure a compositor keybinding to run that command. For example, in Sway add 
 | ScreenCast portal and PipeWire capture | Implemented; live Wayland verification pending |
 | GlobalShortcuts portal | Implemented with CLI fallback; compositor verification pending |
 | CLI socket save | Verified the stopped-buffer response against a running instance in virtual KWin |
-| VAAPI and NVENC | Runtime probe implemented; no GPU has been verified |
-| Software `libx264` | Runtime fallback implemented; end-to-end playback verification pending |
+| VAAPI | 1080p60 synthetic capture sustained for 60 s on an RX 9060 XT |
+| NVENC | Runtime probe implemented; no GPU has been verified |
+| Software `libx264` | 1080p60 synthetic capture sustained for 60 s on a Ryzen 5 5600 |
 | Desktop audio | Captured from a private PipeWire graph in tests: no dropouts, and audio within 0.1 s of video. Real devices unverified |
 | GNOME, KDE, Sway, Hyprland | Unverified individually |
 | Windows | Cross-target compilation and synthetic tests pass; native WGC and WASAPI runtime checks pending |
 
-Capture accepts BGRx, BGRA, RGBx and RGBA raw frames. After a resolution change, **Save clip** returns the older replay until the new size has a finished segment. Capturing several monitors at once is not implemented. On Linux, Lith remembers the approved screen; the desktop decides whether to prompt again. Export uses completed segments at a nominal two-second cadence. Clip length is approximate, particularly at low frame rates and during warm-up. The newest partial segment is omitted.
+Capture accepts BGRx, BGRA, RGBx and RGBA raw frames. After a resolution change, **Save clip** returns the older replay until the new size has a finished segment. Capturing several monitors at once is not implemented. On Linux, Lith remembers the approved screen; the desktop decides whether to prompt again. Export uses completed segments at a nominal two-second cadence. Saving waits up to a few seconds for the segment that covers the moment you pressed save. Clip length is approximate, particularly at low frame rates and during warm-up.
+
+## Troubleshooting
+
+| Symptom | What to try |
+| --- | --- |
+| "Not enough free space for the replay buffer" | Shorten the replay, lower the bitrate, or free space under `~/.cache`. |
+| The encoder keeps failing | Choose **Software** in the recording settings. If that works, check the GPU driver with `vainfo` or `nvidia-smi`. |
+| No desktop audio | Run `pactl info`. Lith needs `pipewire-pulse` or PulseAudio, and an FFmpeg with the `pulse` input. |
+| Dropped frames keep rising | Prefer VAAPI or NVENC, then lower FPS or resolution. |
+| The wrong screen is recorded | Use **Choose a different screen**, then start the buffer again. |
+| The shortcut does nothing | Bind `lith-client save` in your desktop's keyboard settings. |
 
 ## Development checks
 
@@ -124,5 +138,7 @@ cargo check --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+Tests marked `ignored` need a private PipeWire graph (`LITH_ISOLATED_PIPEWIRE=1`) or run for a minute, such as `LITH_TEST_ENCODER=VAAPI cargo test --release -p lith-client sustains_1080p60 -- --ignored --nocapture`.
 
 Project roadmaps and release notes are kept locally and are not included in the repository.

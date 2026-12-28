@@ -627,9 +627,10 @@ async fn run_backend(
                                 let status = status.clone();
                                 let auto_game_detection = auto_game_detection;
                                 status.lock().unwrap().exporting = true;
-                                let snapshot = tokio::task::spawn_blocking(move || rec.lock().unwrap().snapshot())
-                                    .await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()));
+                                let pressed = std::time::Instant::now();
                                 export = Some(tokio::spawn(async move {
+                                    let snapshot = tokio::task::spawn_blocking(move || FfmpegRecorder::snapshot_at(&rec, pressed))
+                                        .await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()));
                                     let result = match snapshot {
                                         Ok(snapshot) => tokio::task::spawn_blocking(move || {
                                             let path = snapshot.save().map_err(|error| error.to_string())?;

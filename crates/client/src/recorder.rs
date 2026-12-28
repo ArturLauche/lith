@@ -1387,6 +1387,9 @@ fn record(
                 shared.report.lock().unwrap().skipped += elapsed.saturating_sub(slots);
             }
             inputs.start(began);
+            if written == 0 {
+                shared.report.lock().unwrap().timeline = Some((index.to_owned(), began));
+            }
             if repeats > u64::from(settings.fps) * MAX_BACKLOG_SECONDS {
                 video.last_frame = frame.or(video.last_frame.take());
                 break End::Interrupted("The encoder fell more than two seconds behind".into());
@@ -1491,6 +1494,8 @@ pub struct BufferReport {
     pub dropped: u64,
     ignored: u64,
     pub skipped: u64,
+    /// Index file of the current encoder run and the time its first frame was captured.
+    timeline: Option<(String, Instant)>,
     pub storage_free: Option<u64>,
 }
 
@@ -1645,7 +1650,35 @@ impl FfmpegRecorder {
         self.settings.duration.div_ceil(SEGMENT_SECONDS) as usize
     }
 
-    pub fn snapshot(&self) -> io::Result<ClipSnapshot> {
+    /// Whether finished segments already include everything shown at `moment`.
+    fn covers(&self, moment: Instant) -> bool {
+        let timeline = self.shared.report.lock().unwrap().timeline.clone();
+        let Some((index, origin)) = timeline else {
+            return false;
+        };
+        fs::read_to_string(self.dir.join(index))
+            .ok()
+            .and_then(|csv| csv.lines().last()?.rsplit(',').next()?.parse::<f64>().ok())
+            .is_some_and(|end| {
+                Duration::try_from_secs_f64(end).is_ok_and(|end| origin + end >= moment)
+            })
+    }
+
+    /// Snapshot the replay once it includes `moment`, so a clip shows what prompted the save.
+    pub fn snapshot_at(recorder: &Mutex<Self>, moment: Instant) -> io::Result<ClipSnapshot> {
+        // One segment plus the encoder's own delay; save what exists if it takes longer.
+        let deadline = moment + Duration::from_secs(5);
+        loop {
+            let recorder = recorder.lock().unwrap();
+            if !recorder.is_active() || recorder.covers(moment) || Instant::now() >= deadline {
+                return recorder.snapshot();
+            }
+            drop(recorder);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn snapshot(&self) -> io::Result<ClipSnapshot> {
         let _lock = self.shared.gate.lock().unwrap();
         let (series, files) = completed_segments(&self.dir, self.segment_count())?;
         if files.is_empty() {
@@ -2357,6 +2390,65 @@ mod tests {
         assert_eq!(recorder.error.lock().unwrap().clone(), None);
         let (_, segments) = completed_segments(&buffer.0, recorder.segment_count()).unwrap();
         assert_decodes(&segments.last().unwrap().0);
+    }
+
+    #[test]
+    fn saved_replay_includes_the_moment_of_the_save() {
+        let buffer = scratch_dir("moment");
+        let output = scratch_dir("moment-clips");
+        let settings = Settings {
+            output: output.0.clone(),
+            duration: 4,
+            fps: 30,
+            encoder: "Software".into(),
+            audio: false,
+            ..Settings::default()
+        };
+        let white = Arc::new(AtomicBool::new(false));
+        let flash = white.clone();
+        let recorder = Mutex::new(FfmpegRecorder::start_in(
+            settings,
+            buffer.0.clone(),
+            move |sender, stop, _, _, queued| {
+                sender
+                    .try_send(FrameMessage::Format(Format {
+                        width: 320,
+                        height: 180,
+                        pixel: "bgra",
+                    }))
+                    .map_err(io::Error::other)?;
+                while !stop.load(Ordering::Relaxed) {
+                    if queued.claim() {
+                        let level = u8::from(flash.load(Ordering::Relaxed)) * 255;
+                        let frame = vec![level; 320 * 180 * 4];
+                        sender
+                            .try_send(FrameMessage::Frame(Instant::now(), frame))
+                            .map_err(io::Error::other)?;
+                    }
+                    std::thread::sleep(Duration::from_millis(33));
+                }
+                Ok(())
+            },
+        ));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while recorder.lock().unwrap().report().available_seconds < 1.8 {
+            assert!(Instant::now() < deadline, "no replay");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        white.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(200));
+        let clip = FfmpegRecorder::snapshot_at(&recorder, Instant::now())
+            .unwrap()
+            .save()
+            .unwrap();
+        recorder.lock().unwrap().stop();
+        let last = Command::new("ffmpeg")
+            .args(["-v", "error", "-sseof", "-0.2", "-i"])
+            .arg(&clip)
+            .args(["-vf", "crop=2:2", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            .output()
+            .unwrap();
+        assert!(last.stdout.last().is_some_and(|&level| level > 230));
     }
 
     #[test]
