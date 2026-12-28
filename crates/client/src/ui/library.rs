@@ -14,12 +14,23 @@ pub struct Clip {
     identity: (u64, u64),
     modified_ns: u128,
     pub category: Option<String>,
+    pub favorite: bool,
+}
+
+impl Clip {
+    pub fn same_file(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.identity == other.identity
+            && self.size == other.size
+            && self.modified_ns == other.modified_ns
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Preview {
     pub image: Handle,
     pub info: String,
+    pub seconds: Option<f64>,
 }
 
 pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
@@ -50,6 +61,7 @@ pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         });
+        let (category, favorite) = crate::game_detection::category(&entry.path());
         clips.push(Clip {
             path: entry.path(),
             size: metadata.len(),
@@ -62,7 +74,8 @@ pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|e| e.to_string())?
                 .as_nanos(),
-            category: crate::game_detection::category(&entry.path()),
+            category,
+            favorite,
         });
     }
     clips.sort_by_key(|clip| std::cmp::Reverse(clip.date));
@@ -70,7 +83,7 @@ pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
 }
 
 pub fn preview(path: &Path) -> Result<Preview, String> {
-    preview_frame(path, 0, 160, 90)
+    preview_frame(path, 0, 320, 180)
 }
 
 pub fn duration_ns(path: &Path) -> Result<u64, String> {
@@ -157,11 +170,12 @@ fn preview_frame(path: &Path, time_ns: u64, width: u32, height: u32) -> Result<P
             .map(|(_, v)| v.as_str())
             .unwrap_or("?")
     };
-    let duration = value("duration").parse::<f64>().unwrap_or(0.0);
+    let seconds = value("duration").parse::<f64>().ok();
     Ok(Preview {
         image: Handle::from_rgba(width, height, raw.stdout),
         info: format!(
-            "{duration:.1}s  ·  {}×{}  ·  {}{}",
+            "{:.1}s  ·  {}×{}  ·  {}{}",
+            seconds.unwrap_or(0.0),
             value("width"),
             value("height"),
             value("codec_name"),
@@ -171,6 +185,7 @@ fn preview_frame(path: &Path, time_ns: u64, width: u32, height: u32) -> Result<P
                 ""
             }
         ),
+        seconds,
     })
 }
 
@@ -245,6 +260,11 @@ pub fn rename(dir: &Path, clip: &Clip, name: &str) -> Result<(), String> {
 pub fn set_manual_category(dir: &Path, clip: &Clip, category: Option<&str>) -> Result<(), String> {
     check_file(dir, clip).map_err(|e| e.to_string())?;
     crate::game_detection::set_manual_category(&clip.path, category)
+}
+
+pub fn set_favorite(dir: &Path, clip: &Clip, favorite: bool) -> Result<(), String> {
+    check_file(dir, clip).map_err(|e| e.to_string())?;
+    crate::game_detection::set_favorite(&clip.path, favorite)
 }
 
 pub fn delete(dir: &Path, clip: &Clip) -> Result<(), String> {
@@ -452,6 +472,60 @@ mod tests {
         fs::write(&replacement_path, b"replacement is longer").unwrap();
         assert_eq!(scan(&dir).unwrap()[0].category, None);
         delete(&dir, &scan(&dir).unwrap().remove(0)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn favorites_outlive_category_changes_and_leave_no_empty_sidecar() {
+        let dir = std::env::temp_dir().join(format!(
+            "lith-favorite-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("clip.mp4"), b"clip").unwrap();
+        let clip = scan(&dir).unwrap().remove(0);
+        assert!(!clip.favorite);
+
+        set_favorite(&dir, &clip, true).unwrap();
+        set_manual_category(&dir, &clip, Some("Dota 2")).unwrap();
+        set_manual_category(&dir, &clip, None).unwrap();
+        assert!(scan(&dir).unwrap()[0].favorite);
+
+        crate::game_detection::store_auto_category(
+            &clip.path,
+            &crate::game_detection::Game {
+                app_id: "570".into(),
+                name: "Dota 2".into(),
+                install_dir: PathBuf::new(),
+            },
+        )
+        .unwrap();
+        let detected = scan(&dir).unwrap().remove(0);
+        assert!(detected.favorite);
+        set_favorite(&dir, &clip, false).unwrap();
+        assert_eq!(scan(&dir).unwrap()[0].category.as_deref(), Some("Dota 2"));
+
+        let other = dir.join("other.mp4");
+        fs::write(&other, b"other clip").unwrap();
+        let other = scan(&dir)
+            .unwrap()
+            .into_iter()
+            .find(|clip| clip.path == other)
+            .unwrap();
+        set_favorite(&dir, &other, true).unwrap();
+        assert_eq!(
+            fs::read_dir(dir.join(".lith-categories")).unwrap().count(),
+            2
+        );
+        set_favorite(&dir, &other, false).unwrap();
+        assert_eq!(
+            fs::read_dir(dir.join(".lith-categories")).unwrap().count(),
+            1
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

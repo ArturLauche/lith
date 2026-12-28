@@ -1,4 +1,5 @@
 use crate::recorder::Settings;
+use iced::theme::palette::{Background, Extended, Pair};
 use iced::{Color, Theme, theme::Palette};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -54,24 +55,44 @@ impl Preferences {
             "Light" => false,
             _ => system_dark,
         };
-        let mut palette = if dark { Palette::DARK } else { Palette::LIGHT };
-        palette.background = if dark {
-            Color::from_rgb8(26, 25, 35)
-        } else {
-            Color::from_rgb8(247, 246, 252)
+        let color = |dark_hex: u32, light_hex: u32| {
+            let [_, r, g, b] = (if dark { dark_hex } else { light_hex }).to_be_bytes();
+            Color::from_rgb8(r, g, b)
         };
-        palette.text = if dark {
-            Color::from_rgb8(236, 234, 245)
-        } else {
-            Color::from_rgb8(35, 32, 48)
+        let accent = match self.accent.as_str() {
+            "Blue" => color(0x8fb3ea, 0x2f62b5),
+            "Teal" => color(0x7cc4bd, 0x17756f),
+            _ => color(0xc6b5ed, 0x6b55b0),
         };
-        palette.primary = match self.accent.as_str() {
-            "Blue" => Color::from_rgb8(75, 135, 224),
-            "Teal" => Color::from_rgb8(39, 155, 147),
-            _ if dark => Color::from_rgb8(166, 148, 240),
-            _ => Color::from_rgb8(115, 91, 190),
+        let palette = Palette {
+            background: color(0x18181b, 0xf7f6fa),
+            text: color(0xeeeae4, 0x232030),
+            primary: accent,
+            success: color(0x91c8a4, 0x2a7548),
+            warning: color(0xe0c08a, 0x8a5a10),
+            danger: color(0xe58a8a, 0xb3363e),
         };
-        Theme::custom("Lith", palette)
+        Theme::custom_with_fn("Lith", palette, |palette| {
+            let mut extended = Extended::generate(palette);
+            let pair = |color| Pair::new(color, palette.text);
+            let surface = pair(color(0x202024, 0xffffff));
+            extended.background = Background {
+                base: pair(palette.background),
+                weakest: surface,
+                weaker: surface,
+                weak: surface,
+                neutral: pair(color(0x2c2935, 0xe9e5f5)),
+                strong: pair(color(0x303036, 0xdddae3)),
+                stronger: pair(color(0x39353f, 0xd5d0e0)),
+                strongest: pair(color(0x48454e, 0xb4afbf)),
+            };
+            let on_accent = color(0x211c2b, 0xffffff);
+            extended.primary.base = Pair::new(accent, on_accent);
+            extended.danger.base = Pair::new(palette.danger, on_accent);
+            // The secondary color is the muted text color.
+            extended.secondary.base = Pair::new(color(0x929098, 0x67646f), palette.background);
+            extended
+        })
     }
 }
 
