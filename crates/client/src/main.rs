@@ -18,6 +18,7 @@ use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 use ashpd::desktop::{PersistMode, Session, SessionPortal};
 #[cfg(unix)]
 use futures_util::StreamExt;
+use recorder::session::Recording;
 use recorder::{FfmpegRecorder, MicrophoneMuteStatus, Settings};
 use std::collections::VecDeque;
 #[cfg(unix)]
@@ -47,6 +48,8 @@ pub struct Status {
     pub shortcut_hint: String,
     pub exporting: bool,
     pub export_revision: u64,
+    /// Length of the continuous recording in progress.
+    pub recording_seconds: Option<u64>,
     pub last_export: Option<PathBuf>,
     /// Negotiated capture size and pixel format; empty until capture starts.
     pub source: String,
@@ -83,6 +86,11 @@ pub enum Command {
     Stop,
     SetMicrophoneMute(bool),
     SetAutoGameDetection(bool),
+    /// Start or finish a continuous recording of the running buffer.
+    SetRecording(bool),
+    /// Ask which screen to capture on the next start.
+    #[cfg(unix)]
+    ForgetScreen,
     Save(Option<oneshot::Sender<Result<PathBuf, String>>>),
     Shutdown,
 }
@@ -316,6 +324,33 @@ async fn cancel_start(cancel: oneshot::Sender<()>, task: tokio::task::JoinHandle
     }
 }
 
+/// The portal's token for the last approved screen, so later starts need no prompt.
+#[cfg(unix)]
+fn screen_token_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .map(|state| state.join("lith").join("screen-token"))
+}
+
+#[cfg(unix)]
+fn store_screen_token(token: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = screen_token_path().ok_or_else(|| io::Error::other("no state directory"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(token.as_bytes())
+}
+
 #[cfg(unix)]
 async fn start_capture(settings: Settings, mut stop: oneshot::Receiver<()>) -> CaptureResult {
     settings.validate().map_err(|e| e.to_string())?;
@@ -330,8 +365,12 @@ async fn start_capture(settings: Settings, mut stop: oneshot::Receiver<()>) -> C
     let result = tokio::select! {
         _ = &mut stop => Ok(None),
         result = async {
-            screencast.select_sources(&session, CursorMode::Embedded, SourceType::Monitor.into(), false, None, PersistMode::DoNot).await.map_err(|e| e.to_string())?.response().map_err(|e| e.to_string())?;
+            let token = screen_token_path().and_then(|path| std::fs::read_to_string(path).ok());
+            screencast.select_sources(&session, CursorMode::Embedded, SourceType::Monitor.into(), false, token.as_deref(), PersistMode::ExplicitlyRevoked).await.map_err(|e| e.to_string())?.response().map_err(|e| e.to_string())?;
             let response = screencast.start(&session, None).await.map_err(|e| e.to_string())?.response().map_err(|e| format!("Screen capture denied or cancelled: {e}"))?;
+            if let Some(Err(error)) = response.restore_token().map(store_screen_token) {
+                eprintln!("Lith: screen choice was not saved: {error}");
+            }
             let node = response.streams().first().ok_or("No screen was selected")?.pipe_wire_node_id();
             let fd = screencast.open_pipe_wire_remote(&session).await.map_err(|e| e.to_string())?;
             FfmpegRecorder::start(fd, node, settings).map(Some).map_err(|e| e.to_string())
@@ -357,6 +396,53 @@ async fn start_capture(settings: Settings, mut stop: oneshot::Receiver<()>) -> C
         return Ok(None);
     }
     Ok(Some(((), recorder)))
+}
+
+/// Join a continuous recording in the background. The recorder's segments stay until then.
+fn finish_recording(
+    recording: Recording,
+    recorder: Option<Arc<Mutex<FfmpegRecorder>>>,
+    status: Arc<Mutex<Status>>,
+) -> tokio::task::JoinHandle<()> {
+    {
+        let mut status = status.lock().unwrap();
+        status.recording_seconds = None;
+        status.note("Finishing recording…");
+    }
+    tokio::task::spawn_blocking(move || {
+        let result = recording.finish();
+        drop(recorder);
+        let mut status = status.lock().unwrap();
+        match result {
+            Ok(clips) => {
+                let names = clips
+                    .iter()
+                    .map(|clip| clip.display().to_string())
+                    .collect::<Vec<_>>();
+                status.note(format!("Saved {}", names.join(", ")));
+                status.last_export = clips.last().cloned();
+                status.export_revision = status.export_revision.wrapping_add(1);
+            }
+            Err(error) => status.note(format!("Recording failed: {error}")),
+        }
+    })
+}
+
+/// Join recordings that a crashed Lith left in the clip folder.
+fn recover_recordings(settings: &Settings, status: Arc<Mutex<Status>>) {
+    let (output, prefix) = (settings.output.clone(), settings.filename_prefix.clone());
+    tokio::task::spawn_blocking(move || {
+        for result in recorder::session::recover(&output, &prefix) {
+            let mut status = status.lock().unwrap();
+            match result {
+                Ok(clip) => {
+                    status.note(format!("Recovered {}", clip.display()));
+                    status.export_revision = status.export_revision.wrapping_add(1);
+                }
+                Err(error) => status.note(format!("Could not recover a recording: {error}")),
+            }
+        }
+    });
 }
 
 fn shortcut_status() -> &'static str {
@@ -388,6 +474,8 @@ async fn run_backend(
         (socket_stop, socket_task)
     };
     let mut recorder: Option<Arc<Mutex<FfmpegRecorder>>> = None;
+    let mut recording: Option<Recording> = None;
+    let mut finishing: Option<tokio::task::JoinHandle<()>> = None;
     let mut auto_game_detection = false;
     let mut failed = false;
     #[cfg(unix)]
@@ -438,10 +526,14 @@ async fn run_backend(
                                 status.available_seconds = 0.0;
                                 status.buffer_bytes = 0;
                                 status.target_seconds = settings.duration;
+                                status.target_fps = settings.fps;
+                                status.source.clear();
+                                (status.frames_written, status.frames_dropped, status.frames_skipped) = (0, 0, 0);
                                 status.encoder.clear();
                                 status.audio.clear();
                                 status.microphone_mute = MicrophoneMuteStatus::Unavailable;
                             }
+                            recover_recordings(&settings, status.clone());
                             let trigger = settings.shortcut.clone();
                             let (cancel, stop) = oneshot::channel();
                             starting = Some((cancel, tokio::spawn(start_capture(settings, stop)), trigger));
@@ -454,7 +546,21 @@ async fn run_backend(
                                     stop_portal(shortcut.take()).await;
                             #[cfg(unix)]
         stop_portal(screencast_session.take()).await;
-                            if let Some(rec) = recorder.take() { let _ = tokio::task::spawn_blocking(move || rec.lock().unwrap().stop()).await; }
+                            if let Some(rec) = recorder.take() {
+                                let halted = rec.clone();
+                                let _ = tokio::task::spawn_blocking(move || halted.lock().unwrap().halt()).await;
+                                if let Some(recording) = recording.take() {
+                                    if let Some(earlier) = finishing.take() { let _ = earlier.await; }
+                                    finishing = Some(finish_recording(recording, Some(rec), status.clone()));
+                                } else {
+                                    // An earlier recording may still be collecting from this buffer.
+                                    let earlier = finishing.take();
+                                    finishing = Some(tokio::spawn(async move {
+                                        if let Some(earlier) = earlier { let _ = earlier.await; }
+                                        let _ = tokio::task::spawn_blocking(move || drop(rec)).await;
+                                    }));
+                                }
+                            }
                             failed = false;
                             let mut status = status.lock().unwrap();
                             status.state = "Stopped".into();
@@ -484,8 +590,34 @@ async fn run_backend(
                                 }
                             }
                         }
+                        Some(Command::SetRecording(true)) => {
+                            if recording.is_none() {
+                                let active = recorder.as_ref().filter(|_| !failed);
+                                match active.map(|rec| rec.lock().unwrap().start_recording()) {
+                                    Some(Ok(started)) => recording = Some(started),
+                                    Some(Err(error)) => status.lock().unwrap().note(format!("Could not start recording: {error}")),
+                                    None => status.lock().unwrap().note("Start the buffer before recording"),
+                                }
+                            }
+                        }
+                        Some(Command::SetRecording(false)) => {
+                            if let Some(recording) = recording.take() {
+                                if let Some(earlier) = finishing.take() { let _ = earlier.await; }
+                                finishing = Some(finish_recording(recording, None, status.clone()));
+                            }
+                        }
                         Some(Command::SetAutoGameDetection(enabled)) => {
                             auto_game_detection = enabled;
+                        }
+                        #[cfg(unix)]
+                        Some(Command::ForgetScreen) => {
+                            let result = screen_token_path().map_or(Ok(()), std::fs::remove_file);
+                            status.lock().unwrap().note(match result {
+                                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                                    format!("Could not forget the saved screen: {error}")
+                                }
+                                _ => "Lith will ask for a screen on the next start".into(),
+                            });
                         }
                         Some(Command::Save(reply)) => {
                             if export.as_ref().is_some_and(|job| !job.is_finished()) {
@@ -593,6 +725,12 @@ async fn run_backend(
                         }
                     }
                     _ = tick.tick() => {
+                        // A full disk or a failed recorder ends the recording by itself.
+                        if let Some(ended) = recording.take_if(|recording| recording.is_finished()) {
+                            finishing = Some(finish_recording(ended, None, status.clone()));
+                        }
+                        status.lock().unwrap().recording_seconds =
+                            recording.as_ref().map(|recording| recording.started.elapsed().as_secs());
                         let error = recorder.as_ref().and_then(|rec| rec.try_lock().ok()?.error.lock().unwrap().take());
                         if let Some(error) = error {
                                     stop_portal(shortcut.take()).await;
@@ -614,10 +752,15 @@ async fn run_backend(
                             (state.encoder, state.audio) = (report.encoder, report.audio);
                             state.microphone_mute = report.microphone_mute;
                             (state.available_seconds, state.buffer_bytes) = (report.available_seconds, report.bytes);
-                            if let Some(warning) = rec.warning.lock().unwrap().take() {
+                            state.source = report.source;
+                            state.frames_written = report.written;
+                            state.frames_dropped = report.dropped;
+                            state.frames_skipped = report.skipped;
+                            state.storage_free = report.storage_free;
+                            if let Some(warning) = rec.take_warning() {
                                 state.note(warning);
                             }
-                            if !failed && rec.active.load(std::sync::atomic::Ordering::Relaxed) {
+                            if !failed && rec.is_active() {
                                 state.state = "Recording".into();
                             }
                         }
@@ -631,7 +774,19 @@ async fn run_backend(
     #[cfg(unix)]
     stop_portal(screencast_session).await;
     if let Some(rec) = recorder.take() {
-        let _ = tokio::task::spawn_blocking(move || rec.lock().unwrap().stop()).await;
+        let halted = rec.clone();
+        let _ = tokio::task::spawn_blocking(move || halted.lock().unwrap().halt()).await;
+        if let Some(finishing) = finishing.take() {
+            let _ = finishing.await;
+        }
+        if let Some(recording) = recording.take() {
+            let _ = finish_recording(recording, Some(rec), status.clone()).await;
+        } else {
+            let _ = tokio::task::spawn_blocking(move || drop(rec)).await;
+        }
+    }
+    if let Some(finishing) = finishing {
+        let _ = finishing.await;
     }
     drop(receiver);
     if let Some(export) = export {

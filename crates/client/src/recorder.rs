@@ -5,14 +5,17 @@ pub(crate) mod app_capture;
 mod audio_timeline;
 #[cfg(unix)]
 pub(crate) mod linux_audio;
+pub(crate) mod session;
 #[cfg(windows)]
 pub(crate) mod windows_audio;
 use audio_timeline::MicrophoneMute;
 #[cfg(test)]
 use shared::capture::packed_frame;
-use shared::capture::{Format, FrameMessage};
+use shared::capture::{Format, FrameGate, FrameMessage};
 #[cfg(unix)]
 mod pipewire_capture;
+#[cfg(unix)]
+use linux_audio::AudioInput;
 use std::fs::{self, File};
 use std::io::{self, Write};
 #[cfg(unix)]
@@ -23,10 +26,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
+use windows_audio::AudioInput;
 
 const SEGMENT_SECONDS: u32 = 2;
 pub const BUFFER_BYTES: u64 = 512 * 1024 * 1024;
-const SEGMENT_INDEX: &str = "segments.csv";
+const MAX_BACKLOG_SECONDS: u64 = 2;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -251,39 +256,39 @@ fn monitor_audio_mode(settings: &Settings) -> bool {
     }
 }
 
-fn buffer_root() -> io::Result<PathBuf> {
-    #[cfg(windows)]
-    {
-        let path = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| io::Error::other("LOCALAPPDATA is unavailable"))?
-            .join("Lith")
-            .join("Replay");
-        fs::create_dir_all(&path)?;
-        if !fs::symlink_metadata(&path)?.is_dir() {
-            return Err(io::Error::other("Invalid Windows replay directory"));
-        }
-        Ok(path)
+/// Usable replay directories, preferred first.
+#[cfg(windows)]
+fn buffer_roots() -> Vec<PathBuf> {
+    windows_buffer_root().into_iter().collect()
+}
+
+#[cfg(windows)]
+fn windows_buffer_root() -> io::Result<PathBuf> {
+    let path = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| io::Error::other("LOCALAPPDATA is unavailable"))?
+        .join("Lith")
+        .join("Replay");
+    fs::create_dir_all(&path)?;
+    if !fs::symlink_metadata(&path)?.is_dir() {
+        return Err(io::Error::other("Invalid Windows replay directory"));
     }
-    #[cfg(unix)]
-    {
-        let candidates = [
-            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
-            std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")),
-        ];
-        for base in candidates.into_iter().flatten() {
-            let root = base.join("lith");
-            if private_dir(&root).is_ok() {
-                return Ok(root);
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "no writable, user-owned XDG runtime or cache directory",
-        ))
-    }
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn buffer_roots() -> Vec<PathBuf> {
+    [
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|base| base.join("lith"))
+    .filter(|root| private_dir(root).is_ok())
+    .collect()
 }
 
 #[cfg(unix)]
@@ -306,7 +311,15 @@ fn private_dir(path: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 pub fn socket_path() -> io::Result<PathBuf> {
-    Ok(buffer_root()?.join("lith.sock"))
+    buffer_roots()
+        .first()
+        .map(|root| root.join("lith.sock"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "no writable, user-owned XDG runtime or cache directory",
+            )
+        })
 }
 
 #[cfg(unix)]
@@ -317,9 +330,22 @@ fn process_may_be_alive(pid: u32) -> bool {
 #[cfg(windows)]
 use crate::platform::process_may_be_alive;
 
-fn unique_buffer_dir() -> io::Result<PathBuf> {
-    let root = buffer_root()?;
-    for entry in fs::read_dir(&root)?.filter_map(Result::ok) {
+/// Upper estimate of the replay size, capped by the buffer budget.
+fn expected_bytes(settings: &Settings) -> u64 {
+    let seconds = u64::from(settings.duration + 3 * SEGMENT_SECONDS);
+    // Audio tracks add at most 3 x 160 kbit/s; a fifth covers rate-control overshoot.
+    let bits = (u64::from(settings.bitrate) + 480) * 1000 * seconds;
+    (bits / 8 * 6 / 5).min(BUFFER_BYTES)
+}
+
+fn unique_buffer_dir(expected: u64) -> io::Result<PathBuf> {
+    let roots = buffer_roots();
+    for entry in roots
+        .iter()
+        .filter_map(|root| fs::read_dir(root).ok())
+        .flatten()
+        .filter_map(Result::ok)
+    {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if let Some(pid) = name
@@ -332,7 +358,19 @@ fn unique_buffer_dir() -> io::Result<PathBuf> {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
-    create_buffer_dir(&root)
+    // Runtime storage is RAM shared with session sockets, so leave at least half of it free.
+    let roomy =
+        |root: &PathBuf| crate::platform::free_space(root).is_none_or(|free| free / 2 >= expected);
+    let root = roots.iter().find(|root| roomy(root)).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!(
+                "Not enough free space for the replay buffer; it needs {} MiB",
+                expected * 2 / (1024 * 1024)
+            ),
+        )
+    })?;
+    create_buffer_dir(root)
 }
 
 fn create_buffer_dir(root: &Path) -> io::Result<PathBuf> {
@@ -350,16 +388,16 @@ fn create_buffer_dir(root: &Path) -> io::Result<PathBuf> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_encoder(
     dir: &Path,
     format: Format,
     settings: &Settings,
-    encoder_args: &[String],
+    video_args: &[String],
+    index: &str,
     segment_start: u32,
-    #[cfg(target_os = "linux")] app_audio: Option<&linux_audio::PcmInput>,
-    #[cfg(unix)] microphone: Option<&linux_audio::AudioInput>,
-    #[cfg(windows)] audio: Option<&windows_audio::AudioInput>,
-    #[cfg(windows)] microphone: Option<&windows_audio::AudioInput>,
+    desktop: Option<&AudioInput>,
+    microphone: Option<&AudioInput>,
 ) -> io::Result<Child> {
     let mut command = Command::new("ffmpeg");
     command.args([
@@ -378,30 +416,9 @@ fn spawn_encoder(
         "-",
     ]);
     let mut audio_indices = Vec::new();
-    let mut microphone_index = None;
-    #[cfg(windows)]
-    let mut has_desktop_audio = false;
-    #[cfg(unix)]
-    if settings.audio && monitor_audio_mode(settings) {
-        command.args([
-            "-thread_queue_size",
-            "64",
-            "-f",
-            "pulse",
-            "-i",
-            &settings.audio_source,
-        ]);
-        audio_indices.push(1);
-    }
-    #[cfg(target_os = "linux")]
-    if settings.audio && settings.linux_audio_mode == LinuxAudioMode::SelectedApplications {
-        let input = app_audio.ok_or_else(|| {
-            io::Error::other("selected application audio has no isolated PCM input")
-        })?;
+    for input in [desktop, microphone].into_iter().flatten() {
         command
             .args([
-                "-thread_queue_size",
-                "32",
                 "-probesize",
                 "32",
                 "-analyzeduration",
@@ -409,80 +426,15 @@ fn spawn_encoder(
                 "-f",
                 input.format,
                 "-ar",
-            ])
-            .arg(input.rate.to_string())
-            .args(["-ac"])
-            .arg(input.channels.to_string())
-            .arg("-i")
-            .arg(&input.path);
-        audio_indices.push(1);
-    }
-    #[cfg(unix)]
-    if let Some(microphone) = microphone {
-        command
-            .args([
-                "-thread_queue_size",
-                "32",
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "1",
-                "-f",
-                microphone.format,
-                "-ar",
-                &microphone.rate.to_string(),
+                &input.rate.to_string(),
                 "-ac",
-                &microphone.channels.to_string(),
+                &input.channels.to_string(),
                 "-i",
             ])
-            .arg(&microphone.path);
-        let index = if settings.audio { 2 } else { 1 };
-        audio_indices.push(index);
-        microphone_index = Some(index);
+            .arg(&input.path);
+        audio_indices.push(audio_indices.len() as u32 + 1);
     }
-    #[cfg(windows)]
-    if let Some(audio) = audio {
-        command.args([
-            "-thread_queue_size",
-            "32",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "1",
-            "-f",
-            audio.format,
-            "-ar",
-            &audio.rate.to_string(),
-            "-ac",
-            &audio.channels.to_string(),
-            "-i",
-            &audio.path,
-        ]);
-        audio_indices.push(1);
-        has_desktop_audio = true;
-    }
-    #[cfg(windows)]
-    if let Some(microphone) = microphone {
-        command.args([
-            "-thread_queue_size",
-            "32",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "1",
-            "-f",
-            microphone.format,
-            "-ar",
-            &microphone.rate.to_string(),
-            "-ac",
-            &microphone.channels.to_string(),
-            "-i",
-            &microphone.path,
-        ]);
-        let index = if has_desktop_audio { 2 } else { 1 };
-        audio_indices.push(index);
-        microphone_index = Some(index);
-    }
+    let microphone_index = microphone.and(audio_indices.last().copied());
     if !audio_indices.is_empty() {
         command.args(audio_output_args(
             &audio_indices,
@@ -491,17 +443,7 @@ fn spawn_encoder(
             settings.audio_tracks,
         ));
     }
-    let scale = if let (Some(w), Some(h)) = (settings.width, settings.height) {
-        Some(format!("scale={w}:{h}"))
-    } else if !format.width.is_multiple_of(2) || !format.height.is_multiple_of(2) {
-        Some("scale=trunc(iw/2)*2:trunc(ih/2)*2".into())
-    } else {
-        None
-    };
-    command.args(crate::encoder::configure_video_args(
-        encoder_args,
-        scale.as_deref(),
-    ));
+    command.args(video_args);
     command
         .args([
             "-b:v",
@@ -528,7 +470,7 @@ fn spawn_encoder(
             &segment_start.to_string(),
         ])
         .arg("-segment_list")
-        .arg(dir.join(SEGMENT_INDEX))
+        .arg(dir.join(index))
         .arg(dir.join("seg_%09d.ts"))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -552,7 +494,9 @@ fn audio_output_args(
         } else {
             format!("[{index}:a:0]anull")
         };
-        source.push_str(",aresample=async=1000:first_pts=0,apad");
+        // No apad or -shortest: together they make FFmpeg stop reading live audio. The timeline
+        // writer already sends continuous samples, padded with silence.
+        source.push_str(",aresample=async=1000:first_pts=0");
         let track = format!("track{number}");
         let title = if is_mic {
             "Microphone"
@@ -578,7 +522,7 @@ fn audio_output_args(
             maps.push(mixed_labels[0].clone());
         } else {
             filters.push(format!(
-                "{}amix=inputs={}:duration=longest:dropout_transition=0,aresample=async=1000:first_pts=0,apad[mixed]",
+                "{}amix=inputs={}:duration=longest:normalize=0,alimiter=limit=0.95:level=0:latency=1[mixed]",
                 mixed_labels.concat(),
                 mixed_labels.len()
             ));
@@ -614,13 +558,7 @@ fn audio_output_args(
             },
         ]);
     }
-    args.extend([
-        "-c:a".into(),
-        "aac".into(),
-        "-b:a".into(),
-        "160k".into(),
-        "-shortest".into(),
-    ]);
+    args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "160k".into()]);
     args
 }
 
@@ -637,26 +575,6 @@ fn audio_output_titles(inputs: &[&'static str], mode: AudioTrackMode) -> Vec<&'s
 
 fn segment_time_delta(fps: u32) -> String {
     format!("{:.6}", 0.5 / f64::from(fps))
-}
-
-#[cfg(unix)]
-fn audio_available(source: &str) -> bool {
-    crate::encoder::ffmpeg_ok(&[
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "pulse",
-        "-i",
-        source,
-        "-t",
-        "0.1",
-        "-c:a",
-        "aac",
-        "-f",
-        "null",
-        "-",
-    ])
 }
 
 struct EncoderProcess(Child);
@@ -907,8 +825,86 @@ fn write_recording_frame(
     })
 }
 
-fn completed_segments(dir: &Path, count: usize) -> io::Result<Vec<(PathBuf, f64)>> {
-    let csv = match fs::read_to_string(dir.join(SEGMENT_INDEX)) {
+fn segment_index(series: u32, run: u32) -> String {
+    format!("segments-{series:06}-{run:06}.csv")
+}
+
+/// Index files as (series, path), in recording order.
+fn segment_indexes(dir: &Path) -> io::Result<Vec<(u32, PathBuf)>> {
+    let mut indexes = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if let Some(series) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("segments-")?.strip_suffix(".csv"))
+            .and_then(|name| name.split_once('-')?.0.parse().ok())
+        {
+            indexes.push((series, path));
+        }
+    }
+    indexes.sort();
+    Ok(indexes)
+}
+
+fn next_segment(dir: &Path) -> io::Result<u32> {
+    let mut next = 0;
+    for entry in fs::read_dir(dir)? {
+        if let Some(number) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("seg_")?.strip_suffix(".ts"))
+            .and_then(|number| number.parse::<u32>().ok())
+        {
+            next = next.max(number + 1);
+        }
+    }
+    Ok(next)
+}
+
+/// Remove segments that a stopped encoder never finished.
+fn remove_unlisted_segments(dir: &Path) -> io::Result<()> {
+    let mut listed = std::collections::HashSet::new();
+    for (_, index) in segment_indexes(dir)? {
+        listed.extend(
+            indexed_segments(dir, &index)?
+                .into_iter()
+                .map(|(path, _)| path),
+        );
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "ts") && !listed.contains(&path) {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+/// The newest `count` finished segments of the newest series that has any.
+fn completed_segments(dir: &Path, count: usize) -> io::Result<(u32, Vec<(PathBuf, f64)>)> {
+    let indexes = segment_indexes(dir)?;
+    for group in indexes.chunk_by(|a, b| a.0 == b.0).rev() {
+        let mut files = Vec::new();
+        for (_, index) in group {
+            files.extend(indexed_segments(dir, index)?);
+        }
+        if !files.is_empty() {
+            files.drain(..files.len().saturating_sub(count));
+            return Ok((group[0].0, files));
+        }
+    }
+    Ok((0, Vec::new()))
+}
+
+fn is_segment_name(name: &str) -> bool {
+    name.strip_prefix("seg_")
+        .and_then(|name| name.strip_suffix(".ts"))
+        .is_some_and(|number| number.len() >= 9 && number.bytes().all(|c| c.is_ascii_digit()))
+}
+
+fn indexed_segments(dir: &Path, index: &Path) -> io::Result<Vec<(PathBuf, f64)>> {
+    let csv = match fs::read_to_string(index) {
         Ok(csv) => csv,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
@@ -934,10 +930,7 @@ fn completed_segments(dir: &Path, count: usize) -> io::Result<Vec<(PathBuf, f64)
         if !duration.is_finite()
             || duration <= 0.0
             || fields.next().is_some()
-            || !name
-                .strip_prefix("seg_")
-                .and_then(|s| s.strip_suffix(".ts"))
-                .is_some_and(|s| s.len() >= 9 && s.bytes().all(|c| c.is_ascii_digit()))
+            || !is_segment_name(name)
         {
             return Err(invalid());
         }
@@ -949,7 +942,6 @@ fn completed_segments(dir: &Path, count: usize) -> io::Result<Vec<(PathBuf, f64)
             Err(e) => return Err(e),
         }
     }
-    files.drain(..files.len().saturating_sub(count));
     Ok(files)
 }
 
@@ -981,269 +973,350 @@ fn prune_segments(dir: &Path, max_completed: usize, byte_limit: u64) -> io::Resu
     Ok(bytes)
 }
 
-fn check_backlog(target: u64, written: u64, fps: u32) -> io::Result<()> {
-    if target.saturating_sub(written) > u64::from(fps) * 2 {
-        return Err(io::Error::other(
-            "Capture fell behind by over two seconds; reduce FPS or resolution",
-        ));
-    }
-    Ok(())
+/// Repeats of the previous frame needed before a frame captured at `slot`, or `None` to hold it.
+/// The window is wider than one slot so capture jitter around a boundary cannot cause judder.
+fn repeats_before(slot: f64, written: u64) -> Option<u64> {
+    let ahead = slot - written as f64;
+    (ahead >= -0.5).then(|| (ahead - 1.0).ceil().max(0.0) as u64)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn writer(
-    receiver: mpsc::Receiver<FrameMessage>,
-    dir: PathBuf,
-    mut settings: Settings,
-    gate: Arc<Mutex<()>>,
-    active: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    warning: Arc<Mutex<Option<String>>>,
-    queued: Arc<AtomicBool>,
-    report: Arc<Mutex<BufferReport>>,
-    microphone_mute: Arc<MicrophoneMute>,
-) -> io::Result<()> {
-    let (selected, args) = crate::encoder::detect(&settings.encoder)?;
-    #[cfg(unix)]
-    let monitor_audio = monitor_audio_mode(&settings);
-    #[cfg(unix)]
-    if settings.audio && monitor_audio && !audio_available(&settings.audio_source) {
-        *warning.lock().unwrap() =
-            Some("Audio source unavailable; recording without audio.".into());
-        settings.audio = false;
-    }
+/// Audio sources for one encoder run.
+struct AudioInputs {
     #[cfg(target_os = "linux")]
-    let mut selected_app_audio = if settings.audio
-        && settings.linux_audio_mode == LinuxAudioMode::SelectedApplications
-    {
-        match app_capture::Capture::start(settings.selected_audio_applications.clone()) {
-            Ok((capture, chunks, status)) => match linux_audio::PcmInput::open(&dir, chunks) {
-                Ok(input) => Some((capture, input, status)),
-                Err(error) => {
-                    *warning.lock().unwrap() = Some(format!(
-                        "Selected application audio could not open its PCM path; recording without desktop audio: {error}"
-                    ));
-                    settings.audio = false;
-                    None
-                }
-            },
-            Err(error) => {
-                *warning.lock().unwrap() = Some(format!(
-                    "Selected application audio could not start; recording without desktop audio: {error}"
-                ));
-                settings.audio = false;
-                None
+    applications: Option<(
+        app_capture::Capture,
+        mpsc::Receiver<app_capture::SourceStatus>,
+    )>,
+    desktop: Option<AudioInput>,
+    microphone: Option<AudioInput>,
+}
+
+impl AudioInputs {
+    /// Open the configured sources. A source that fails is reported and left out.
+    fn open(dir: &Path, settings: &Settings, shared: &Shared) -> Self {
+        let warn = |message: String| *shared.warning.lock().unwrap() = Some(message);
+        #[cfg(target_os = "linux")]
+        let mut applications = None;
+        let desktop = settings.audio.then(|| {
+            #[cfg(target_os = "linux")]
+            if settings.linux_audio_mode == LinuxAudioMode::SelectedApplications {
+                let (capture, chunks, status) =
+                    app_capture::Capture::start(settings.selected_audio_applications.clone())?;
+                let input = AudioInput::from_app_chunks(dir, chunks)?;
+                applications = Some((capture, status));
+                return Ok(input);
             }
-        }
-    } else {
-        None
-    };
-    #[cfg(unix)]
-    let mut linux_microphone = if settings.microphone.enabled {
-        match linux_audio::AudioInput::open(
-            &settings.microphone.source,
-            &dir,
-            microphone_mute.clone(),
-        ) {
-            Ok(input) => {
-                microphone_mute.set_available(true);
-                Some(input)
-            }
-            Err(error) => {
-                microphone_mute.set_available(false);
-                *warning.lock().unwrap() =
-                    Some(format!("Recording without Linux microphone: {error}"));
-                settings.microphone.enabled = false;
-                None
-            }
-        }
-    } else {
-        microphone_mute.set_available(false);
-        None
-    };
-    #[cfg(windows)]
-    let mut windows_audio = if settings.audio {
-        match windows_audio::AudioInput::open(&settings.audio_source, false, None) {
-            Ok(input) => Some(input),
-            Err(error) => {
-                *warning.lock().unwrap() =
-                    Some(format!("Recording without Windows audio: {error}"));
-                settings.audio = false;
-                None
-            }
-        }
-    } else {
-        None
-    };
-    #[cfg(windows)]
-    let mut windows_microphone = if settings.microphone.enabled {
-        match windows_audio::AudioInput::open(
-            &settings.microphone.source,
-            true,
-            Some(microphone_mute.clone()),
-        ) {
-            Ok(input) => Some(input),
-            Err(error) => {
-                microphone_mute.set_available(false);
-                *warning.lock().unwrap() =
-                    Some(format!("Recording without Windows microphone: {error}"));
-                settings.microphone.enabled = false;
-                None
-            }
-        }
-    } else {
-        microphone_mute.set_available(false);
-        None
-    };
-    #[cfg(windows)]
-    if windows_microphone.is_some() {
-        microphone_mute.set_available(true);
-    }
-    let mut audio_inputs = Vec::new();
-    #[cfg(unix)]
-    {
-        if settings.audio {
-            audio_inputs.push("Desktop audio");
-        }
-        if linux_microphone.is_some() {
-            audio_inputs.push("Microphone");
+            #[cfg(unix)]
+            return AudioInput::open(&settings.audio_source, dir, MicrophoneMute::new(false));
+            #[cfg(windows)]
+            return AudioInput::open(&settings.audio_source, false, None);
+        });
+        let desktop = desktop.and_then(|input: io::Result<AudioInput>| {
+            input
+                .map_err(|error| warn(format!("Recording without desktop audio: {error}")))
+                .ok()
+        });
+        let microphone = settings.microphone.enabled.then(|| {
+            #[cfg(unix)]
+            return AudioInput::open(
+                &settings.microphone.source,
+                dir,
+                shared.microphone_mute.clone(),
+            );
+            #[cfg(windows)]
+            return AudioInput::open(
+                &settings.microphone.source,
+                true,
+                Some(shared.microphone_mute.clone()),
+            );
+        });
+        let microphone = microphone.and_then(|input| {
+            input
+                .map_err(|error| warn(format!("Recording without microphone: {error}")))
+                .ok()
+        });
+        shared.microphone_mute.set_available(microphone.is_some());
+        #[cfg(windows)]
+        let _ = dir;
+        Self {
+            #[cfg(target_os = "linux")]
+            applications,
+            desktop,
+            microphone,
         }
     }
-    #[cfg(windows)]
-    {
-        if windows_audio.is_some() {
-            audio_inputs.push("Desktop audio");
-        }
-        if windows_microphone.is_some() {
-            audio_inputs.push("Microphone");
-        }
+
+    fn titles(&self, mode: AudioTrackMode) -> Vec<String> {
+        let inputs = [
+            self.desktop.as_ref().map(|_| "Desktop audio"),
+            self.microphone.as_ref().map(|_| "Microphone"),
+        ];
+        audio_output_titles(&inputs.into_iter().flatten().collect::<Vec<_>>(), mode)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
     }
-    let audio_tracks = audio_output_titles(&audio_inputs, settings.audio_tracks)
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    #[cfg(windows)]
-    let audio = match (windows_audio.as_ref(), windows_microphone.as_ref()) {
-        (Some(desktop), Some(mic)) => {
-            format!("Desktop · {} + Microphone · {}", desktop.name, mic.name)
-        }
-        (Some(desktop), None) => format!("Desktop · {}", desktop.name),
-        (None, Some(mic)) => format!("Microphone · {}", mic.name),
-        (None, None) => "Off".into(),
-    };
-    #[cfg(unix)]
-    let microphone_name = linux_microphone
-        .as_ref()
-        .map_or("Microphone", |microphone| microphone.name.as_str());
-    #[cfg(target_os = "linux")]
-    let desktop_audio_name = if settings.linux_audio_mode == LinuxAudioMode::SelectedApplications {
-        if settings.selected_audio_applications.is_empty() {
-            "Selected applications (none)".into()
+
+    fn describe(&self, settings: &Settings) -> String {
+        let desktop = self.desktop.as_ref().map(|input| {
+            #[cfg(target_os = "linux")]
+            if self.applications.is_some() {
+                let selected = &settings.selected_audio_applications;
+                return format!(
+                    "Desktop · Selected applications ({})",
+                    if selected.is_empty() {
+                        "none".into()
+                    } else {
+                        selected.join(", ")
+                    }
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = settings;
+            format!("Desktop · {}", input.name)
+        });
+        let microphone = self
+            .microphone
+            .as_ref()
+            .map(|input| format!("Microphone · {}", input.name));
+        let names = desktop.into_iter().chain(microphone).collect::<Vec<_>>();
+        if names.is_empty() {
+            "Off".into()
         } else {
-            format!(
-                "Selected applications ({})",
-                settings.selected_audio_applications.join(", ")
-            )
+            names.join(" + ")
         }
-    } else {
-        settings.audio_source.clone()
-    };
-    #[cfg(all(unix, not(target_os = "linux")))]
-    let desktop_audio_name = settings.audio_source.clone();
-    #[cfg(unix)]
-    let audio = match (settings.audio, linux_microphone.is_some()) {
-        (true, true) => format!(
-            "Desktop · {} + Microphone · {}",
-            desktop_audio_name, microphone_name
-        ),
-        (true, false) => format!("Desktop · {desktop_audio_name}"),
-        (false, true) => format!("Microphone · {microphone_name}"),
-        (false, false) => "Off".into(),
-    };
-    let has_audio = settings.audio || {
-        #[cfg(unix)]
-        {
-            linux_microphone.is_some()
-        }
-        #[cfg(windows)]
-        {
-            windows_microphone.is_some()
-        }
-    };
-    {
-        let mut report = report.lock().unwrap();
-        report.encoder = selected.clone();
-        report.audio = audio;
-        report.audio_tracks = audio_tracks;
     }
-    let mut child: Option<RecordingProcess> = None;
-    let mut format: Option<Format> = None;
-    let mut start: Option<Instant> = None;
-    let mut encoder_ready = Instant::now();
-    let mut written = 0u64;
-    let mut last_frame: Option<Arc<Vec<u8>>> = None;
-    let segment_count = settings.duration.div_ceil(SEGMENT_SECONDS) as usize;
-    let mut last_cleanup = Instant::now();
-    let first_frame_deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        #[cfg(windows)]
-        if let Some(error) = windows_audio
-            .as_ref()
-            .and_then(windows_audio::AudioInput::error)
+
+    fn start(&mut self, began: Instant) {
+        for input in [&mut self.desktop, &mut self.microphone]
+            .into_iter()
+            .flatten()
         {
-            return Err(io::Error::other(format!(
-                "{error}. Save any completed replay, then restart recording."
-            )));
+            input.start(began);
         }
+    }
+
+    /// Report source changes. Returns a reason when the inputs must be reopened.
+    fn poll(&mut self, shared: &Shared) -> Option<String> {
+        // A Windows endpoint cannot be reopened in place; a new run picks the current device.
         #[cfg(windows)]
-        if let Some(error) = windows_microphone
-            .as_ref()
-            .and_then(windows_audio::AudioInput::error)
-        {
-            microphone_mute.set_available(false);
-            *warning.lock().unwrap() = Some(format!(
-                "Windows microphone stopped: {error}. Recording continues with silence on the microphone input."
-            ));
+        let _ = shared;
+        #[cfg(windows)]
+        for input in [&self.desktop, &self.microphone].into_iter().flatten() {
+            if let Some(error) = input.error() {
+                return Some(error);
+            }
         }
         #[cfg(unix)]
-        if let Some(error) = linux_microphone
-            .as_ref()
-            .and_then(linux_audio::AudioInput::error)
-        {
-            microphone_mute.set_available(false);
-            *warning.lock().unwrap() = Some(format!(
-                "Linux microphone stopped: {error}. Recording continues with silence on the microphone input."
-            ));
+        for (input, name) in [
+            (&self.desktop, "Desktop audio"),
+            (&self.microphone, "Microphone"),
+        ] {
+            if let Some(error) = input.as_ref().and_then(AudioInput::error) {
+                *shared.warning.lock().unwrap() = Some(format!(
+                    "{name} stopped: {error}. Recording continues with silence until it returns."
+                ));
+            }
+        }
+        #[cfg(unix)]
+        if let Some(input) = &self.microphone {
+            shared.microphone_mute.set_available(input.connected());
         }
         #[cfg(target_os = "linux")]
-        if let Some((_, input, statuses)) = selected_app_audio.as_mut() {
-            if let Some(error) = input.error() {
-                *warning.lock().unwrap() = Some(format!(
-                    "Selected application PCM input stopped: {error}. Recording continues with silence."
-                ));
-            }
+        if let Some((_, statuses)) = &self.applications {
             for status in statuses.try_iter() {
-                let mut current = warning.lock().unwrap();
+                let mut current = shared.warning.lock().unwrap();
                 if let Some(message) = status.warning {
                     *current = Some(message);
                 } else if current.as_deref().is_some_and(|message| {
-                    message.starts_with("Selected application audio unavailable")
-                        || message.starts_with("Selected application allowlist")
+                    message.starts_with("Selected application")
                         || message.starts_with("PipeWire application discovery is stale")
                 }) {
                     *current = None;
                 }
             }
         }
-        match receiver.recv_timeout(Duration::from_millis(50)) {
+        None
+    }
+}
+
+/// Recorder state shared with the capture thread and the interface.
+#[derive(Clone)]
+struct Shared {
+    gate: Arc<Mutex<()>>,
+    active: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    /// Set once the last encoder has exited and its segments are final.
+    done: Arc<AtomicBool>,
+    warning: Arc<Mutex<Option<String>>>,
+    queued: Arc<FrameGate>,
+    report: Arc<Mutex<BufferReport>>,
+    microphone_mute: Arc<MicrophoneMute>,
+    byte_limit: u64,
+}
+
+/// Video state that outlives one encoder run.
+#[derive(Default)]
+struct Video {
+    format: Option<Format>,
+    last_frame: Option<Arc<Vec<u8>>>,
+    /// Origin and slot count of the previous run, for counting slots lost in a restart.
+    previous: Option<(Instant, u64)>,
+}
+
+enum End {
+    Stopped,
+    FormatChanged,
+    /// The encoder may be healthy, but its timeline cannot continue.
+    Interrupted(String),
+    EncoderFailed(io::Error),
+}
+
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
+const MAX_RESTARTS: usize = 3;
+
+/// Encode captured frames into replay segments, restarting the encoder when it cannot continue.
+/// Segments with equal format and tracks share a series and can be joined in one clip.
+fn writer(
+    receiver: mpsc::Receiver<FrameMessage>,
+    dir: PathBuf,
+    settings: Settings,
+    shared: &Shared,
+) -> io::Result<()> {
+    let size = settings.width.zip(settings.height);
+    let (mut selected, args) = crate::encoder::detect(&settings.encoder)?;
+    let mut args = crate::encoder::capture_video_args(&args, size);
+    let mut video = Video::default();
+    let mut restarts = std::collections::VecDeque::new();
+    let mut series = 0;
+    let mut titles: Option<Vec<String>> = None;
+    for run in 0.. {
+        let inputs = AudioInputs::open(&dir, &settings, shared);
+        let current = inputs.titles(settings.audio_tracks);
+        if titles.as_ref().is_some_and(|previous| *previous != current) {
+            series += 1;
+        }
+        {
+            let mut report = shared.report.lock().unwrap();
+            report.encoder = selected.clone();
+            report.audio = inputs.describe(&settings);
+            report.audio_tracks.insert(series, current.clone());
+        }
+        titles = Some(current);
+        let end = record(
+            &receiver,
+            &dir,
+            &settings,
+            &args,
+            &segment_index(series, run),
+            inputs,
+            &mut video,
+            shared,
+        )?;
+        let reason = match end {
+            End::Stopped => return Ok(()),
+            End::FormatChanged => {
+                series += 1;
+                *shared.warning.lock().unwrap() =
+                    Some("Capture size changed; recording continues in a new buffer.".into());
+                None
+            }
+            End::Interrupted(reason) => Some(reason),
+            End::EncoderFailed(error) => {
+                if settings.encoder == "Auto" && selected != "Software" {
+                    let (software, software_args) = crate::encoder::detect("Software")?;
+                    selected = software;
+                    args = crate::encoder::capture_video_args(&software_args, size);
+                }
+                Some(error.to_string())
+            }
+        };
+        if let Some(reason) = reason {
+            let now = Instant::now();
+            restarts.push_back(now);
+            while restarts
+                .front()
+                .is_some_and(|at| now.duration_since(*at) > RESTART_WINDOW)
+            {
+                restarts.pop_front();
+            }
+            if restarts.len() > MAX_RESTARTS {
+                return Err(io::Error::other(format!(
+                    "{reason}. The encoder kept failing; lower the resolution or FPS, or choose another encoder"
+                )));
+            }
+            eprintln!("Lith: restarting encoder: {reason}");
+            *shared.warning.lock().unwrap() = Some(format!(
+                "Recording resumed with {selected} after an interruption: {reason}"
+            ));
+        }
+        let _lock = shared.gate.lock().unwrap();
+        remove_unlisted_segments(&dir)?;
+    }
+    unreachable!("the run counter is unbounded")
+}
+
+/// Run one encoder until recording stops or its timeline cannot continue.
+#[allow(clippy::too_many_arguments)]
+fn record(
+    receiver: &mpsc::Receiver<FrameMessage>,
+    dir: &Path,
+    settings: &Settings,
+    args: &[String],
+    index: &str,
+    mut inputs: AudioInputs,
+    video: &mut Video,
+    shared: &Shared,
+) -> io::Result<End> {
+    let stop = &shared.stop;
+    let segment_count = settings.duration.div_ceil(SEGMENT_SECONDS) as usize;
+    let has_audio = inputs.desktop.is_some() || inputs.microphone.is_some();
+    let segment_start = next_segment(dir)?;
+    let spawn = |format, inputs: &AudioInputs| {
+        spawn_encoder(
+            dir,
+            format,
+            settings,
+            args,
+            index,
+            segment_start,
+            inputs.desktop.as_ref(),
+            inputs.microphone.as_ref(),
+        )
+        .map(RecordingProcess::new)
+    };
+    let mut child = None;
+    let mut start: Option<Instant> = None;
+    let mut encoder_ready = Instant::now();
+    if let Some(format) = video.format {
+        let process = spawn(format, &inputs)?;
+        encoder_ready = Instant::now();
+        #[cfg(test)]
+        {
+            shared.report.lock().unwrap().encoder_pid = Some(process.child.0.id());
+        }
+        child = Some(process);
+        // A static screen may send no further frames, so resume from the last one.
+        if video.last_frame.is_some() {
+            start = Some(encoder_ready);
+        }
+    }
+    let mut written = 0u64;
+    let mut last_cleanup = Instant::now();
+    let first_frame_deadline = Instant::now() + Duration::from_secs(10);
+    let fps = f64::from(settings.fps);
+    let end = loop {
+        if stop.load(Ordering::Relaxed) {
+            break End::Stopped;
+        }
+        if let Some(reason) = inputs.poll(shared) {
+            break End::Interrupted(reason);
+        }
+        // Slots to fill with the previous frame, then the new frame if there is one.
+        let (repeats, frame) = match receiver.recv_timeout(Duration::from_millis(50)) {
             Ok(FrameMessage::Format(next)) => {
-                if format.is_some_and(|old| old != next) {
-                    return Err(io::Error::other(
-                        "Capture format changed during recording; restart the buffer",
-                    ));
+                if video.format == Some(next) {
+                    continue;
                 }
                 if next.width < 2 || next.height < 2 || next.width > 7680 || next.height > 4320 {
                     return Err(io::Error::new(
@@ -1251,109 +1324,51 @@ fn writer(
                         "invalid capture size",
                     ));
                 }
-                format = Some(next);
-                if child.is_none() {
-                    child = Some(RecordingProcess::new(spawn_encoder(
-                        &dir,
-                        next,
-                        &settings,
-                        &args,
-                        0,
-                        #[cfg(target_os = "linux")]
-                        selected_app_audio.as_ref().map(|(_, input, _)| input),
-                        #[cfg(unix)]
-                        linux_microphone.as_ref(),
-                        #[cfg(windows)]
-                        windows_audio.as_ref(),
-                        #[cfg(windows)]
-                        windows_microphone.as_ref(),
-                    )?));
-                    encoder_ready = Instant::now();
-                    #[cfg(test)]
-                    {
-                        report.lock().unwrap().encoder_pid = child.as_ref().map(|p| p.child.0.id());
-                    }
+                let changed = video.format.replace(next).is_some();
+                video.last_frame = None;
+                shared.report.lock().unwrap().source =
+                    format!("{}×{} {}", next.width, next.height, next.pixel);
+                if changed {
+                    break End::FormatChanged;
                 }
+                let process = spawn(next, &inputs)?;
+                encoder_ready = Instant::now();
+                #[cfg(test)]
+                {
+                    shared.report.lock().unwrap().encoder_pid = Some(process.child.0.id());
+                }
+                child = Some(process);
+                continue;
             }
             Ok(FrameMessage::Frame(time, frame)) => {
-                queued.store(false, Ordering::Relaxed);
-                let Some(process) = child.as_mut() else {
+                shared.queued.release();
+                if child.is_none() {
                     continue;
-                };
-                if stop.load(Ordering::Relaxed) {
-                    break;
                 }
                 let began = *start.get_or_insert_with(|| time.max(encoder_ready));
-                #[cfg(windows)]
-                if let Some(input) = windows_audio.as_mut() {
-                    input.start(began);
-                }
-                #[cfg(windows)]
-                if let Some(input) = windows_microphone.as_mut() {
-                    input.start(began);
-                }
-                #[cfg(unix)]
-                if let Some(input) = linux_microphone.as_mut() {
-                    input.start(began);
-                }
-                #[cfg(target_os = "linux")]
-                if let Some((_, input, _)) = selected_app_audio.as_mut() {
-                    input.start(began);
-                }
-                let target = (time.saturating_duration_since(began).as_secs_f64()
-                    * settings.fps as f64)
-                    .floor() as u64;
-                if target < written {
-                    // The CFR clock may have already filled this slot. Keep fresh pixels for the next one.
-                    last_frame = Some(Arc::new(frame));
-                    continue;
-                }
-                check_backlog(target, written, settings.fps)?;
-                while written < target {
-                    if let Some(previous) = &last_frame {
-                        if let Err(e) = write_recording_frame(process, previous, &stop, has_audio) {
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            return Err(e);
-                        }
-                        written += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
+                let slot = time.saturating_duration_since(began).as_secs_f64() * fps;
                 let frame = Arc::new(frame);
-                if let Err(error) = write_recording_frame(process, &frame, &stop, has_audio) {
-                    if stop.load(Ordering::Relaxed) && error.kind() == io::ErrorKind::Interrupted {
-                        break;
-                    }
-                    return Err(error);
-                }
-                written += 1;
-                last_frame = Some(frame);
-                if !active.swap(true, Ordering::Relaxed) {
-                    eprintln!("Lith: recording with {selected}");
-                }
+                let Some(repeats) = repeats_before(slot, written) else {
+                    // The CFR clock already filled this slot. Keep fresh pixels for the next one.
+                    video.last_frame = Some(frame);
+                    continue;
+                };
+                (repeats, Some(frame))
             }
-            Ok(FrameMessage::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if stop.load(Ordering::Relaxed) {
-                    break;
+            Ok(FrameMessage::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break End::Stopped;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => match start {
+                Some(began) => {
+                    let target = (began.elapsed().as_secs_f64() * fps).floor() as u64;
+                    ((target + 1).saturating_sub(written), None)
                 }
-                if start.is_none() {
+                None => {
                     if let Some(process) = child.as_mut()
                         && let Some(status) = process.child.0.try_wait()?
                     {
-                        return Err(io::Error::other(format!(
-                            "FFmpeg exited before the first frame: {status}{}",
-                            if settings.audio {
-                                "; try restarting without audio"
-                            } else {
-                                ""
-                            }
+                        break End::EncoderFailed(io::Error::other(format!(
+                            "FFmpeg exited before the first frame: {status}"
                         )));
                     }
                     if Instant::now() >= first_frame_deadline {
@@ -1362,58 +1377,99 @@ fn writer(
                             "No valid capture frame received within ten seconds",
                         ));
                     }
+                    (0, None)
                 }
-                if let (Some(process), Some(began), Some(frame)) = (&mut child, start, &last_frame)
-                {
-                    let target =
-                        (began.elapsed().as_secs_f64() * settings.fps as f64).floor() as u64;
-                    check_backlog(target, written, settings.fps)?;
-                    while written <= target {
-                        if let Err(e) = write_recording_frame(process, frame, &stop, has_audio) {
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            return Err(e);
-                        }
-                        written += 1;
-                    }
+            },
+        };
+        if let (Some(process), Some(began)) = (child.as_mut(), start) {
+            if let Some((origin, slots)) = video.previous.take() {
+                let elapsed = (began.saturating_duration_since(origin).as_secs_f64() * fps) as u64;
+                shared.report.lock().unwrap().skipped += elapsed.saturating_sub(slots);
+            }
+            inputs.start(began);
+            if repeats > u64::from(settings.fps) * MAX_BACKLOG_SECONDS {
+                video.last_frame = frame.or(video.last_frame.take());
+                break End::Interrupted("The encoder fell more than two seconds behind".into());
+            }
+            let previous = video.last_frame.clone();
+            let slots = previous
+                .iter()
+                .cycle()
+                .take(repeats as usize)
+                .chain(frame.iter());
+            let mut result = Ok(());
+            for pixels in slots {
+                result = write_recording_frame(process, pixels, stop, has_audio);
+                if result.is_err() {
+                    break;
                 }
+                written += 1;
+            }
+            if frame.is_some() {
+                video.last_frame = frame;
+            }
+            match result {
+                Err(_) if stop.load(Ordering::Relaxed) => break End::Stopped,
+                Err(error) => break End::EncoderFailed(error),
+                Ok(()) => {}
+            }
+            if written > 0 {
+                shared.active.store(true, Ordering::Relaxed);
             }
         }
-        if last_cleanup.elapsed() >= Duration::from_secs(SEGMENT_SECONDS as u64) {
-            let _lock = gate.lock().unwrap();
-            let bytes = prune_segments(&dir, segment_count + 2, BUFFER_BYTES)?;
-            let available_seconds = completed_segments(&dir, segment_count)?
-                .iter()
-                .map(|(_, duration)| duration)
-                .sum();
-            let mut report = report.lock().unwrap();
+        if last_cleanup.elapsed() >= Duration::from_secs(u64::from(SEGMENT_SECONDS)) {
+            let _lock = shared.gate.lock().unwrap();
+            let bytes = prune_segments(dir, segment_count + 2, shared.byte_limit)?;
+            let (_, segments) = completed_segments(dir, segment_count)?;
+            let mut report = shared.report.lock().unwrap();
             report.bytes = bytes;
-            report.available_seconds = available_seconds;
+            report.available_seconds = segments.iter().map(|(_, duration)| duration).sum();
+            report.written += written - report.run_written;
+            report.run_written = written;
             last_cleanup = Instant::now();
         }
+    };
+    {
+        let mut report = shared.report.lock().unwrap();
+        report.written += written - report.run_written;
+        report.run_written = 0;
     }
-    active.store(false, Ordering::Relaxed);
-    if let Some(mut process) = child {
-        process.close_input();
-        let began = Instant::now();
-        loop {
-            if let Some(status) = process.child.0.try_wait()? {
-                if !status.success() {
-                    return Err(io::Error::other(format!("FFmpeg failed: {status}")));
-                }
-                break;
-            }
-            if began.elapsed() > Duration::from_secs(5) {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "FFmpeg did not stop",
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(20));
+    video.previous = start.map(|began| (began, written));
+    match (&end, child) {
+        // Dropping the process kills it; its unfinished segment is not in the index.
+        (End::EncoderFailed(_), _) | (_, None) => {}
+        (End::Stopped, Some(process)) => {
+            shared.active.store(false, Ordering::Relaxed);
+            finish_encoder(process, inputs)?;
+        }
+        (_, Some(process)) => {
+            let _ = finish_encoder(process, inputs);
         }
     }
-    Ok(())
+    Ok(end)
+}
+
+fn finish_encoder(mut process: RecordingProcess, inputs: AudioInputs) -> io::Result<()> {
+    process.close_input();
+    // FFmpeg exits once every input has ended.
+    drop(inputs);
+    let began = Instant::now();
+    loop {
+        if let Some(status) = process.child.0.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("FFmpeg failed: {status}")))
+            };
+        }
+        if began.elapsed() > Duration::from_secs(5) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "FFmpeg did not stop",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1422,25 +1478,28 @@ pub struct BufferReport {
     encoder_pid: Option<u32>,
     pub encoder: String,
     pub audio: String,
-    audio_tracks: Vec<String>,
+    /// Track titles per segment series.
+    audio_tracks: std::collections::BTreeMap<u32, Vec<String>>,
     pub microphone_mute: MicrophoneMuteStatus,
     pub bytes: u64,
     pub available_seconds: f64,
+    /// Negotiated capture size and pixel format.
+    pub source: String,
+    pub written: u64,
+    run_written: u64,
+    pub dropped: u64,
+    pub skipped: u64,
+    pub storage_free: Option<u64>,
 }
 
 pub struct FfmpegRecorder {
     dir: PathBuf,
     settings: Settings,
-    gate: Arc<Mutex<()>>,
     sender: mpsc::SyncSender<FrameMessage>,
-    stop: Arc<AtomicBool>,
     capture: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
     pub error: Arc<Mutex<Option<String>>>,
-    pub warning: Arc<Mutex<Option<String>>>,
-    pub active: Arc<AtomicBool>,
-    report: Arc<Mutex<BufferReport>>,
-    microphone_mute: Arc<MicrophoneMute>,
+    shared: Shared,
 }
 
 impl FfmpegRecorder {
@@ -1465,14 +1524,14 @@ impl FfmpegRecorder {
             Arc<AtomicBool>,
             Arc<Mutex<Option<String>>>,
             u32,
-            Arc<AtomicBool>,
+            Arc<FrameGate>,
         ) -> io::Result<()>
         + Send
         + 'static,
     ) -> io::Result<Self> {
         settings.validate()?;
         fs::create_dir_all(&settings.output)?;
-        let dir = unique_buffer_dir()?;
+        let dir = unique_buffer_dir(expected_bytes(&settings))?;
         Ok(Self::start_in(settings, dir, capture))
     }
 
@@ -1484,60 +1543,50 @@ impl FfmpegRecorder {
             Arc<AtomicBool>,
             Arc<Mutex<Option<String>>>,
             u32,
-            Arc<AtomicBool>,
+            Arc<FrameGate>,
         ) -> io::Result<()>
         + Send
         + 'static,
     ) -> Self {
-        let microphone_mute = MicrophoneMute::new(settings.microphone.muted);
-        let gate = Arc::new(Mutex::new(()));
+        let free = crate::platform::free_space(&dir);
+        let shared = Shared {
+            gate: Arc::default(),
+            active: Arc::default(),
+            stop: Arc::default(),
+            done: Arc::default(),
+            warning: Arc::default(),
+            queued: Arc::default(),
+            report: Arc::default(),
+            microphone_mute: MicrophoneMute::new(settings.microphone.muted),
+            // Leave room for a snapshot, which keeps pruned segments alive during an export.
+            byte_limit: free.map_or(BUFFER_BYTES, |free| BUFFER_BYTES.min(free / 2)),
+        };
         let error = Arc::new(Mutex::new(None));
-        let warning = Arc::new(Mutex::new(None));
-        let active = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let queued = Arc::new(AtomicBool::new(false));
-        let (sender, receiver) = mpsc::sync_channel(2);
-        let report = Arc::new(Mutex::new(BufferReport::default()));
+        // The gate admits one frame, so the rest of the queue is free for format changes.
+        let (sender, receiver) = mpsc::sync_channel(8);
         let writer = {
             let dir = dir.clone();
             let settings = settings.clone();
-            let gate = gate.clone();
             let error = error.clone();
-            let active = active.clone();
-            let stop = stop.clone();
-            let warning = warning.clone();
-            let queued = queued.clone();
-            let report = report.clone();
-            let writer_mute = microphone_mute.clone();
-            let mute_status = microphone_mute.clone();
+            let shared = shared.clone();
             std::thread::spawn(move || {
-                if let Err(e) = writer(
-                    receiver,
-                    dir,
-                    settings,
-                    gate,
-                    active.clone(),
-                    stop.clone(),
-                    warning,
-                    queued,
-                    report,
-                    writer_mute,
-                ) {
-                    mute_status.set_available(false);
-                    if !stop.load(Ordering::Relaxed) {
+                if let Err(e) = writer(receiver, dir, settings, &shared) {
+                    shared.microphone_mute.set_available(false);
+                    if !shared.stop.load(Ordering::Relaxed) {
                         error.lock().unwrap().get_or_insert_with(|| e.to_string());
                     }
-                    active.store(false, Ordering::Relaxed);
-                    stop.store(true, Ordering::Relaxed);
+                    shared.active.store(false, Ordering::Relaxed);
+                    shared.stop.store(true, Ordering::Relaxed);
                 }
+                shared.done.store(true, Ordering::Relaxed);
             })
         };
         let capture = {
             let sender = sender.clone();
-            let stop = stop.clone();
+            let stop = shared.stop.clone();
             let error = error.clone();
             let fps = settings.fps;
-            let queued = queued.clone();
+            let queued = shared.queued.clone();
             std::thread::spawn(move || {
                 let result = capture(sender, stop.clone(), error.clone(), fps, queued);
                 if !stop.load(Ordering::Relaxed) {
@@ -1552,22 +1601,27 @@ impl FfmpegRecorder {
         Self {
             dir,
             settings,
-            gate,
             sender,
-            stop,
             capture: Some(capture),
             writer: Some(writer),
             error,
-            warning,
-            active,
-            report,
-            microphone_mute,
+            shared,
         }
     }
 
+    pub fn is_active(&self) -> bool {
+        self.shared.active.load(Ordering::Relaxed)
+    }
+
+    pub fn take_warning(&self) -> Option<String> {
+        self.shared.warning.lock().unwrap().take()
+    }
+
     pub fn report(&self) -> BufferReport {
-        let mut report = self.report.lock().unwrap().clone();
-        report.microphone_mute = self.microphone_mute.status();
+        let mut report = self.shared.report.lock().unwrap().clone();
+        report.microphone_mute = self.shared.microphone_mute.status();
+        report.dropped = self.shared.queued.dropped();
+        report.storage_free = crate::platform::free_space(&self.dir);
         report
     }
 
@@ -1575,7 +1629,10 @@ impl FfmpegRecorder {
         if !self.settings.microphone.enabled {
             return Err("Microphone recording is disabled".into());
         }
-        self.microphone_mute.request(muted).map_err(str::to_owned)
+        self.shared
+            .microphone_mute
+            .request(muted)
+            .map_err(str::to_owned)
     }
 
     fn segment_count(&self) -> usize {
@@ -1583,8 +1640,8 @@ impl FfmpegRecorder {
     }
 
     pub fn snapshot(&self) -> io::Result<ClipSnapshot> {
-        let _lock = self.gate.lock().unwrap();
-        let files = completed_segments(&self.dir, self.segment_count())?;
+        let _lock = self.shared.gate.lock().unwrap();
+        let (series, files) = completed_segments(&self.dir, self.segment_count())?;
         if files.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -1600,7 +1657,15 @@ impl FfmpegRecorder {
             output: self.settings.output.clone(),
             prefix: self.settings.filename_prefix.clone(),
             segments: files.iter().map(|(_, duration)| *duration).collect(),
-            audio_tracks: self.report.lock().unwrap().audio_tracks.clone(),
+            audio_tracks: self
+                .shared
+                .report
+                .lock()
+                .unwrap()
+                .audio_tracks
+                .get(&series)
+                .cloned()
+                .unwrap_or_default(),
             copies: Vec::new(),
         };
         let mut bytes = 0u64;
@@ -1619,17 +1684,27 @@ impl FfmpegRecorder {
         Ok(snapshot)
     }
 
+    /// Keep everything from now on as a clip, independent of the replay length.
+    pub fn start_recording(&self) -> io::Result<session::Recording> {
+        session::Recording::start(
+            self.dir.clone(),
+            self.settings.output.clone(),
+            self.settings.filename_prefix.clone(),
+            self.shared.clone(),
+        )
+    }
+
     pub fn halt(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.microphone_mute.set_available(false);
+        self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.microphone_mute.set_available(false);
         let _ = self.sender.try_send(FrameMessage::Stop);
         if let Some(thread) = self.capture.take() {
             let _ = thread.join();
         }
         if let Some(thread) = self.writer.take() {
             let _ = thread.join();
-            if let Ok(segments) = completed_segments(&self.dir, self.segment_count()) {
-                self.report.lock().unwrap().available_seconds =
+            if let Ok((_, segments)) = completed_segments(&self.dir, self.segment_count()) {
+                self.shared.report.lock().unwrap().available_seconds =
                     segments.iter().map(|(_, duration)| duration).sum();
             }
         }
@@ -1679,8 +1754,8 @@ impl Drop for ClipSnapshot {
 
 const TS_PACKET: usize = 188;
 
-fn run_export_tool(command: &mut tokio::process::Command) -> io::Result<String> {
-    let output = crate::platform::media_output(command, Duration::from_secs(60))?;
+fn run_export_tool(command: &mut tokio::process::Command, limit: Duration) -> io::Result<String> {
+    let output = crate::platform::media_output(command, limit)?;
     // Concat can log an unreadable segment at error level and still exit successfully.
     if !output.status.success() || !output.stderr.is_empty() {
         return Err(io::Error::other("FFmpeg clip export failed"));
@@ -1688,11 +1763,12 @@ fn run_export_tool(command: &mut tokio::process::Command) -> io::Result<String> 
     String::from_utf8(output.stdout).map_err(io::Error::other)
 }
 
-/// Per-stream codec type and packet count, without ffprobe's duplicate program listing.
+/// Codec type and packet count per stream.
 fn stream_packets(
     command: &mut tokio::process::Command,
     input: impl AsRef<std::ffi::OsStr>,
-) -> io::Result<String> {
+    limit: Duration,
+) -> io::Result<Vec<(String, u64)>> {
     let output = run_export_tool(
         command
             .args([
@@ -1705,12 +1781,22 @@ fn stream_packets(
                 "flat",
             ])
             .arg(input),
+        limit,
     )?;
-    Ok(output
-        .lines()
-        .filter(|line| line.starts_with("streams.stream."))
-        .map(|line| format!("{line}\n"))
-        .collect())
+    // Only top-level streams; ffprobe repeats them inside each MPEG-TS program.
+    let values = |key: &str| {
+        output
+            .lines()
+            .filter(|line| line.starts_with("streams.stream."))
+            .filter_map(|line| line.split_once(key))
+            .map(|(_, value)| value.trim_matches('"').to_owned())
+            .collect::<Vec<_>>()
+    };
+    values(".codec_type=")
+        .into_iter()
+        .zip(values(".nb_read_packets="))
+        .map(|(kind, count)| Ok((kind, count.parse().map_err(io::Error::other)?)))
+        .collect()
 }
 
 fn export_snapshot(
@@ -1720,10 +1806,6 @@ fn export_snapshot(
     durations: &[f64],
     audio_tracks: &[String],
 ) -> io::Result<PathBuf> {
-    let mut list = File::create(snapshot.join("concat.txt"))?;
-    let mut count = 0;
-    let mut intact = true;
-    let mut sources = Vec::new();
     let mut files: Vec<_> = fs::read_dir(snapshot)?
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -1735,13 +1817,34 @@ fn export_snapshot(
             "Export snapshot and segment index disagree",
         ));
     }
-    for (file, duration) in files.into_iter().zip(durations) {
+    let segments = files
+        .into_iter()
+        .zip(durations.iter().copied())
+        .collect::<Vec<_>>();
+    export_segments(snapshot, &segments, output_dir, prefix, audio_tracks)
+}
+
+/// Join segments that sit directly in `snapshot` into one verified, newly named clip.
+fn export_segments(
+    snapshot: &Path,
+    segments: &[(PathBuf, f64)],
+    output_dir: &Path,
+    prefix: &str,
+    audio_tracks: &[String],
+) -> io::Result<PathBuf> {
+    let mut list = File::create(snapshot.join("concat.txt"))?;
+    let mut count = 0;
+    let mut intact = true;
+    let mut sources = Vec::new();
+    let mut total = 0;
+    for (file, duration) in segments {
         let mut name = file.file_name().unwrap().to_string_lossy().into_owned();
         sources.push(name.clone());
-        let size = fs::metadata(&file)?.len();
+        let size = fs::metadata(file)?.len();
+        total += size;
         let mut valid = size > 0 && size.is_multiple_of(TS_PACKET as u64);
         if valid && size < (TS_PACKET * 100) as u64 {
-            let mut bytes = fs::read(&file)?;
+            let mut bytes = fs::read(file)?;
             valid = bytes.chunks(TS_PACKET).all(|p| p[0] == 0x47);
             // FFmpeg misprobes very short TS as MPEG-PS and concat then ends early with exit 0.
             // Null packets on a private copy fix the probe; the segment may be a hard link.
@@ -1809,22 +1912,36 @@ fn export_snapshot(
                 if index == 0 { "default" } else { "0" }.into(),
             ]);
         }
-        run_export_tool(command.arg(&temp))?;
+        // Assume at least 50 MB/s so long recordings get enough time.
+        let limit = Duration::from_secs(60 + total / 50_000_000);
+        run_export_tool(command.arg(&temp), limit)?;
         // Concat can stop early and still succeed, so count packets independently of it.
-        let expected = stream_packets(
-            tokio::process::Command::new("ffprobe")
-                .current_dir(snapshot)
-                .args(["-f", "mpegts"]),
-            format!("concat:{}", sources.join("|")),
-        )?;
-        let staged = stream_packets(&mut tokio::process::Command::new("ffprobe"), &temp)?;
-        let audio = staged.matches("codec_type=\"audio\"").count();
-        let video = staged.contains("streams.stream.0.codec_type=\"video\"")
-            && staged
-                .lines()
-                .find_map(|line| line.strip_prefix("streams.stream.0.nb_read_packets="))
-                .and_then(|count| count.trim_matches('"').parse::<u64>().ok())
-                .is_some_and(|count| count > 0);
+        // The concat protocol opens every file at once, so stay well below the descriptor limit.
+        let mut expected: Vec<(String, u64)> = Vec::new();
+        for batch in sources.chunks(200) {
+            let streams = stream_packets(
+                tokio::process::Command::new("ffprobe")
+                    .current_dir(snapshot)
+                    .args(["-f", "mpegts"]),
+                format!("concat:{}", batch.join("|")),
+                limit,
+            )?;
+            if expected.is_empty() {
+                expected = streams;
+                continue;
+            }
+            if expected.len() != streams.len() {
+                return Err(io::Error::other("Replay segments have different tracks"));
+            }
+            for (sum, (_, count)) in expected.iter_mut().zip(streams) {
+                sum.1 += count;
+            }
+        }
+        let staged = stream_packets(&mut tokio::process::Command::new("ffprobe"), &temp, limit)?;
+        let audio = staged.iter().filter(|(kind, _)| kind == "audio").count();
+        let video = staged
+            .first()
+            .is_some_and(|(kind, count)| kind == "video" && *count > 0);
         if !video || staged != expected || audio != audio_tracks.len() {
             return Err(io::Error::other(
                 "Exported clip is incomplete; nothing was saved",
@@ -2045,7 +2162,7 @@ mod tests {
                 assert!(
                     Instant::now() < deadline,
                     "timed out waiting for {label}: active={}, available={:.3}s, encoder_pid={:?}, error={:?}",
-                    recorder.active.load(Ordering::Relaxed),
+                    recorder.is_active(),
                     recorder.report().available_seconds,
                     recorder.report().encoder_pid,
                     recorder.error.lock().unwrap().clone(),
@@ -2113,7 +2230,7 @@ mod tests {
                 while !stop.load(Ordering::Relaxed) {
                     let time = origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
                     std::thread::sleep(time.saturating_duration_since(Instant::now()));
-                    if queued.swap(true, Ordering::Relaxed) {
+                    if !queued.claim() {
                         dropped.fetch_add(1, Ordering::Relaxed);
                     } else if sender
                         .try_send(FrameMessage::Frame(time, vec![index as u8; 320 * 180 * 4]))
@@ -2121,7 +2238,7 @@ mod tests {
                     {
                         sent.fetch_add(1, Ordering::Relaxed);
                     } else {
-                        queued.store(false, Ordering::Relaxed);
+                        queued.release();
                     }
                     index += 1;
                 }
@@ -2139,16 +2256,30 @@ mod tests {
         });
         let second = recorder.snapshot().unwrap().save().unwrap();
         assert_ne!(first, second);
-        assert!(recorder.active.load(Ordering::Relaxed));
+        assert!(recorder.is_active());
         let report = recorder.report();
         assert!(report.bytes > 0 && report.bytes <= BUFFER_BYTES);
+        // One crash resumes in a new encoder and keeps the finished segments.
         kill_encoder(report.encoder_pid.unwrap());
+        wait_until("recording after an encoder crash", &recorder, || {
+            recorder.report().encoder_pid != report.encoder_pid
+                && recorder.report().available_seconds >= 5.8
+        });
+        assert_eq!(recorder.error.lock().unwrap().clone(), None);
+        assert!(recorder.take_warning().unwrap().contains("resumed"));
+        let joined = recorder.snapshot().unwrap().save().unwrap();
+        // Repeated crashes stop the recorder with the replay still recoverable.
+        let last = std::cell::Cell::new(None);
         wait_until("encoder failure propagation", &recorder, || {
+            let pid = recorder.report().encoder_pid;
+            if recorder.error.lock().unwrap().is_none() && pid != last.replace(pid) {
+                kill_encoder(pid.unwrap());
+            }
             recorder.error.lock().unwrap().is_some()
         });
         recorder.halt();
         let recovered = recorder.snapshot().unwrap().save().unwrap();
-        for path in [first, second, recovered] {
+        for path in [first, second, joined, recovered] {
             assert!(fs::metadata(&path).unwrap().len() > 0);
             assert!(
                 Command::new("ffmpeg")
@@ -2160,14 +2291,14 @@ mod tests {
                     .success()
             );
         }
-        assert_eq!(fs::read_dir(&output).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 4);
         recorder.stop();
         assert!(!buffer.exists());
 
         fs::create_dir(&buffer).unwrap();
         let mut restarted = start(buffer.clone());
         wait_until("restarted recorder activation", &restarted, || {
-            restarted.active.load(Ordering::Relaxed)
+            restarted.is_active()
         });
         restarted.stop();
         assert!(!buffer.exists());
@@ -2215,16 +2346,271 @@ mod tests {
             assert!(Instant::now() < deadline, "no completed segment");
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(recorder.active.load(Ordering::Relaxed));
+        assert!(recorder.is_active());
         recorder.halt();
         assert_eq!(recorder.error.lock().unwrap().clone(), None);
-        let segments = completed_segments(&buffer.0, recorder.segment_count()).unwrap();
+        let (_, segments) = completed_segments(&buffer.0, recorder.segment_count()).unwrap();
         assert_decodes(&segments.last().unwrap().0);
     }
 
     #[test]
-    #[ignore = "60 s real-time libx264 qualification"]
-    fn sustains_1080p60_software_recording_for_60_seconds() {
+    fn continuous_recording_outlives_the_replay_and_recovers() {
+        let buffer = scratch_dir("session");
+        let output = scratch_dir("session-clips");
+        let settings = Settings {
+            output: output.0.clone(),
+            duration: 2,
+            fps: 30,
+            encoder: "Software".into(),
+            audio: false,
+            ..Settings::default()
+        };
+        let mut recorder =
+            FfmpegRecorder::start_in(settings, buffer.0.clone(), |sender, stop, _, _, queued| {
+                sender
+                    .try_send(FrameMessage::Format(Format {
+                        width: 320,
+                        height: 180,
+                        pixel: "bgra",
+                    }))
+                    .map_err(io::Error::other)?;
+                while !stop.load(Ordering::Relaxed) {
+                    if queued.claim() {
+                        sender
+                            .try_send(FrameMessage::Frame(Instant::now(), vec![9; 320 * 180 * 4]))
+                            .map_err(io::Error::other)?;
+                    }
+                    std::thread::sleep(Duration::from_millis(33));
+                }
+                Ok(())
+            });
+        let recording = recorder.start_recording().unwrap();
+        std::thread::sleep(Duration::from_secs(9));
+        // Copied segments of a process that died are joined on the next start.
+        let live = fs::read_dir(&output.0).unwrap().next().unwrap().unwrap();
+        let orphan = output.0.join(".lith-recording-4294967295-0");
+        fs::create_dir(&orphan).unwrap();
+        for entry in fs::read_dir(live.path()).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), orphan.join(entry.file_name())).unwrap();
+        }
+        let clips = recording.finish().unwrap();
+        recorder.stop();
+        assert_eq!(clips.len(), 1);
+        let recovered = session::recover(&output.0, "lith");
+        assert_eq!(recovered.len(), 1);
+        for clip in [&clips[0], recovered[0].as_ref().unwrap()] {
+            let streams = stream_packets(
+                &mut tokio::process::Command::new("ffprobe"),
+                clip,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            // Four seconds or more, although the replay holds two.
+            assert!(streams[0].1 >= 120, "{streams:?}");
+        }
+        // Only the two clips remain; working folders are gone.
+        assert_eq!(fs::read_dir(&output.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn capture_size_change_continues_in_a_separate_series() {
+        let buffer = scratch_dir("resize");
+        let settings = Settings {
+            output: buffer.0.join("clips"),
+            duration: 8,
+            fps: 30,
+            encoder: "Software".into(),
+            audio: false,
+            ..Settings::default()
+        };
+        fs::create_dir(&settings.output).unwrap();
+        let resize = Arc::new(AtomicBool::new(false));
+        let resized = resize.clone();
+        let mut recorder = FfmpegRecorder::start_in(
+            settings,
+            buffer.0.clone(),
+            move |sender, stop, _, fps, queued| {
+                let mut size = (0, 0);
+                while !stop.load(Ordering::Relaxed) {
+                    let next = if resized.load(Ordering::Relaxed) {
+                        (480, 270)
+                    } else {
+                        (320, 180)
+                    };
+                    if size != next {
+                        size = next;
+                        sender
+                            .try_send(FrameMessage::Format(Format {
+                                width: size.0,
+                                height: size.1,
+                                pixel: "bgr0",
+                            }))
+                            .map_err(io::Error::other)?;
+                    }
+                    if queued.claim() {
+                        // Pure green shows whether the colour matrix and tags agree.
+                        let frame = [0, 255, 0, 0].repeat((size.0 * size.1) as usize);
+                        sender
+                            .try_send(FrameMessage::Frame(Instant::now(), frame))
+                            .map_err(io::Error::other)?;
+                    }
+                    std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(fps)));
+                }
+                Ok(())
+            },
+        );
+        let wait_width = |width: &str| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert_eq!(recorder.error.lock().unwrap().clone(), None);
+                assert!(Instant::now() < deadline, "no {width} px replay");
+                std::thread::sleep(Duration::from_millis(100));
+                if recorder.report().available_seconds == 0.0 {
+                    continue;
+                }
+                let clip = recorder.snapshot().unwrap().save().unwrap();
+                let probe = Command::new("ffprobe")
+                    .args(["-v", "error", "-show_entries"])
+                    .args(["stream=width,color_space,color_range", "-of", "csv=p=0"])
+                    .arg(&clip)
+                    .output()
+                    .unwrap();
+                let probe = String::from_utf8_lossy(&probe.stdout).trim().to_owned();
+                if probe.starts_with(width) {
+                    assert_eq!(probe, format!("{width},tv,bt709"));
+                    return clip;
+                }
+            }
+        };
+        let before = wait_width("320");
+        let pixel = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&before)
+            .args(["-frames:v", "1", "-vf", "crop=2:2", "-f", "rawvideo"])
+            .args(["-pix_fmt", "rgb24", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            pixel.stdout[0] < 6 && pixel.stdout[1] > 249 && pixel.stdout[2] < 6,
+            "green decoded as {:?}",
+            &pixel.stdout[..3]
+        );
+        resize.store(true, Ordering::Relaxed);
+        // Until the new size has a finished segment, saving still returns the old replay.
+        wait_width("480");
+        recorder.stop();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a private PipeWire graph with pipewire-pulse"]
+    fn isolated_desktop_audio_stays_in_sync_with_video() {
+        assert_eq!(std::env::var("LITH_ISOLATED_PIPEWIRE").as_deref(), Ok("1"));
+        assert!(
+            Command::new("pactl")
+                .args(["load-module", "module-null-sink", "sink_name=lith-sync"])
+                .stdout(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut player = EncoderProcess(
+            Command::new("ffmpeg")
+                .args(["-v", "quiet", "-nostdin", "-re", "-f", "lavfi", "-i"])
+                .args(["sine=f=440:r=48000", "-af", "volume=4", "-ac", "2"])
+                .args(["-f", "pulse", "-device", "lith-sync", "tone"])
+                .spawn()
+                .unwrap(),
+        );
+        std::thread::sleep(Duration::from_secs(1));
+        let buffer = scratch_dir("sync");
+        let settings = Settings {
+            output: buffer.0.join("clips"),
+            duration: 20,
+            fps: 30,
+            encoder: "Software".into(),
+            audio_source: "lith-sync.monitor".into(),
+            ..Settings::default()
+        };
+        fs::create_dir(&settings.output).unwrap();
+        let white = Arc::new(AtomicBool::new(false));
+        let flash = white.clone();
+        let mut recorder = FfmpegRecorder::start_in(
+            settings,
+            buffer.0.clone(),
+            move |sender, stop, _, fps, queued| {
+                sender
+                    .try_send(FrameMessage::Format(Format {
+                        width: 320,
+                        height: 180,
+                        pixel: "bgr0",
+                    }))
+                    .map_err(io::Error::other)?;
+                while !stop.load(Ordering::Relaxed) {
+                    if queued.claim() {
+                        let level = u8::from(flash.load(Ordering::Relaxed)) * 255;
+                        sender
+                            .try_send(FrameMessage::Frame(
+                                Instant::now(),
+                                vec![level; 320 * 180 * 4],
+                            ))
+                            .map_err(io::Error::other)?;
+                    }
+                    std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(fps)));
+                }
+                Ok(())
+            },
+        );
+        let wait = |seconds: f64| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while recorder.report().available_seconds < seconds {
+                assert_eq!(recorder.error.lock().unwrap().clone(), None);
+                assert!(Instant::now() < deadline, "no replay");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        wait(3.8);
+        // Stop the tone and turn the screen white at the same moment.
+        player.0.kill().unwrap();
+        white.store(true, Ordering::Relaxed);
+        wait(9.8);
+        assert_eq!(recorder.take_warning(), None);
+        let clip = recorder.snapshot().unwrap().save().unwrap();
+        let detect = Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostats", "-i"])
+            .arg(&clip)
+            .args(["-vf", "blackdetect=d=1", "-af"])
+            .args(["silencedetect=n=-40dB:d=1", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&detect.stderr);
+        let value = |key: &str| {
+            log.split(key)
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or_else(|| panic!("no {key} in {log}"))
+        };
+        let (video, audio) = (value("black_end:"), value("silence_start: "));
+        recorder.stop();
+        eprintln!("video cue {video:.3}s, audio cue {audio:.3}s");
+        assert!((video - audio).abs() < 0.1, "video {video}, audio {audio}");
+    }
+
+    #[test]
+    fn replay_size_estimate_is_capped_by_the_budget() {
+        let mut settings = Settings::default();
+        assert!(expected_bytes(&settings) < 40 * 1024 * 1024);
+        settings.duration = 600;
+        settings.bitrate = 100_000;
+        assert_eq!(expected_bytes(&settings), BUFFER_BYTES);
+        assert!(crate::platform::free_space(&std::env::temp_dir()).unwrap() > 0);
+    }
+
+    #[test]
+    #[ignore = "60 s real-time qualification; LITH_TEST_ENCODER selects the encoder"]
+    fn sustains_1080p60_recording_for_60_seconds() {
         use std::sync::atomic::AtomicU32;
 
         const WIDTH: usize = 1920;
@@ -2237,7 +2623,7 @@ mod tests {
             duration: 70,
             fps: 60,
             bitrate: 8000,
-            encoder: "Software".into(),
+            encoder: std::env::var("LITH_TEST_ENCODER").unwrap_or("Software".into()),
             audio: false,
             ..Settings::default()
         };
@@ -2270,7 +2656,7 @@ mod tests {
                         let time =
                             origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
                         std::thread::sleep(time.saturating_duration_since(Instant::now()));
-                        if queued.swap(true, Ordering::Relaxed) {
+                        if !queued.claim() {
                             dropped.fetch_add(1, Ordering::Relaxed);
                         } else {
                             let offset = index as usize % SCROLL * WIDTH * 4;
@@ -2278,7 +2664,7 @@ mod tests {
                             if sender.try_send(FrameMessage::Frame(time, frame)).is_ok() {
                                 sent.fetch_add(1, Ordering::Relaxed);
                             } else {
-                                queued.store(false, Ordering::Relaxed);
+                                queued.release();
                                 dropped.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -2290,7 +2676,7 @@ mod tests {
         };
 
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !recorder.active.load(Ordering::Relaxed) {
+        while !recorder.is_active() {
             assert_eq!(recorder.error.lock().unwrap().clone(), None);
             assert!(Instant::now() < deadline, "recorder never became active");
             std::thread::sleep(Duration::from_millis(5));
@@ -2310,7 +2696,7 @@ mod tests {
                 dropped.load(Ordering::Relaxed)
             );
             assert_eq!(recorder.error.lock().unwrap().clone(), None);
-            assert!(recorder.active.load(Ordering::Relaxed));
+            assert!(recorder.is_active());
             // Completed two-second segments lag the live clock.
             assert!(available - previous >= 6.0, "recording clock stalled");
             previous = available;
@@ -2319,15 +2705,16 @@ mod tests {
         let drops = dropped.load(Ordering::Relaxed) - dropped_before;
         recorder.halt();
         assert_eq!(recorder.error.lock().unwrap().clone(), None);
-        assert_eq!(recorder.warning.lock().unwrap().clone(), None);
+        assert_eq!(recorder.take_warning(), None);
         let available = recorder.report().available_seconds;
         eprintln!(
-            "synthetic 1920x1080/60 FPS libx264: {available:.3}s recorded, {accepted} frames accepted, {drops} dropped while active"
+            "synthetic 1920x1080/60 FPS {}: {available:.3}s recorded, {accepted} frames accepted, {drops} dropped while active",
+            recorder.report().encoder
         );
         assert!(available >= 58.0, "recording clock fell behind");
         assert!(accepted >= 3564, "too few frames accepted");
         assert!(drops * 100 <= accepted + drops, "over 1% queue drops");
-        let segments = completed_segments(&buffer.0, recorder.segment_count()).unwrap();
+        let (_, segments) = completed_segments(&buffer.0, recorder.segment_count()).unwrap();
         assert_decodes(&segments.last().unwrap().0);
     }
 
@@ -2375,10 +2762,26 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
-    fn limits_capture_backlog() {
-        assert!(check_backlog(90, 30, 30).is_ok());
-        assert!(check_backlog(91, 30, 30).is_err());
-        assert!(check_backlog(0, 1, 30).is_ok());
+    fn matching_rates_never_repeat_or_hold_frames_at_any_phase() {
+        for phase in 0..10 {
+            let mut written = 0;
+            let (mut repeated, mut held) = (0, 0);
+            for i in 0..600u32 {
+                let jitter = f64::from(i.wrapping_mul(2_654_435_761) >> 16) / 65_536.0 * 0.12;
+                let slot = f64::from(i) + f64::from(phase) / 10.0 + jitter;
+                match repeats_before(slot, written) {
+                    Some(repeats) => {
+                        repeated += repeats;
+                        written += repeats + 1;
+                    }
+                    None => held += 1,
+                }
+            }
+            // One correction may settle the phase; after that every frame gets its own slot.
+            assert!(repeated + held <= 1, "phase {phase}: {repeated} {held}");
+        }
+        assert_eq!(repeats_before(10.0, 2), Some(7));
+        assert_eq!(repeats_before(1.0, 2), None);
     }
     #[test]
     fn repacks_stride_and_offset() {
@@ -2631,12 +3034,12 @@ mod tests {
                 "1",
             ])
             .arg("-segment_list")
-            .arg(snapshot.join(SEGMENT_INDEX))
+            .arg(snapshot.join(segment_index(0, 0)))
             .arg(snapshot.join("seg_%09d.ts"))
             .status()
             .unwrap();
         assert!(status.success());
-        let segments = completed_segments(&snapshot, 10).unwrap();
+        let (_, segments) = completed_segments(&snapshot, 10).unwrap();
         assert_eq!(segments.len(), 2);
         let durations: Vec<f64> = segments.into_iter().map(|(_, duration)| duration).collect();
         assert_ne!(durations[0], 2.0);
@@ -2801,6 +3204,7 @@ mod tests {
                     .args(["-v", "error", "-count_frames", "-select_streams", "v:0"])
                     .args(["-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
                     .arg(&path),
+                Duration::from_secs(10),
             )
             .unwrap();
             assert_eq!(decoded.trim(), total.to_string(), "{name}");

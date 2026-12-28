@@ -346,7 +346,7 @@ pub(crate) fn waveform(project: &Project) -> Result<Option<Vec<u8>>, String> {
         })
         .collect::<Vec<_>>();
     let filters = format!(
-        "{};{}amix=inputs={}:duration=longest,volume={},atrim=duration=600,aformat=channel_layouts=mono,aresample=8000,showwavespic=s={WAVEFORM_WIDTH}x{WAVEFORM_HEIGHT}:draw=scale,format=rgba",
+        "{};{}amix=inputs={}:duration=longest:normalize=0,volume={},atrim=duration=600,aformat=channel_layouts=mono,aresample=8000,showwavespic=s={WAVEFORM_WIDTH}x{WAVEFORM_HEIGHT}:draw=scale,format=rgba",
         inputs.join(";"),
         (0..tracks.len())
             .map(|index| format!("[a{index}]"))
@@ -496,7 +496,7 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
                 )
             }));
             filters.push(format!(
-                "{}amix=inputs={}:duration=longest:dropout_transition=0[mixbase]",
+                "{}amix=inputs={}:duration=longest:normalize=0[mixbase]",
                 (0..active.len())
                     .map(|index| format!("[a{index}]"))
                     .collect::<String>(),
@@ -578,7 +578,10 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
         {
             filters.push(background_filter);
             if !active.is_empty() {
-                filters.push("[aout][creativebg]amix=inputs=2:duration=longest:dropout_transition=0[creativea]".into());
+                filters.push(
+                    "[aout][creativebg]amix=inputs=2:duration=longest:normalize=0[creativea]"
+                        .into(),
+                );
             }
         }
         if expected_audio == 1 {
@@ -587,8 +590,9 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
             } else {
                 audio_source
             };
+            // Pad to the full timeline: the preview clock follows audio and would stop early.
             filters.push(format!(
-                "[{source}]atrim=duration={expected_duration:.9},volume={}[mastera]",
+                "[{source}]apad,atrim=duration={expected_duration:.9},volume={},alimiter=limit=1:level=0:latency=1[mastera]",
                 f64::from(project.master_volume) / 100.0
             ));
         }

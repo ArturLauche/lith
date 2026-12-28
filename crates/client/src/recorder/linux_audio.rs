@@ -1,4 +1,4 @@
-use super::audio_timeline::{MicrophoneMute, Packet, Timeline};
+use super::audio_timeline::{MicrophoneMute, Packet, SampleClock, Timeline};
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -7,9 +7,9 @@ use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,14 +20,17 @@ const FRAME_BYTES: usize = CHANNELS as usize * 2;
 const BLOCK_BYTES: usize = FRAMES * FRAME_BYTES;
 const QUEUE: usize = 8;
 const LEAD: Duration = Duration::from_millis(120);
+const RECONNECT: Duration = Duration::from_secs(1);
 
+/// Untimed PCM aligned to the first video frame and fed to the encoder through a FIFO.
 pub(super) struct AudioInput {
     pub name: String,
     pub path: PathBuf,
     pub format: &'static str,
     pub rate: u32,
     pub channels: u16,
-    child: Child,
+    child: Arc<Mutex<Option<Child>>>,
+    connected: Arc<AtomicBool>,
     start: Option<SyncSender<Instant>>,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
@@ -36,6 +39,7 @@ pub(super) struct AudioInput {
 }
 
 impl AudioInput {
+    /// Capture a PulseAudio source: a microphone or a playback monitor.
     pub fn open(source: &str, dir: &Path, mute: Arc<MicrophoneMute>) -> io::Result<Self> {
         let mut command = Command::new("ffmpeg");
         command.args([
@@ -43,8 +47,6 @@ impl AudioInput {
             "-loglevel",
             "error",
             "-nostdin",
-            "-thread_queue_size",
-            "32",
             "-f",
             "pulse",
             "-sample_rate",
@@ -74,95 +76,144 @@ impl AudioInput {
         mute: Arc<MicrophoneMute>,
         mut command: Command,
     ) -> io::Result<Self> {
-        let path = create_fifo(dir)?;
         command.stdout(Stdio::piped()).stderr(Stdio::inherit());
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                let _ = fs::remove_file(path);
-                return Err(error);
-            }
-        };
-        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(path);
-            return Err(io::Error::other("Microphone capture ended during startup"));
-        }
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(path);
-            return Err(io::Error::other("Microphone capture has no PCM output"));
-        };
-        let (packets, input) = mpsc::sync_channel(QUEUE);
-        let (send_error, errors) = mpsc::sync_channel(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        let reader_stop = stop.clone();
+        let child = Arc::new(Mutex::new(Some(command.spawn()?)));
+        let connected = Arc::new(AtomicBool::new(false));
+        let source = child.clone();
+        let reader_connected = connected.clone();
         let reader_mute = mute.clone();
-        let reader_error = send_error.clone();
-        let reader = thread::spawn(move || {
-            if let Err(error) = read_source(stdout, &reader_stop, &reader_mute, packets)
-                && !reader_stop.load(Ordering::Relaxed)
-            {
-                let _ = reader_error.try_send(error.to_string());
-            }
-        });
-        let initial = match input.recv_timeout(Duration::from_secs(2)) {
-            Ok(packet) => packet,
-            Err(_) => {
-                stop.store(true, Ordering::Relaxed);
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                let _ = fs::remove_file(path);
-                return Err(io::Error::other(
-                    "Microphone capture produced no PCM during startup",
-                ));
-            }
-        };
-        let (start, origin) = mpsc::sync_channel(1);
-        let writer_stop = stop.clone();
-        let writer_mute = mute.clone();
-        let writer_error = send_error;
-        let writer_path = path.clone();
-        let writer = thread::spawn(move || {
-            let Ok(origin) = origin.recv() else { return };
-            if let Err(error) = send_audio(
-                writer_path,
-                &writer_stop,
-                input,
-                initial,
-                origin,
-                &writer_mute,
-            ) && !writer_stop.load(Ordering::Relaxed)
-            {
-                let _ = writer_error.try_send(error.to_string());
-            }
-        });
-        Ok(Self {
-            name: if name == "@DEFAULT_SOURCE@" {
-                "Default microphone".into()
-            } else {
-                name.into()
+        Self::from_reader(
+            name,
+            dir,
+            mute,
+            child,
+            connected,
+            move |stop, packets, errors| {
+                loop {
+                    let stdout = source
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .and_then(|c| c.stdout.take());
+                    let result = stdout.map_or_else(
+                        || Err(io::Error::other("Audio capture has no output")),
+                        |stdout| {
+                            read_source(stdout, stop, &reader_mute, &reader_connected, &packets)
+                        },
+                    );
+                    reader_connected.store(false, Ordering::Relaxed);
+                    if let Err(error) = result {
+                        let _ = errors.try_send(error.to_string());
+                    }
+                    // Audio servers restart and devices return, so keep trying while silence is sent.
+                    let retry = Instant::now() + RECONNECT;
+                    while Instant::now() < retry {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    let mut child = source.lock().unwrap();
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some(mut old) = child.take() {
+                        let _ = old.kill();
+                        let _ = old.wait();
+                    }
+                    *child = command.spawn().ok();
+                }
             },
-            path,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn from_app_chunks(
+        dir: &Path,
+        chunks: Receiver<super::app_capture::PcmChunk>,
+    ) -> io::Result<Self> {
+        Self::from_reader(
+            "Selected applications",
+            dir,
+            MicrophoneMute::new(false),
+            Arc::default(),
+            Arc::default(),
+            move |stop, packets, errors| {
+                if let Err(error) = read_app_chunks(chunks, stop, packets) {
+                    let _ = errors.try_send(error.to_string());
+                }
+            },
+        )
+    }
+
+    fn from_reader(
+        name: &str,
+        dir: &Path,
+        mute: Arc<MicrophoneMute>,
+        child: Arc<Mutex<Option<Child>>>,
+        connected: Arc<AtomicBool>,
+        read: impl FnOnce(&AtomicBool, SyncSender<Packet>, SyncSender<String>) + Send + 'static,
+    ) -> io::Result<Self> {
+        let (packets, input) = mpsc::sync_channel(QUEUE);
+        let (reader_error, errors) = mpsc::sync_channel(1);
+        let writer_error = reader_error.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        // Built first so that every early return below kills and joins what already started.
+        let mut audio = Self {
+            name: match name {
+                "@DEFAULT_SOURCE@" => "Default microphone".into(),
+                "@DEFAULT_MONITOR@" => "Default output".into(),
+                name => name.into(),
+            },
+            path: PathBuf::new(),
             format: "s16le",
             rate: RATE,
             channels: CHANNELS,
             child,
-            start: Some(start),
-            stop,
-            reader: Some(reader),
-            writer: Some(writer),
+            connected,
+            start: None,
+            stop: stop.clone(),
+            reader: None,
+            writer: None,
             errors,
-        })
+        };
+        audio.path = create_fifo(dir)?;
+        let reader_stop = stop.clone();
+        audio.reader = Some(
+            thread::Builder::new()
+                .name("lith-audio-read".into())
+                .spawn(move || read(&reader_stop, packets, reader_error))?,
+        );
+        let initial = input
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| io::Error::other("Audio capture produced no samples during startup"))?;
+        let (start, origin) = mpsc::sync_channel(1);
+        audio.start = Some(start);
+        let path = audio.path.clone();
+        audio.writer = Some(
+            thread::Builder::new()
+                .name("lith-audio-write".into())
+                .spawn(move || {
+                    let Ok(origin) = origin.recv() else { return };
+                    if let Err(error) = send_audio(path, &stop, input, initial, origin, &mute)
+                        && !stop.load(Ordering::Relaxed)
+                    {
+                        let _ = writer_error.try_send(error.to_string());
+                    }
+                })?,
+        );
+        Ok(audio)
     }
 
     pub fn start(&mut self, time: Instant) {
         if let Some(start) = self.start.take() {
             let _ = start.try_send(time);
         }
+    }
+
+    /// Whether the source delivered samples since it last failed.
+    pub fn connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
     }
 
     pub fn error(&self) -> Option<String> {
@@ -174,126 +225,10 @@ impl Drop for AudioInput {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.start.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+        if let Some(child) = self.child.lock().unwrap().as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
-        }
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(super) struct PcmInput {
-    pub path: PathBuf,
-    pub format: &'static str,
-    pub rate: u32,
-    pub channels: u16,
-    start: Option<SyncSender<Instant>>,
-    stop: Arc<AtomicBool>,
-    reader: Option<JoinHandle<()>>,
-    writer: Option<JoinHandle<()>>,
-    errors: Receiver<String>,
-}
-
-#[cfg(target_os = "linux")]
-impl PcmInput {
-    pub fn open(dir: &Path, chunks: Receiver<super::app_capture::PcmChunk>) -> io::Result<Self> {
-        let path = create_fifo(dir)?;
-        let (packets, input) = mpsc::sync_channel(QUEUE);
-        let (send_error, errors) = mpsc::sync_channel(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        let reader_stop = stop.clone();
-        let reader_error = send_error.clone();
-        let reader = match thread::Builder::new()
-            .name("lith-app-audio-pcm".into())
-            .spawn(move || {
-                if let Err(error) = read_app_chunks(chunks, &reader_stop, packets)
-                    && !reader_stop.load(Ordering::Relaxed)
-                {
-                    let _ = reader_error.try_send(error.to_string());
-                }
-            }) {
-            Ok(reader) => reader,
-            Err(error) => {
-                let _ = fs::remove_file(path);
-                return Err(error);
-            }
-        };
-        let initial = match input.recv_timeout(Duration::from_secs(2)) {
-            Ok(packet) => packet,
-            Err(_) => {
-                stop.store(true, Ordering::Relaxed);
-                let _ = reader.join();
-                let _ = fs::remove_file(path);
-                return Err(io::Error::other(
-                    "Selected application capture produced no PCM",
-                ));
-            }
-        };
-        let (start, origin) = mpsc::sync_channel(1);
-        let writer_stop = stop.clone();
-        let writer_error = send_error;
-        let writer_path = path.clone();
-        let mute = MicrophoneMute::new(false);
-        mute.set_available(true);
-        let writer_mute = mute;
-        let writer = match thread::Builder::new()
-            .name("lith-app-audio-fifo".into())
-            .spawn(move || {
-                let Ok(origin) = origin.recv() else { return };
-                if let Err(error) = send_audio(
-                    writer_path,
-                    &writer_stop,
-                    input,
-                    initial,
-                    origin,
-                    &writer_mute,
-                ) && !writer_stop.load(Ordering::Relaxed)
-                {
-                    let _ = writer_error.try_send(error.to_string());
-                }
-            }) {
-            Ok(writer) => writer,
-            Err(error) => {
-                stop.store(true, Ordering::Relaxed);
-                let _ = reader.join();
-                let _ = fs::remove_file(path);
-                return Err(error);
-            }
-        };
-        Ok(Self {
-            path,
-            format: "s16le",
-            rate: RATE,
-            channels: CHANNELS,
-            start: Some(start),
-            stop,
-            reader: Some(reader),
-            writer: Some(writer),
-            errors,
-        })
-    }
-
-    pub fn start(&mut self, time: Instant) {
-        if let Some(start) = self.start.take() {
-            let _ = start.try_send(time);
-        }
-    }
-
-    pub fn error(&self) -> Option<String> {
-        self.errors.try_recv().ok()
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for PcmInput {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.start.take();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -346,7 +281,10 @@ fn create_fifo(dir: &Path) -> io::Result<PathBuf> {
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_nanos();
-        let path = dir.join(format!("mic-{}-{nonce}-{attempt}.pcm", std::process::id()));
+        let path = dir.join(format!(
+            "audio-{}-{nonce}-{attempt}.pcm",
+            std::process::id()
+        ));
         let encoded = CString::new(path.as_os_str().as_bytes())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         if unsafe { libc::mkfifo(encoded.as_ptr(), 0o600) } == 0 {
@@ -359,7 +297,7 @@ fn create_fifo(dir: &Path) -> io::Result<PathBuf> {
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "Could not create a unique microphone pipe",
+        "Could not create a unique audio pipe",
     ))
 }
 
@@ -378,18 +316,19 @@ fn read_source(
     mut source: impl Read,
     stop: &AtomicBool,
     mute: &MicrophoneMute,
-    packets: SyncSender<Packet>,
+    connected: &AtomicBool,
+    packets: &SyncSender<Packet>,
 ) -> io::Result<()> {
     let mut block = vec![0; BLOCK_BYTES];
+    let mut clock = SampleClock::default();
     while !stop.load(Ordering::Relaxed) {
         match source.read_exact(&mut block) {
             Ok(()) => {
                 if mute.requested() {
                     block.fill(0);
                 }
-                // FFmpeg PCM has no capture timestamp, so receipt time is adjusted by one block.
-                let now = Instant::now();
-                let time = now.checked_sub(Duration::from_millis(20)).unwrap_or(now);
+                connected.store(true, Ordering::Relaxed);
+                let time = clock.stamp(Instant::now(), Duration::from_millis(20));
                 if packets
                     .try_send(Packet {
                         time,
@@ -402,7 +341,7 @@ fn read_source(
             }
             Err(_error) if stop.load(Ordering::Relaxed) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                return Err(io::Error::other("Microphone capture stopped unexpectedly"));
+                return Err(io::Error::other("Audio capture stopped unexpectedly"));
             }
             Err(error) => return Err(error),
         }
@@ -467,9 +406,7 @@ fn write_block(pipe: &mut File, block: &[u8], stop: &AtomicBool) -> io::Result<(
         match pipe.write(remaining) {
             Ok(0) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
             Ok(0) => {
-                return Err(io::Error::other(
-                    "FFmpeg stopped accepting microphone audio",
-                ));
+                return Err(io::Error::other("FFmpeg stopped accepting audio"));
             }
             Ok(written) => remaining = &remaining[written..],
             Err(error)
@@ -478,9 +415,7 @@ fn write_block(pipe: &mut File, block: &[u8], stop: &AtomicBool) -> io::Result<(
                 thread::sleep(Duration::from_millis(5));
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                return Err(io::Error::other(
-                    "FFmpeg stopped accepting microphone audio",
-                ));
+                return Err(io::Error::other("FFmpeg stopped accepting audio"));
             }
             Err(error) => return Err(error),
         }
@@ -490,10 +425,10 @@ fn write_block(pipe: &mut File, block: &[u8], stop: &AtomicBool) -> io::Result<(
     } else if stop.load(Ordering::Relaxed) {
         Err(io::Error::new(
             io::ErrorKind::Interrupted,
-            "Microphone write stopped",
+            "Audio write stopped",
         ))
     } else {
-        Err(io::Error::other("Microphone pipe write stopped"))
+        Err(io::Error::other("Audio pipe write stopped"))
     }
 }
 
@@ -610,42 +545,78 @@ mod tests {
     }
 
     #[test]
-    fn ended_source_keeps_the_fifo_streaming_silence() {
+    #[ignore = "requires a private PipeWire graph with a playing lith-test sink"]
+    fn isolated_monitor_capture_has_no_dropouts() {
+        assert_eq!(std::env::var("LITH_ISOLATED_PIPEWIRE").as_deref(), Ok("1"));
         let root = root();
         let mute = MicrophoneMute::new(false);
-        let mut input = AudioInput::from_command(
-            "Synthetic microphone",
-            &root,
-            mute.clone(),
-            synthetic_source(1),
-        )
-        .unwrap();
-        mute.set_available(true);
-        let mut output = Command::new("ffmpeg");
-        output
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-f",
-                input.format,
-                "-ar",
-                &input.rate.to_string(),
-                "-ac",
-                &input.channels.to_string(),
-                "-i",
-            ])
+        let mut input = AudioInput::open("lith-test.monitor", &root, mute).unwrap();
+        let output = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-f", input.format, "-ar"])
+            .args([&input.rate.to_string(), "-ac", &input.channels.to_string()])
+            .arg("-i")
             .arg(&input.path)
-            .args(["-t", "1.8", "-f", "s16le", "pipe:1"])
-            .stdout(Stdio::piped());
-        let output = output.spawn().unwrap();
+            .args(["-t", "10", "-f", "s16le", "pipe:1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         input.start(Instant::now());
         let output = output.wait_with_output().unwrap();
         assert!(output.status.success());
-        let window = RATE as usize / 10 * FRAME_BYTES;
-        assert!(rms(&output.stdout[window * 2..window * 5]) > 500.0);
-        assert_eq!(rms(&output.stdout[window * 13..window * 17]), 0.0);
+        // Skip startup, then look for silence or jumps in a steady tone.
+        let samples: Vec<i16> = output.stdout[RATE as usize * FRAME_BYTES..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|frame| i16::from_le_bytes([frame[0], frame[1]]))
+            .collect();
+        let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
+        assert!(peak > 1000, "no tone: {peak}");
+        // A 440 Hz tone moves at most 6% of its peak between samples.
+        let jumps = samples
+            .windows(2)
+            .filter(|pair| pair[0].abs_diff(pair[1]) > peak / 10)
+            .count();
+        eprintln!("{} samples, {jumps} discontinuities", samples.len());
+        assert_eq!(jumps, 0);
+        drop(input);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ended_source_streams_silence_until_it_returns() {
+        let root = root();
+        let mute = MicrophoneMute::new(false);
+        let mut input =
+            AudioInput::from_command("Synthetic microphone", &root, mute, synthetic_source(1))
+                .unwrap();
+        let output = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-f", input.format, "-ar"])
+            .args([&input.rate.to_string(), "-ac", &input.channels.to_string()])
+            .arg("-i")
+            .arg(&input.path)
+            .args(["-t", "3.5", "-f", "s16le", "pipe:1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        input.start(Instant::now());
+        let output = output.wait_with_output().unwrap();
+        assert!(output.status.success());
+        // Collapse 100 ms windows into alternating runs of tone and silence.
+        let windows: Vec<bool> = output
+            .stdout
+            .as_chunks::<{ RATE as usize / 10 * FRAME_BYTES }>()
+            .0
+            .iter()
+            .map(|window| rms(window) > 500.0)
+            .collect();
+        let runs: Vec<(bool, usize)> = windows
+            .chunk_by(|a, b| a == b)
+            .map(|run| (run[0], run.len()))
+            .collect();
+        let tone = runs.iter().position(|run| run.0).unwrap();
+        assert!(!runs[tone + 1].0 && runs[tone + 1].1 >= 8, "{runs:?}");
+        assert!(runs[tone + 2].0, "source did not return: {runs:?}");
         assert!(input.error().is_some());
         drop(input);
         fs::remove_dir_all(root).unwrap();

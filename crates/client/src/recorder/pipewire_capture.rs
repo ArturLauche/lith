@@ -6,7 +6,7 @@ use pw::spa::param::video::{VideoFormat, VideoInfoRaw};
 use pw::spa::pod::serialize::PodSerializer;
 use pw::spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
 use pw::spa::utils::{Choice, ChoiceEnum, SpaTypes};
-use shared::capture::{Format, FrameMessage, packed_frame};
+use shared::capture::{Format, FrameGate, FrameMessage, Pacer, packed_frame};
 
 pub(super) fn capture(
     fd: OwnedFd,
@@ -15,7 +15,7 @@ pub(super) fn capture(
     stop: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
     fps: u32,
-    queued: Arc<AtomicBool>,
+    queued: Arc<FrameGate>,
 ) -> io::Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopBox::new(None).map_err(pw_error)?;
@@ -24,8 +24,7 @@ pub(super) fn capture(
     let stream = pw::stream::StreamBox::new(&core, "lith-capture", pw::properties::properties! {
         *pw::keys::MEDIA_TYPE => "Video", *pw::keys::MEDIA_CATEGORY => "Capture", *pw::keys::MEDIA_ROLE => "Screen",
     }).map_err(pw_error)?;
-    let mut next_frame: Option<Instant> = None;
-    let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+    let mut pacer = Pacer::new(fps);
     let listener = stream
         .add_local_listener_with_user_data(None::<Format>)
         .state_changed({
@@ -67,6 +66,8 @@ pub(super) fn capture(
                 let pixel = match info.format() {
                     VideoFormat::BGRx => "bgr0",
                     VideoFormat::BGRA => "bgra",
+                    VideoFormat::RGBx => "rgb0",
+                    VideoFormat::RGBA => "rgba",
                     _ => {
                         *error.lock().unwrap() = Some("unsupported PipeWire pixel format".into());
                         stop.store(true, Ordering::Relaxed);
@@ -100,10 +101,10 @@ pub(super) fn capture(
                     return;
                 };
                 let now = Instant::now();
-                if next_frame.is_some_and(|due| now < due) {
+                if !pacer.accepts(now) {
                     return;
                 }
-                if queued.swap(true, Ordering::Relaxed) {
+                if !queued.claim() {
                     return;
                 }
                 let mut sent = false;
@@ -120,16 +121,11 @@ pub(super) fn capture(
                         && sender.try_send(FrameMessage::Frame(now, frame)).is_ok()
                     {
                         sent = true;
-                        let due = next_frame.unwrap_or(now);
-                        next_frame = Some(if now.duration_since(due) >= interval {
-                            now + interval
-                        } else {
-                            due + interval
-                        });
+                        pacer.advance(now);
                     }
                 }
                 if !sent {
-                    queued.store(false, Ordering::Relaxed);
+                    queued.release();
                 }
             }
         })
@@ -159,7 +155,22 @@ pub(super) fn capture(
                         alternatives: vec![
                             pw::spa::utils::Id(VideoFormat::BGRx.as_raw()),
                             pw::spa::utils::Id(VideoFormat::BGRA.as_raw()),
+                            pw::spa::utils::Id(VideoFormat::RGBx.as_raw()),
+                            pw::spa::utils::Id(VideoFormat::RGBA.as_raw()),
                         ],
+                    },
+                ))),
+            },
+            // Without a ceiling a compositor may copy every refresh of a fast display.
+            Property {
+                key: FormatProperties::VideoMaxFramerate.as_raw(),
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(ChoiceValue::Fraction(Choice(
+                    pw::spa::utils::ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: pw::spa::utils::Fraction { num: fps, denom: 1 },
+                        min: pw::spa::utils::Fraction { num: 1, denom: 1 },
+                        max: pw::spa::utils::Fraction { num: fps, denom: 1 },
                     },
                 ))),
             },

@@ -1,4 +1,5 @@
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 pub mod windows;
@@ -14,6 +15,61 @@ pub enum FrameMessage {
     Format(Format),
     Frame(Instant, Vec<u8>),
     Stop,
+}
+
+/// The single frame slot between a capture callback and the recorder.
+#[derive(Default)]
+pub struct FrameGate {
+    queued: AtomicBool,
+    dropped: AtomicU64,
+}
+
+impl FrameGate {
+    /// Reserve the slot, or count a dropped frame when the recorder is still busy.
+    pub fn claim(&self) -> bool {
+        let free = !self.queued.swap(true, Ordering::Relaxed);
+        if !free {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        free
+    }
+
+    pub fn release(&self) {
+        self.queued.store(false, Ordering::Relaxed);
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Thins a capture source to the target rate on a fixed grid.
+pub struct Pacer {
+    interval: Duration,
+    due: Option<Instant>,
+}
+
+impl Pacer {
+    pub fn new(fps: u32) -> Self {
+        Self {
+            interval: Duration::from_secs_f64(1.0 / f64::from(fps)),
+            due: None,
+        }
+    }
+
+    /// Compositor jitter delivers frames slightly early, so accept them a quarter interval ahead.
+    pub fn accepts(&self, time: Instant) -> bool {
+        self.due.is_none_or(|due| time + self.interval / 4 >= due)
+    }
+
+    pub fn advance(&mut self, time: Instant) {
+        let due = self.due.unwrap_or(time);
+        self.due = Some(if time.saturating_duration_since(due) >= self.interval {
+            time + self.interval
+        } else {
+            due + self.interval
+        });
+    }
 }
 
 pub fn packed_frame(
@@ -58,4 +114,49 @@ pub fn packed_frame(
         out[y * row..(y + 1) * row].copy_from_slice(&bytes[start..start + row]);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accepted(source: f64, fps: u32) -> usize {
+        let origin = Instant::now();
+        let mut pacer = Pacer::new(fps);
+        (0..(source * 10.0) as u32)
+            .filter(|&i| {
+                // Deterministic +-1 ms jitter.
+                let jitter = f64::from(i.wrapping_mul(2_654_435_761) >> 16) / 65_536.0 * 0.002;
+                let time = origin + Duration::from_secs_f64(f64::from(i) / source + jitter);
+                let accept = pacer.accepts(time);
+                if accept {
+                    pacer.advance(time);
+                }
+                accept
+            })
+            .count()
+    }
+
+    #[test]
+    fn pacing_keeps_matching_rates_and_thins_faster_sources() {
+        assert_eq!(accepted(60.0, 60), 600);
+        for (source, fps) in [(144.0, 60), (120.0, 60), (75.0, 60), (60.0, 30)] {
+            let frames = accepted(source, fps) as i64;
+            let expected = i64::from(fps) * 10;
+            assert!(
+                (frames - expected).abs() <= 2,
+                "{source} -> {fps}: {frames}"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_holds_one_frame_and_counts_drops() {
+        let gate = FrameGate::default();
+        assert!(gate.claim());
+        assert!(!gate.claim());
+        gate.release();
+        assert!(gate.claim());
+        assert_eq!(gate.dropped(), 1);
+    }
 }

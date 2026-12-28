@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(1);
+const REPORT_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Application {
@@ -15,6 +16,7 @@ pub(crate) struct Application {
     pub stable: bool,
 }
 
+#[derive(Clone)]
 struct Stream {
     node: u32,
     serial: Option<u64>,
@@ -23,30 +25,49 @@ struct Stream {
     stable: bool,
 }
 
+/// One snapshot of the applications that are playing audio.
 pub(crate) fn discover() -> Result<Vec<Application>, String> {
+    let mut found = Vec::new();
+    watch(|applications| {
+        found = applications;
+        false
+    })?;
+    Ok(found)
+}
+
+/// Report playing applications now and then a few times a second until `report` returns false.
+pub(crate) fn watch(mut report: impl FnMut(Vec<Application>) -> bool) -> Result<(), String> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| e.to_string())?;
     let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| e.to_string())?;
     let core = context.connect_rc(None).map_err(|e| e.to_string())?;
     let registry = core.get_registry_rc().map_err(|e| e.to_string())?;
-    let pending = Rc::new(Cell::new(None));
-    let done = Rc::new(Cell::new(false));
-    let streams = Rc::new(RefCell::new(Vec::new()));
+    let done = Rc::new(Cell::new(None));
+    let failure = Rc::new(RefCell::new(None));
+    let streams = Rc::new(RefCell::new(BTreeMap::<u32, Stream>::new()));
+    // Proxies must outlive their listeners' use and are dropped when the node disappears.
+    let nodes = Rc::new(RefCell::new(BTreeMap::new()));
     let finished = done.clone();
-    let sync_sequence = pending.clone();
-    let core_listener = core
+    let failed = failure.clone();
+    let _core_listener = core
         .add_listener_local()
         .done(move |id, seq| {
-            if id == pw::core::PW_ID_CORE && sync_sequence.get() == Some(seq) {
-                finished.set(true);
+            if id == pw::core::PW_ID_CORE {
+                finished.set(Some(seq));
+            }
+        })
+        .error(move |id, _, _, message| {
+            if id == pw::core::PW_ID_CORE {
+                *failed.borrow_mut() = Some(format!("PipeWire connection failed: {message}"));
             }
         })
         .register();
-    let nodes = Rc::new(RefCell::new(Vec::new()));
     let found = streams.clone();
     let bound_nodes = nodes.clone();
+    let removed_streams = streams.clone();
+    let removed_nodes = nodes.clone();
     let registry_weak = registry.downgrade();
-    let registry_listener = registry
+    let _registry_listener = registry
         .add_listener_local()
         .global(move |global| {
             if global.type_ != pw::types::ObjectType::Node {
@@ -86,50 +107,50 @@ pub(crate) fn discover() -> Result<Vec<Application>, String> {
                         .or_else(|| props.get("application.process.binary"))
                         .filter(|id| !id.trim().is_empty())
                         .map(str::to_owned);
-                    let id = stable_id
-                        .clone()
-                        .unwrap_or_else(|| format!("pipewire-node-{node_id}"));
-                    let serial = props
-                        .get("object.serial")
-                        .or(serial_fallback.as_deref())
-                        .and_then(|value| value.parse().ok());
-                    discovered.borrow_mut().push(Stream {
-                        node: info.id(),
-                        serial,
-                        id,
-                        name,
+                    let stream = Stream {
+                        node: node_id,
+                        serial: props
+                            .get("object.serial")
+                            .or(serial_fallback.as_deref())
+                            .and_then(|value| value.parse().ok()),
                         stable: stable_id.is_some(),
-                    });
+                        id: stable_id.unwrap_or_else(|| format!("pipewire-node-{node_id}")),
+                        name,
+                    };
+                    discovered.borrow_mut().insert(node_id, stream);
                 })
                 .register();
-            bound_nodes.borrow_mut().push((node, listener));
+            bound_nodes.borrow_mut().insert(node_id, (listener, node));
+        })
+        .global_remove(move |id| {
+            removed_streams.borrow_mut().remove(&id);
+            removed_nodes.borrow_mut().remove(&id);
         })
         .register();
+    let iterate = || {
+        mainloop
+            .loop_()
+            .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(50)));
+        failure.borrow_mut().take().map_or(Ok(()), Err)
+    };
+    // The first round trip lists nodes and the second delivers their properties.
     let deadline = Instant::now() + DISCOVERY_TIMEOUT;
-    let mut sync_round = 0;
-    loop {
+    for _ in 0..2 {
         let sequence = core.sync(0).map_err(|e| e.to_string())?;
-        pending.set(Some(sequence));
-        done.set(false);
-        while !done.get() && Instant::now() < deadline {
-            mainloop
-                .loop_()
-                .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(50)));
+        while done.get() != Some(sequence) {
+            if Instant::now() >= deadline {
+                return Err("PipeWire application discovery timed out".into());
+            }
+            iterate()?;
         }
-        if !done.get() {
-            break;
-        }
-        if sync_round == 1 {
-            break;
-        }
-        sync_round = 1;
     }
-    drop((registry_listener, core_listener));
-    drop(nodes);
-    if sync_round != 1 || !done.get() {
-        return Err("PipeWire application discovery timed out".into());
+    while report(group(streams.borrow().values().cloned().collect())) {
+        let next = Instant::now() + REPORT_INTERVAL;
+        while Instant::now() < next {
+            iterate()?;
+        }
     }
-    Ok(group(streams.take()))
+    Ok(())
 }
 
 fn group(streams: Vec<Stream>) -> Vec<Application> {
