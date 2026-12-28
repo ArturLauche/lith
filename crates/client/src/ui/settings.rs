@@ -1,6 +1,6 @@
 use super::{App, Field, Message, style};
 use crate::recorder::{AudioTrackMode, BUFFER_BYTES};
-use iced::widget::{column, container, row, text};
+use iced::widget::{column, row, text};
 use iced::{Alignment, Element, Length};
 
 const PRESETS: [(&str, &str); 3] = [("Compact", "3000"), ("Balanced", "6000"), ("High", "12000")];
@@ -66,6 +66,26 @@ impl App {
         .into()
     }
 
+    /// The negotiated source, with a way to ask for another screen where the desktop remembers one.
+    fn capture_source(&self) -> Element<'_, Message> {
+        let source = text(if self.shown.source.is_empty() {
+            "—"
+        } else {
+            &self.shown.source
+        })
+        .size(style::SMALL);
+        #[cfg(windows)]
+        return source.into();
+        #[cfg(unix)]
+        column![
+            source,
+            style::action("Choose a different screen", style::secondary)
+                .on_press(Message::ForgetScreen),
+        ]
+        .spacing(8)
+        .into()
+    }
+
     pub(super) fn recording_view(&self) -> Element<'_, Message> {
         let form = &self.form;
         let wide = self.wide();
@@ -97,14 +117,9 @@ impl App {
                 if cfg!(windows) {
                     "Lith records the primary display."
                 } else {
-                    "Your desktop asks which screen to share each time the buffer starts."
+                    "Your desktop asks once which screen to share, and Lith remembers it."
                 },
-                text(if self.shown.source.is_empty() {
-                    "—"
-                } else {
-                    &self.shown.source
-                })
-                .size(style::SMALL),
+                self.capture_source(),
                 wide,
             ),
             style::setting(
@@ -359,7 +374,7 @@ impl App {
             };
             list = list.push(
                 row![
-                    container(style::note(label)).width(Length::Fill),
+                    style::note(label).width(Length::Fill),
                     style::action("Clear", style::link)
                         .padding(0)
                         .on_press(Message::ClearAudioApplication(id.clone())),

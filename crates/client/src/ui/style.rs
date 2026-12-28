@@ -97,6 +97,10 @@ pub fn success(theme: &Theme) -> Color {
     theme.palette().success
 }
 
+pub fn warning(theme: &Theme) -> Color {
+    theme.palette().warning
+}
+
 pub fn failure(theme: &Theme) -> Color {
     theme.palette().danger
 }

@@ -68,6 +68,12 @@ impl App {
                         },
                     ),
                     ("Encoder", or_dash(&shown.encoder)),
+                    (
+                        "Continuous recording",
+                        shown
+                            .recording_seconds
+                            .map_or("Off".into(), |seconds| style::clock(seconds as f64)),
+                    ),
                     ("Frames written", frames(shown.frames_written)),
                     ("Dropped, encoder busy", frames(shown.frames_dropped)),
                     ("Skipped, encoder stalled", frames(shown.frames_skipped)),

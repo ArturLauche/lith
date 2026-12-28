@@ -32,14 +32,25 @@ impl App {
         }
     }
 
+    /// Whether the running recorder last reported something other than routine progress.
+    pub(super) fn warned(&self) -> bool {
+        self.engine() == Engine::Recording && is_warning(&self.shown.notice)
+    }
+
     pub(super) fn overview(&self) -> Element<'_, Message> {
         let engine = self.engine();
-        let color = engine.color();
+        let warned = self.warned();
+        let color = if warned {
+            style::warning
+        } else {
+            engine.color()
+        };
         let status = row![
             style::dot(color),
             text(match engine {
                 Engine::Stopped => "Engine idle",
                 Engine::Starting => "Engine starting",
+                Engine::Recording if warned => "Engine warning",
                 Engine::Recording => "Engine online",
                 Engine::Failed => "Engine failed",
             })
@@ -124,7 +135,12 @@ impl App {
         } else {
             settings.duration
         };
-        let color = engine.color();
+        let warned = self.warned();
+        let color = if warned {
+            style::warning
+        } else {
+            engine.color()
+        };
 
         let fps = if stopped || self.shown.target_fps == 0 {
             settings.fps
@@ -190,6 +206,7 @@ impl App {
                 style::dot(color),
                 text(match engine {
                     Engine::Stopped => "Instant replay stopped",
+                    Engine::Recording if warned => "Running with a warning, shown below",
                     Engine::Recording if ready => "Instant replay active",
                     Engine::Recording => "Filling the replay buffer…",
                     Engine::Starting => &self.shown.state,
@@ -221,29 +238,40 @@ impl App {
         .spacing(16)
         .width(Length::Fill);
 
-        let wide_button = |label, look: fn(&Theme, button::Status) -> button::Style| {
+        let wide_button = |label: String, look: fn(&Theme, button::Status) -> button::Style| {
             button(text(label).width(Length::Fill).center())
                 .padding([13, 14])
                 .style(look)
         };
         let mut actions = column![].spacing(12);
         actions = actions.push(if stopped {
-            wide_button("Start buffer", style::primary)
+            wide_button("Start buffer".into(), style::primary)
                 .on_press_maybe(self.ready.then_some(Message::Start))
         } else if self.shown.exporting {
-            wide_button("Saving…", style::primary)
+            wide_button("Saving…".into(), style::primary)
         } else {
-            wide_button("Save replay", style::primary)
+            wide_button("Save replay".into(), style::primary)
                 .on_press_maybe(ready.then_some(Message::Save))
         });
         if !stopped {
+            let recording = self.shown.recording_seconds;
+            let label = recording.map_or("Start recording".into(), |seconds| {
+                format!("Stop recording · {}", style::clock(seconds as f64))
+            });
+            actions = actions.push(
+                wide_button(label, style::secondary).on_press_maybe(
+                    (engine == Engine::Recording)
+                        .then_some(Message::ContinuousRecording(recording.is_none())),
+                ),
+            );
             actions = actions.push(
                 wide_button(
                     match engine {
                         Engine::Failed => "Discard buffer",
                         Engine::Starting => "Cancel",
                         _ => "Stop buffer",
-                    },
+                    }
+                    .into(),
                     style::secondary,
                 )
                 .on_press(Message::Stop),
@@ -273,5 +301,38 @@ impl App {
             column![replay, actions].spacing(20).into()
         };
         container(body).padding(28).style(style::surface).into()
+    }
+}
+
+/// shortcut: notices carry no severity, so anything unrecognized counts as a warning. Replace this
+/// once `Status` says how serious a notice is.
+fn is_warning(notice: &str) -> bool {
+    let routine = [
+        "Saved ",
+        "Recovered ",
+        "Finishing recording",
+        "Lith will ask for a screen",
+        "Export already in progress",
+    ];
+    !notice.is_empty()
+        && (notice.contains("; categorization failed")
+            || !routine.iter().any(|start| notice.starts_with(start)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_routine_notices_leave_the_engine_looking_healthy() {
+        assert!(!is_warning(""));
+        assert!(!is_warning("Saved /clips/a.mp4"));
+        assert!(!is_warning("Finishing recording…"));
+        assert!(is_warning(
+            "Saved /clips/a.mp4; categorization failed: denied"
+        ));
+        assert!(is_warning(
+            "Recording resumed with Software after an interruption"
+        ));
     }
 }

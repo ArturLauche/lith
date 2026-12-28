@@ -273,6 +273,9 @@ enum Message {
     FavoritesOnly(bool),
     Favorite(bool),
     CopyReport,
+    ContinuousRecording(bool),
+    #[cfg(unix)]
+    ForgetScreen,
     Search(String),
     CategoryText(String),
     SetCategory(Option<String>),
@@ -1335,6 +1338,13 @@ impl App {
                 self.project = None;
                 self.invalidate_studio_player();
             }
+            Message::ContinuousRecording(on) => {
+                let _ = self.sender.send(Command::SetRecording(on));
+            }
+            #[cfg(unix)]
+            Message::ForgetScreen => {
+                let _ = self.sender.send(Command::ForgetScreen);
+            }
             Message::Start => {
                 let _ = self
                     .sender
@@ -1820,16 +1830,21 @@ impl App {
         // Overview already shows the engine state in full.
         if self.tab != Tab::Overview && engine != overview::Engine::Stopped {
             let label = match engine {
-                overview::Engine::Recording => {
-                    format!("Recording · {}", style::clock(self.shown.available_seconds))
-                }
+                overview::Engine::Recording => self.shown.recording_seconds.map_or_else(
+                    || format!("Replay · {}", style::clock(self.shown.available_seconds)),
+                    |seconds| format!("Recording · {}", style::clock(seconds as f64)),
+                ),
                 overview::Engine::Failed => "Recording failed".into(),
                 _ => "Starting…".into(),
             };
             items = items.push(
                 container(
                     row![
-                        style::dot(engine.color()),
+                        style::dot(if self.warned() {
+                            style::warning
+                        } else {
+                            engine.color()
+                        }),
                         text(label)
                             .size(style::SMALL)
                             .wrapping(text::Wrapping::None),
@@ -1929,8 +1944,14 @@ impl App {
                 .as_ref()
                 .is_some_and(|path| *notice == format!("Saved {}", path.display()));
         let notice = if repeated { "" } else { notice };
+        // A page's own message must not hide a recorder warning.
+        let warning = if self.warned() && !self.notice.is_empty() {
+            &self.shown.notice
+        } else {
+            ""
+        };
         let mut messages = column![].spacing(6);
-        for message in [notice, export.as_str()] {
+        for message in [warning, notice, export.as_str()] {
             if !message.is_empty() {
                 messages = messages.push(
                     text(message.to_owned())
