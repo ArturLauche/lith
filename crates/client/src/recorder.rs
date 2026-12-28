@@ -10,7 +10,7 @@ pub(crate) mod windows_audio;
 use audio_timeline::MicrophoneMute;
 #[cfg(test)]
 use shared::capture::packed_frame;
-use shared::capture::{Format, FrameMessage};
+use shared::capture::{Format, FrameGate, FrameMessage};
 #[cfg(unix)]
 mod pipewire_capture;
 use std::fs::{self, File};
@@ -981,6 +981,13 @@ fn prune_segments(dir: &Path, max_completed: usize, byte_limit: u64) -> io::Resu
     Ok(bytes)
 }
 
+/// Repeats of the previous frame needed before a frame captured at `slot`, or `None` to hold it.
+/// The window is wider than one slot so capture jitter around a boundary cannot cause judder.
+fn repeats_before(slot: f64, written: u64) -> Option<u64> {
+    let ahead = slot - written as f64;
+    (ahead >= -0.5).then(|| (ahead - 1.0).ceil().max(0.0) as u64)
+}
+
 fn check_backlog(target: u64, written: u64, fps: u32) -> io::Result<()> {
     if target.saturating_sub(written) > u64::from(fps) * 2 {
         return Err(io::Error::other(
@@ -999,7 +1006,7 @@ fn writer(
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     warning: Arc<Mutex<Option<String>>>,
-    queued: Arc<AtomicBool>,
+    queued: Arc<FrameGate>,
     report: Arc<Mutex<BufferReport>>,
     microphone_mute: Arc<MicrophoneMute>,
 ) -> io::Result<()> {
@@ -1276,7 +1283,7 @@ fn writer(
                 }
             }
             Ok(FrameMessage::Frame(time, frame)) => {
-                queued.store(false, Ordering::Relaxed);
+                queued.release();
                 let Some(process) = child.as_mut() else {
                     continue;
                 };
@@ -1300,14 +1307,14 @@ fn writer(
                 if let Some((_, input, _)) = selected_app_audio.as_mut() {
                     input.start(began);
                 }
-                let target = (time.saturating_duration_since(began).as_secs_f64()
-                    * settings.fps as f64)
-                    .floor() as u64;
-                if target < written {
-                    // The CFR clock may have already filled this slot. Keep fresh pixels for the next one.
+                let slot =
+                    time.saturating_duration_since(began).as_secs_f64() * f64::from(settings.fps);
+                let Some(repeats) = repeats_before(slot, written) else {
+                    // The CFR clock already filled this slot. Keep fresh pixels for the next one.
                     last_frame = Some(Arc::new(frame));
                     continue;
-                }
+                };
+                let target = written + repeats;
                 check_backlog(target, written, settings.fps)?;
                 while written < target {
                     if let Some(previous) = &last_frame {
@@ -1465,7 +1472,7 @@ impl FfmpegRecorder {
             Arc<AtomicBool>,
             Arc<Mutex<Option<String>>>,
             u32,
-            Arc<AtomicBool>,
+            Arc<FrameGate>,
         ) -> io::Result<()>
         + Send
         + 'static,
@@ -1484,7 +1491,7 @@ impl FfmpegRecorder {
             Arc<AtomicBool>,
             Arc<Mutex<Option<String>>>,
             u32,
-            Arc<AtomicBool>,
+            Arc<FrameGate>,
         ) -> io::Result<()>
         + Send
         + 'static,
@@ -1495,7 +1502,7 @@ impl FfmpegRecorder {
         let warning = Arc::new(Mutex::new(None));
         let active = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let queued = Arc::new(AtomicBool::new(false));
+        let queued = Arc::new(FrameGate::default());
         let (sender, receiver) = mpsc::sync_channel(2);
         let report = Arc::new(Mutex::new(BufferReport::default()));
         let writer = {
@@ -2113,7 +2120,7 @@ mod tests {
                 while !stop.load(Ordering::Relaxed) {
                     let time = origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
                     std::thread::sleep(time.saturating_duration_since(Instant::now()));
-                    if queued.swap(true, Ordering::Relaxed) {
+                    if !queued.claim() {
                         dropped.fetch_add(1, Ordering::Relaxed);
                     } else if sender
                         .try_send(FrameMessage::Frame(time, vec![index as u8; 320 * 180 * 4]))
@@ -2121,7 +2128,7 @@ mod tests {
                     {
                         sent.fetch_add(1, Ordering::Relaxed);
                     } else {
-                        queued.store(false, Ordering::Relaxed);
+                        queued.release();
                     }
                     index += 1;
                 }
@@ -2270,7 +2277,7 @@ mod tests {
                         let time =
                             origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
                         std::thread::sleep(time.saturating_duration_since(Instant::now()));
-                        if queued.swap(true, Ordering::Relaxed) {
+                        if !queued.claim() {
                             dropped.fetch_add(1, Ordering::Relaxed);
                         } else {
                             let offset = index as usize % SCROLL * WIDTH * 4;
@@ -2278,7 +2285,7 @@ mod tests {
                             if sender.try_send(FrameMessage::Frame(time, frame)).is_ok() {
                                 sent.fetch_add(1, Ordering::Relaxed);
                             } else {
-                                queued.store(false, Ordering::Relaxed);
+                                queued.release();
                                 dropped.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -2373,6 +2380,28 @@ mod tests {
         assert!(dir.join("seg_000000002.ts").exists());
         assert!(prune_segments(&dir, 2, 9).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn matching_rates_never_repeat_or_hold_frames_at_any_phase() {
+        for phase in 0..10 {
+            let mut written = 0;
+            let (mut repeated, mut held) = (0, 0);
+            for i in 0..600u32 {
+                let jitter = f64::from(i.wrapping_mul(2_654_435_761) >> 16) / 65_536.0 * 0.12;
+                let slot = f64::from(i) + f64::from(phase) / 10.0 + jitter;
+                match repeats_before(slot, written) {
+                    Some(repeats) => {
+                        repeated += repeats;
+                        written += repeats + 1;
+                    }
+                    None => held += 1,
+                }
+            }
+            // One correction may settle the phase; after that every frame gets its own slot.
+            assert!(repeated + held <= 1, "phase {phase}: {repeated} {held}");
+        }
+        assert_eq!(repeats_before(10.0, 2), Some(7));
+        assert_eq!(repeats_before(1.0, 2), None);
     }
     #[test]
     fn limits_capture_backlog() {
