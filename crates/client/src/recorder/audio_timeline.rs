@@ -42,6 +42,18 @@ impl MicrophoneMute {
         muted
     }
 
+    /// Silence samples at capture. Blocks arrive late, so keep silencing shortly after an unmute:
+    /// they may still hold sound from before it.
+    pub fn capture(&self, block: &mut [u8], quiet_until: &mut Option<Instant>) {
+        let now = Instant::now();
+        if self.requested() {
+            *quiet_until = Some(now + std::time::Duration::from_millis(100));
+        }
+        if quiet_until.is_some_and(|until| now < until) {
+            block.fill(0);
+        }
+    }
+
     pub fn acknowledge(&self, muted: bool) {
         self.applied
             .store(if muted { 2 } else { 1 }, Ordering::Release);
@@ -216,6 +228,24 @@ mod tests {
         assert_eq!(mute.status(), MicrophoneMuteStatus::Pending(true));
         mute.set_available(false);
         assert_eq!(mute.status(), MicrophoneMuteStatus::Unavailable);
+    }
+
+    #[test]
+    fn late_blocks_stay_silent_just_after_unmute() {
+        let mute = MicrophoneMute::new(true);
+        mute.set_available(true);
+        let mut quiet = None;
+        let mut block = [42; 4];
+        mute.capture(&mut block, &mut quiet);
+        assert_eq!(block, [0; 4]);
+        mute.request(false).unwrap();
+        block.fill(42);
+        mute.capture(&mut block, &mut quiet);
+        assert_eq!(block, [0; 4]);
+        std::thread::sleep(Duration::from_millis(110));
+        block.fill(42);
+        mute.capture(&mut block, &mut quiet);
+        assert_eq!(block, [42; 4]);
     }
 
     #[test]

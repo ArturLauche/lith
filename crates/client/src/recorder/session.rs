@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 const PREFIX: &str = ".lith-recording-";
 const INDEX: &str = "index.csv";
+/// The index is renamed to this once the clip exists, so an interrupted cleanup can resume.
+const DONE: &str = "done.csv";
 const TRACKS: &str = "tracks.txt";
 /// Held while a Lith process owns the folder; the system releases it if the process dies.
 const LOCK: &str = "lock";
@@ -180,67 +182,74 @@ fn create_folder(output: &Path, series: u32, tracks: &[String]) -> io::Result<Fo
     Err(io::Error::other("Could not create a recording folder"))
 }
 
-/// Join a locked recording folder into a clip, then remove the files Lith put there.
-fn join(folder: &Path, lock: File, output: &Path, prefix: &str) -> io::Result<PathBuf> {
+/// Segments listed in a recording folder. Names and file types are checked before any use.
+fn listed(folder: &Path, index: &str) -> io::Result<Vec<(PathBuf, f64)>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid recording folder");
-    let regular = |path: &Path| fs::symlink_metadata(path).is_ok_and(|file| file.is_file());
-    if !regular(&folder.join(INDEX)) || !regular(&folder.join(TRACKS)) {
-        return Err(invalid());
-    }
-    let segments = fs::read_to_string(folder.join(INDEX))?
+    fs::read_to_string(folder.join(index))?
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'))
         .map(|line| {
             let (name, duration) = line.trim_end().split_once(',').ok_or_else(invalid)?;
-            let path = folder.join(name);
-            if !super::is_segment_name(name) || !regular(&path) {
+            if !super::is_segment_name(name) {
                 return Err(invalid());
             }
             let duration = duration.parse::<f64>().map_err(|_| invalid())?;
-            Ok((path, duration))
+            Ok((folder.join(name), duration))
         })
-        .collect::<io::Result<Vec<_>>>()?;
+        .collect()
+}
+
+/// Join a locked recording folder into a clip, then remove the files Lith put there.
+fn join(folder: &Path, lock: File, output: &Path, prefix: &str) -> io::Result<PathBuf> {
+    let regular = |path: &Path| fs::symlink_metadata(path).is_ok_and(|file| file.is_file());
+    let segments = listed(folder, INDEX)?;
+    if !segments.iter().all(|(path, _)| regular(path)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "A recorded segment is missing",
+        ));
+    }
     let tracks = fs::read_to_string(folder.join(TRACKS))?
         .lines()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    // Export intermediates get their own folder, so nothing else here is touched.
-    let staging = output.join(format!(
-        ".lith-join-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    crate::platform::private_dir_builder().create(&staging)?;
-    let result = (|| {
-        let staged = segments
-            .iter()
-            .map(|(path, duration)| {
-                let target = staging.join(path.file_name().ok_or_else(invalid)?);
-                // Filesystems without hard links need the copy; exports there use more space.
-                if let Some(mut source) = crate::platform::snapshot_file(path, &target)? {
-                    io::copy(&mut source, &mut File::create_new(&target)?)?;
-                }
-                Ok((target, *duration))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        export_segments(&staging, &staged, output, prefix, &tracks)
-    })();
-    let _ = fs::remove_dir_all(&staging);
-    let clip = result?;
-    // Without its index the folder is no longer recoverable, so remove that first.
-    let _ = fs::remove_file(folder.join(INDEX));
+    let clip = export_segments(folder, &segments, output, prefix, &tracks)?;
+    if fs::rename(folder.join(INDEX), folder.join(DONE)).is_ok() {
+        clean(folder, lock);
+    }
+    Ok(clip)
+}
+
+/// Remove an exported recording. Only files Lith wrote are deleted, the list last.
+fn clean(folder: &Path, lock: File) {
+    let Ok(segments) = listed(folder, DONE) else {
+        return;
+    };
     for (path, _) in &segments {
         let _ = fs::remove_file(path);
     }
-    let _ = fs::remove_file(folder.join(TRACKS));
+    for name in [TRACKS, DONE] {
+        let _ = fs::remove_file(folder.join(name));
+    }
     drop(lock);
     let _ = fs::remove_file(folder.join(LOCK));
     // Fails, and keeps the folder, if anything else is in it.
     let _ = fs::remove_dir(folder);
-    Ok(clip)
+}
+
+/// Recording folders belong to this user and nobody else can write to them.
+fn owned(folder: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(folder) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+            return false;
+        }
+    }
+    metadata.is_dir()
 }
 
 /// Join recordings that a Lith process left in the clip folder when it died.
@@ -250,19 +259,23 @@ pub fn recover(output: &Path, prefix: &str) -> Vec<Result<PathBuf, String>> {
     };
     entries
         .filter_map(Result::ok)
-        .filter(|entry| {
-            entry.file_name().to_string_lossy().starts_with(PREFIX)
-                && entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && entry.path().join(INDEX).exists()
-        })
-        .filter_map(|entry| {
-            let folder = entry.path();
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(PREFIX))
+        .map(|entry| entry.path())
+        .filter(|folder| owned(folder))
+        .filter_map(|folder| {
             let lock = OpenOptions::new()
                 .write(true)
                 .open(folder.join(LOCK))
                 .ok()?;
             // Another recording or recovery owns this folder.
             lock.try_lock().ok()?;
+            if folder.join(DONE).exists() {
+                clean(&folder, lock);
+                return None;
+            }
+            if !folder.join(INDEX).exists() {
+                return None;
+            }
             Some(
                 join(&folder, lock, output, prefix)
                     .map_err(|error| format!("{}: {error}", folder.display())),

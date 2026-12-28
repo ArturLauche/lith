@@ -1691,6 +1691,12 @@ impl FfmpegRecorder {
         let Some((index, origin)) = timeline else {
             return false;
         };
+        // The moment fell between two runs, so what is finished now is the closest footage.
+        if origin > moment {
+            return true;
+        }
+        // FFmpeg's index can end up to two frames after the segment's last picture.
+        let moment = moment + Duration::from_secs_f64(3.0 / f64::from(self.settings.fps));
         fs::read_to_string(self.dir.join(index))
             .ok()
             .and_then(|csv| csv.lines().last()?.rsplit(',').next()?.parse::<f64>().ok())
@@ -1898,6 +1904,17 @@ fn export_snapshot(
     export_segments(snapshot, &segments, output_dir, prefix, audio_tracks)
 }
 
+/// Export intermediates, removed on every way out.
+struct Intermediates(Vec<PathBuf>);
+
+impl Drop for Intermediates {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Join segments that sit directly in `snapshot` into one verified, newly named clip.
 fn export_segments(
     snapshot: &Path,
@@ -1913,6 +1930,7 @@ fn export_segments(
     // New files only: a recovered folder may hold anything under a fixed name.
     let list_path = snapshot.join(format!("concat-{nonce}.txt"));
     let mut list = File::create_new(&list_path)?;
+    let mut intermediates = Intermediates(vec![list_path.clone()]);
     let mut count = 0;
     let mut intact = true;
     let mut sources = Vec::new();
@@ -1933,7 +1951,9 @@ fn export_segments(
                 null[..4].copy_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
                 bytes.extend(null.repeat(100));
                 name = format!("{nonce}-{name}.pad");
-                File::create_new(snapshot.join(&name))?.write_all(&bytes)?;
+                let mut padded = File::create_new(snapshot.join(&name))?;
+                intermediates.0.push(snapshot.join(&name));
+                padded.write_all(&bytes)?;
             }
         }
         intact &= valid;
@@ -2525,7 +2545,9 @@ mod tests {
             "took a live recording"
         );
         let orphan = output.0.join(".lith-recording-1-0");
-        fs::create_dir(&orphan).unwrap();
+        crate::platform::private_dir_builder()
+            .create(&orphan)
+            .unwrap();
         for entry in fs::read_dir(live.path()).unwrap() {
             let entry = entry.unwrap();
             fs::copy(entry.path(), orphan.join(entry.file_name())).unwrap();
@@ -2546,6 +2568,19 @@ mod tests {
             // Four seconds or more, although the replay holds two.
             assert!(streams[0].1 >= 120, "{streams:?}");
         }
+        // A cleanup that a crash cut short is finished without another clip.
+        let half = output.0.join(".lith-recording-2-0");
+        fs::create_dir(&half).unwrap();
+        fs::write(half.join("lock"), b"").unwrap();
+        fs::write(half.join("done.csv"), "seg_000000000.ts,2.0\n").unwrap();
+        fs::write(half.join("seg_000000000.ts"), b"left").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&half, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(session::recover(&output.0, "lith").is_empty());
+        assert!(!half.exists());
         // Working folders are gone, except where someone else's file was kept.
         assert_eq!(fs::read_dir(&output.0).unwrap().count(), 3);
         let kept = fs::read_dir(&orphan).unwrap().collect::<Vec<_>>();
@@ -3111,7 +3146,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_export_keeps_order_and_no_clip() {
+    fn failed_export_leaves_inputs_and_no_clip() {
         let root = std::env::temp_dir().join(format!(
             "lith-test-{}-{}",
             std::process::id(),
@@ -3127,15 +3162,8 @@ mod tests {
         fs::write(snapshot.join("000000002.ts"), b"invalid").unwrap();
         fs::write(snapshot.join("000000001.ts"), b"invalid").unwrap();
         assert!(export_snapshot(&snapshot, &output, "lith", &[2.0, 2.0], &[]).is_err());
-        let list = fs::read_dir(&snapshot)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().is_some_and(|extension| extension == "txt"))
-            .unwrap();
-        assert_eq!(
-            fs::read_to_string(list).unwrap(),
-            "file '000000001.ts'\nduration 2.000000\nfile '000000002.ts'\nduration 2.000000\n"
-        );
+        // The inputs stay and the intermediates are gone.
+        assert_eq!(fs::read_dir(&snapshot).unwrap().count(), 2);
         assert_eq!(fs::read_dir(output).unwrap().count(), 0);
         fs::remove_dir_all(root).unwrap();
     }

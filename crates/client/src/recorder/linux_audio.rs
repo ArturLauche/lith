@@ -340,12 +340,11 @@ fn read_source(
 ) -> io::Result<()> {
     let mut block = vec![0; BLOCK_BYTES];
     let mut clock = SampleClock::default();
+    let mut quiet_until = None;
     while !stop.load(Ordering::Relaxed) {
         match source.read_exact(&mut block) {
             Ok(()) => {
-                if mute.requested() {
-                    block.fill(0);
-                }
+                mute.capture(&mut block, &mut quiet_until);
                 connected.store(true, Ordering::Relaxed);
                 let time = clock.stamp(Instant::now(), Duration::from_millis(20));
                 if packets

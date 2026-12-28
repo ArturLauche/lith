@@ -169,6 +169,7 @@ impl AudioInput {
         let (send_error, errors) = mpsc::sync_channel(1);
         let stream_error = send_error.clone();
         let capture_mute = if microphone { mute.clone() } else { None };
+        let mut quiet_until = None;
         let stream = device
             .build_input_stream_raw(
                 config,
@@ -190,7 +191,7 @@ impl AudioInput {
                             }
                         }
                         if let Some(mute) = &capture_mute {
-                            mute.apply(&mut data_bytes);
+                            mute.capture(&mut data_bytes, &mut quiet_until);
                         }
                         let _ = packets.try_send(Packet {
                             time,
@@ -224,16 +225,17 @@ impl AudioInput {
         let worker_mute = mute.clone();
         let worker = thread::spawn(move || {
             let Ok(origin) = origin.recv() else { return };
-            let current = || {
-                !follow_default
-                    || (if microphone {
-                        cpal::default_host().default_input_device()
-                    } else {
-                        cpal::default_host().default_output_device()
-                    })
-                    .and_then(|d| d.id().ok())
-                    .as_ref()
-                        == Some(&id)
+            let device_error = send_error.clone();
+            // Report a change but keep writing, so the current run still gets its last samples.
+            let check_device = || {
+                let current = if microphone {
+                    cpal::default_host().default_input_device()
+                } else {
+                    cpal::default_host().default_output_device()
+                };
+                if follow_default && current.and_then(|d| d.id().ok()).as_ref() != Some(&id) {
+                    let _ = device_error.try_send("Default Windows audio device changed".into());
+                }
             };
             let timeline = Timeline {
                 origin,
@@ -248,7 +250,7 @@ impl AudioInput {
                 &worker_end,
                 input,
                 timeline,
-                current,
+                check_device,
                 worker_mute,
             ) && !stopped.load(Ordering::Relaxed)
             {
@@ -362,7 +364,7 @@ fn send_audio(
     end: &TimelineEnd,
     input: Receiver<Packet>,
     mut timeline: Timeline,
-    device_unchanged: impl Fn() -> bool,
+    check_device: impl Fn(),
     mute: Option<Arc<MicrophoneMute>>,
 ) -> io::Result<()> {
     while !stop.load(Ordering::Relaxed) {
@@ -381,9 +383,7 @@ fn send_audio(
     let mut checked = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if checked.elapsed() >= Duration::from_secs(1) {
-            if !device_unchanged() {
-                return Err(io::Error::other("Default Windows playback device changed"));
-            }
+            check_device();
             checked = Instant::now();
         }
         let due = timeline.origin
@@ -458,7 +458,7 @@ mod tests {
                         position: 0,
                         pending: VecDeque::new(),
                     },
-                    || true,
+                    || {},
                     None,
                 )
             });
@@ -527,7 +527,7 @@ mod tests {
                         position: 0,
                         pending: VecDeque::new(),
                     },
-                    || true,
+                    || {},
                     None,
                 )
             });
