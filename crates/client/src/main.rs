@@ -83,6 +83,9 @@ pub enum Command {
     Stop,
     SetMicrophoneMute(bool),
     SetAutoGameDetection(bool),
+    /// Ask which screen to capture on the next start.
+    #[cfg(unix)]
+    ForgetScreen,
     Save(Option<oneshot::Sender<Result<PathBuf, String>>>),
     Shutdown,
 }
@@ -316,6 +319,33 @@ async fn cancel_start(cancel: oneshot::Sender<()>, task: tokio::task::JoinHandle
     }
 }
 
+/// The portal's token for the last approved screen, so later starts need no prompt.
+#[cfg(unix)]
+fn screen_token_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .map(|state| state.join("lith").join("screen-token"))
+}
+
+#[cfg(unix)]
+fn store_screen_token(token: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = screen_token_path().ok_or_else(|| io::Error::other("no state directory"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(token.as_bytes())
+}
+
 #[cfg(unix)]
 async fn start_capture(settings: Settings, mut stop: oneshot::Receiver<()>) -> CaptureResult {
     settings.validate().map_err(|e| e.to_string())?;
@@ -330,8 +360,12 @@ async fn start_capture(settings: Settings, mut stop: oneshot::Receiver<()>) -> C
     let result = tokio::select! {
         _ = &mut stop => Ok(None),
         result = async {
-            screencast.select_sources(&session, CursorMode::Embedded, SourceType::Monitor.into(), false, None, PersistMode::DoNot).await.map_err(|e| e.to_string())?.response().map_err(|e| e.to_string())?;
+            let token = screen_token_path().and_then(|path| std::fs::read_to_string(path).ok());
+            screencast.select_sources(&session, CursorMode::Embedded, SourceType::Monitor.into(), false, token.as_deref(), PersistMode::ExplicitlyRevoked).await.map_err(|e| e.to_string())?.response().map_err(|e| e.to_string())?;
             let response = screencast.start(&session, None).await.map_err(|e| e.to_string())?.response().map_err(|e| format!("Screen capture denied or cancelled: {e}"))?;
+            if let Some(Err(error)) = response.restore_token().map(store_screen_token) {
+                eprintln!("Lith: screen choice was not saved: {error}");
+            }
             let node = response.streams().first().ok_or("No screen was selected")?.pipe_wire_node_id();
             let fd = screencast.open_pipe_wire_remote(&session).await.map_err(|e| e.to_string())?;
             FfmpegRecorder::start(fd, node, settings).map(Some).map_err(|e| e.to_string())
@@ -489,6 +523,16 @@ async fn run_backend(
                         }
                         Some(Command::SetAutoGameDetection(enabled)) => {
                             auto_game_detection = enabled;
+                        }
+                        #[cfg(unix)]
+                        Some(Command::ForgetScreen) => {
+                            let result = screen_token_path().map_or(Ok(()), std::fs::remove_file);
+                            status.lock().unwrap().note(match result {
+                                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                                    format!("Could not forget the saved screen: {error}")
+                                }
+                                _ => "Lith will ask for a screen on the next start".into(),
+                            });
                         }
                         Some(Command::Save(reply)) => {
                             if export.as_ref().is_some_and(|job| !job.is_finished()) {
