@@ -1413,8 +1413,9 @@ fn record(
                 Err(error) => break End::EncoderFailed(error),
                 Ok(()) => {}
             }
-            if written > 0 {
-                shared.active.store(true, Ordering::Relaxed);
+            if written > 0 && !shared.active.swap(true, Ordering::Relaxed) {
+                // Frames ignored while the first encoder warmed up are not lost recording.
+                shared.report.lock().unwrap().ignored = shared.queued.dropped();
             }
         }
         if last_cleanup.elapsed() >= Duration::from_secs(u64::from(SEGMENT_SECONDS)) {
@@ -1488,6 +1489,7 @@ pub struct BufferReport {
     pub written: u64,
     run_written: u64,
     pub dropped: u64,
+    ignored: u64,
     pub skipped: u64,
     pub storage_free: Option<u64>,
 }
@@ -1620,7 +1622,11 @@ impl FfmpegRecorder {
     pub fn report(&self) -> BufferReport {
         let mut report = self.shared.report.lock().unwrap().clone();
         report.microphone_mute = self.shared.microphone_mute.status();
-        report.dropped = self.shared.queued.dropped();
+        report.dropped = if self.is_active() || report.ignored > 0 {
+            self.shared.queued.dropped().saturating_sub(report.ignored)
+        } else {
+            0
+        };
         report.storage_free = crate::platform::free_space(&self.dir);
         report
     }
