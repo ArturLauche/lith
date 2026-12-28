@@ -155,6 +155,68 @@ pub fn detect(mode: &str) -> io::Result<(String, Vec<String>)> {
     }
 }
 
+/// Video arguments for RGB screen frames, converted to BT.709 because players read HD that way.
+/// VAAPI converts on the GPU when the driver can; doing it in software costs most of a core.
+pub fn capture_video_args(encoder_args: &[String], size: Option<(u32, u32)>) -> Vec<String> {
+    let (width, height) = size.map_or_else(
+        || ("trunc(iw/2)*2".into(), "trunc(ih/2)*2".into()),
+        |(width, height)| (width.to_string(), height.to_string()),
+    );
+    let colour = "out_color_matrix=bt709:out_range=tv";
+    let gpu = format!("hwupload,scale_vaapi=w={width}:h={height}:format=nv12:{colour}");
+    let device = encoder_args
+        .iter()
+        .position(|arg| arg == "-vaapi_device")
+        .and_then(|index| encoder_args.get(index + 1));
+    let mut args = match device {
+        Some(device) if converts_on_gpu(device, &gpu) => {
+            ["-vaapi_device", device, "-vf", &gpu, "-c:v", "h264_vaapi"]
+                .map(str::to_owned)
+                .to_vec()
+        }
+        _ => configure_video_args(
+            encoder_args,
+            Some(&format!("scale={width}:{height}:{colour}")),
+        ),
+    };
+    for (option, value) in [
+        ("-colorspace", "bt709"),
+        ("-color_primaries", "bt709"),
+        ("-color_trc", "bt709"),
+        ("-color_range", "tv"),
+    ] {
+        args.extend([option.to_owned(), value.to_owned()]);
+    }
+    args
+}
+
+fn converts_on_gpu(device: &str, filter: &str) -> bool {
+    // Every capture format must upload, since the format is negotiated later.
+    ["bgr0", "bgra", "rgb0", "rgba"].iter().all(|format| {
+        ffmpeg_probe(&[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-vaapi_device",
+            device,
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=s=256x256:r=1,format={format}"),
+            "-frames:v",
+            "1",
+            "-vf",
+            filter,
+            "-c:v",
+            "h264_vaapi",
+            "-f",
+            "null",
+            "-",
+        ])
+        .unwrap_or(false)
+    })
+}
+
 pub fn configure_video_args(encoder_args: &[String], filter: Option<&str>) -> Vec<String> {
     let mut args = encoder_args.to_vec();
     if let Some(filter) = filter {

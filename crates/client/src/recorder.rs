@@ -392,7 +392,7 @@ fn spawn_encoder(
     dir: &Path,
     format: Format,
     settings: &Settings,
-    encoder_args: &[String],
+    video_args: &[String],
     index: &str,
     segment_start: u32,
     desktop: Option<&AudioInput>,
@@ -442,25 +442,7 @@ fn spawn_encoder(
             settings.audio_tracks,
         ));
     }
-    let size = settings.width.zip(settings.height).map_or_else(
-        || "trunc(iw/2)*2:trunc(ih/2)*2".into(),
-        |(w, h)| format!("{w}:{h}"),
-    );
-    // FFmpeg converts RGB with BT.601 by default, but players read untagged HD as BT.709.
-    command.args(crate::encoder::configure_video_args(
-        encoder_args,
-        Some(&format!("scale={size}:out_color_matrix=bt709:out_range=tv")),
-    ));
-    command.args([
-        "-colorspace",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-color_range",
-        "tv",
-    ]);
+    command.args(video_args);
     command
         .args([
             "-b:v",
@@ -1195,7 +1177,9 @@ fn writer(
     settings: Settings,
     shared: &Shared,
 ) -> io::Result<()> {
-    let (mut selected, mut args) = crate::encoder::detect(&settings.encoder)?;
+    let size = settings.width.zip(settings.height);
+    let (mut selected, args) = crate::encoder::detect(&settings.encoder)?;
+    let mut args = crate::encoder::capture_video_args(&args, size);
     let mut video = Video::default();
     let mut restarts = std::collections::VecDeque::new();
     let mut series = 0;
@@ -1234,7 +1218,9 @@ fn writer(
             End::Interrupted(reason) => Some(reason),
             End::EncoderFailed(error) => {
                 if settings.encoder == "Auto" && selected != "Software" {
-                    (selected, args) = crate::encoder::detect("Software")?;
+                    let (software, software_args) = crate::encoder::detect("Software")?;
+                    selected = software;
+                    args = crate::encoder::capture_video_args(&software_args, size);
                 }
                 Some(error.to_string())
             }
