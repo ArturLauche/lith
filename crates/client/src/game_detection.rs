@@ -25,6 +25,7 @@ struct Categories {
     manual: Option<String>,
     automatic: Option<String>,
     steam_app_id: Option<String>,
+    favorite: bool,
 }
 
 impl Categories {
@@ -101,11 +102,18 @@ fn read_categories(path: &Path, fingerprint: &Fingerprint) -> Option<Categories>
     categories.matches(fingerprint).then_some(categories)
 }
 
-/// Returns the effective category, with a manual assignment taking precedence.
-pub fn category(path: &Path) -> Option<String> {
-    let fingerprint = fingerprint(path).ok()?;
-    let categories = read_categories(path, &fingerprint)?;
-    categories.manual.or(categories.automatic)
+/// Returns the effective category, with a manual assignment taking precedence, and whether the clip
+/// is a favorite.
+pub fn category(path: &Path) -> (Option<String>, bool) {
+    fingerprint(path)
+        .ok()
+        .and_then(|fingerprint| read_categories(path, &fingerprint))
+        .map_or((None, false), |categories| {
+            (
+                categories.manual.or(categories.automatic),
+                categories.favorite,
+            )
+        })
 }
 
 /// Stores detection results without replacing a manual assignment.
@@ -133,6 +141,17 @@ pub fn set_manual_category(path: &Path, category: Option<&str>) -> Result<(), St
     }) {
         return Err("Category must contain 1–64 visible characters".into());
     }
+    update_categories(path, |categories| {
+        categories.manual = category.map(str::to_owned)
+    })
+}
+
+pub fn set_favorite(path: &Path, favorite: bool) -> Result<(), String> {
+    update_categories(path, |categories| categories.favorite = favorite)
+}
+
+/// Applies a user edit and removes the sidecar once it no longer holds anything.
+fn update_categories(path: &Path, edit: impl FnOnce(&mut Categories)) -> Result<(), String> {
     let fingerprint = fingerprint(path).map_err(|error| error.to_string())?;
     let mut categories = read_categories(path, &fingerprint).unwrap_or(Categories {
         device: fingerprint.device,
@@ -141,8 +160,8 @@ pub fn set_manual_category(path: &Path, category: Option<&str>) -> Result<(), St
         modified_ns: fingerprint.modified_ns,
         ..Categories::default()
     });
-    categories.manual = category.map(str::to_owned);
-    if categories.manual.is_none() && categories.automatic.is_none() {
+    edit(&mut categories);
+    if categories.manual.is_none() && categories.automatic.is_none() && !categories.favorite {
         let metadata = category_path(path, &fingerprint).map_err(|error| error.to_string())?;
         match fs::remove_file(metadata) {
             Ok(()) => {}
