@@ -346,7 +346,7 @@ pub(crate) fn waveform(project: &Project) -> Result<Option<Vec<u8>>, String> {
         })
         .collect::<Vec<_>>();
     let filters = format!(
-        "{};{}amix=inputs={}:duration=longest:normalize=0,volume={},atrim=duration=600,aformat=channel_layouts=mono,aresample=8000,showwavespic=s={WAVEFORM_WIDTH}x{WAVEFORM_HEIGHT}:draw=scale,format=rgba",
+        "{};{}amix=inputs={}:duration=longest:normalize=0,volume={},atrim=duration=600,aformat=channel_layouts=mono,aresample=8000,showwavespic=s={WAVEFORM_WIDTH}x{WAVEFORM_HEIGHT}:draw=scale:colors=0xC6B5ED,format=rgba",
         inputs.join(";"),
         (0..tracks.len())
             .map(|index| format!("[a{index}]"))
