@@ -578,7 +578,10 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
         {
             filters.push(background_filter);
             if !active.is_empty() {
-                filters.push("[aout][creativebg]amix=inputs=2:duration=longest:normalize=0[creativea]".into());
+                filters.push(
+                    "[aout][creativebg]amix=inputs=2:duration=longest:normalize=0[creativea]"
+                        .into(),
+                );
             }
         }
         if expected_audio == 1 {
