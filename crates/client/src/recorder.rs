@@ -2503,8 +2503,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "60 s real-time libx264 qualification"]
-    fn sustains_1080p60_software_recording_for_60_seconds() {
+    #[ignore = "60 s real-time qualification; LITH_TEST_ENCODER selects the encoder"]
+    fn sustains_1080p60_recording_for_60_seconds() {
         use std::sync::atomic::AtomicU32;
 
         const WIDTH: usize = 1920;
@@ -2517,7 +2517,7 @@ mod tests {
             duration: 70,
             fps: 60,
             bitrate: 8000,
-            encoder: "Software".into(),
+            encoder: std::env::var("LITH_TEST_ENCODER").unwrap_or("Software".into()),
             audio: false,
             ..Settings::default()
         };
@@ -2602,7 +2602,8 @@ mod tests {
         assert_eq!(recorder.take_warning(), None);
         let available = recorder.report().available_seconds;
         eprintln!(
-            "synthetic 1920x1080/60 FPS libx264: {available:.3}s recorded, {accepted} frames accepted, {drops} dropped while active"
+            "synthetic 1920x1080/60 FPS {}: {available:.3}s recorded, {accepted} frames accepted, {drops} dropped while active",
+            recorder.report().encoder
         );
         assert!(available >= 58.0, "recording clock fell behind");
         assert!(accepted >= 3564, "too few frames accepted");
