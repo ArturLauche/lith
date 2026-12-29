@@ -559,9 +559,12 @@ mod tests {
     #[test]
     fn filters_sorts_and_groups_clips() {
         let dir = std::env::temp_dir().join(format!(
-            "lith-clips-test-{}-{:?}",
+            "lith-clips-test-{}-{}",
             std::process::id(),
-            std::time::Instant::now()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir(&dir).unwrap();
         for (name, size) in [("b", 10), ("a", 30), ("c", 20)] {
