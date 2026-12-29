@@ -43,7 +43,8 @@ for script in scripts.d/*.sh scripts.d/*/*.sh; do
     wanted[$name]=$(tr '\n' ';' <<< "$commands")
 done
 [ -n "${wanted[50-x264]}" ]
-./download.sh
+# On GitHub this variable would make it look for its tools in Lith's repository.
+env -u GITHUB_REPOSITORY ./download.sh
 for name in $(printf '%s\n' "${!wanted[@]}" | sort); do
     # The scripts find an archive again only by its full name, which holds a checksum of its commands.
     file=$(readlink ".cache/downloads/$name.tar.xz")
