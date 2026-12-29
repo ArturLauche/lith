@@ -161,9 +161,15 @@ impl App {
                 self.problem().unwrap_or_else(|| {
                     match &shown.hotkeys[hotkey::SAVE].problem {
                         // Better to know now than after pressing it in a game.
+                        // On Linux people can set a key for Lith themselves, which it cannot see.
                         Some(_) => format!(
-                            "{} could not be set up outside Lith. Settings, Shortcuts says why.",
-                            self.prefs.settings.shortcut
+                            "{} could not be set up for games. {} Settings, Shortcuts.",
+                            self.prefs.settings.shortcut,
+                            if cfg!(windows) {
+                                "See"
+                            } else {
+                                "Unless you added a key in your desktop, see"
+                            }
                         ),
                         None => format!("A full line is the {last}."),
                     }
