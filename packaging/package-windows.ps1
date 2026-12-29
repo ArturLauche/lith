@@ -10,7 +10,8 @@ if ($exe.Name -ne 'lith-client.exe' -or $exe.PSIsContainer) {
     throw 'Pass the path to the release lith-client.exe.'
 }
 # The font is part of the program, so its licence goes along with Lith's own.
-$documents = '../README.md', '../LICENSE', '../crates/client/assets/fonts/OFL.txt' |
+$documents = '../README.md', '../LICENSE', '../target/THIRD-PARTY-LICENSES.txt',
+    '../crates/client/assets/fonts/OFL.txt' |
     ForEach-Object { (Get-Item -LiteralPath (Join-Path $PSScriptRoot $_)).FullName }
 $archive = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 if (Test-Path -LiteralPath $archive) {
