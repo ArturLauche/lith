@@ -151,11 +151,16 @@ pub fn filmstrip(path: &Path, duration_ns: u64) -> Result<Vec<Handle>, String> {
 /// A picture file that is laid over a video, no wider than 640 pixels, and its original size.
 pub fn picture(path: &Path) -> Result<(Handle, u32, u32), String> {
     let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let literal = ["-f", "image2", "-pattern_type", "none"];
+    let still = !crate::studio::gif_picture(&path);
     let mut probe = crate::platform::background_tool("ffprobe");
     probe
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
-        .args(["stream=width,height", "-of", "csv=p=0:s=x"])
-        .arg(&path);
+        .args(["stream=width,height", "-of", "csv=p=0:s=x"]);
+    if still {
+        probe.args(literal);
+    }
+    probe.arg(&path);
     let output = crate::platform::media_output(&mut probe, Duration::from_secs(8))
         .map_err(|e| e.to_string())?;
     let (width, height) = String::from_utf8_lossy(&output.stdout)
@@ -170,8 +175,12 @@ pub fn picture(path: &Path) -> Result<(Handle, u32, u32), String> {
     let shown = width.min(640);
     let tall = (u64::from(height) * u64::from(shown) / u64::from(width)).clamp(1, 4096) as u32;
     let mut command = crate::platform::background_tool("ffmpeg");
+    command.args(["-v", "error"]);
+    if still {
+        command.args(literal);
+    }
     command
-        .args(["-v", "error", "-i"])
+        .arg("-i")
         .arg(&path)
         .args(["-frames:v", "1", "-vf", &format!("scale={shown}:{tall}")])
         .args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"]);
@@ -511,8 +520,20 @@ mod tests {
         );
         let film = filmstrip(&path, 2_000_000_000).unwrap();
         assert!((1..=40).contains(&film.len()));
-        let (_, width, height) = picture(&path).unwrap();
+        let numbered = dir.join("shot001.bmp");
+        let mut command = Command::new("ffmpeg");
+        command
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-frames:v", "1"])
+            .arg(&numbered);
+        let output = crate::platform::media_output(&mut command, Duration::from_secs(8)).unwrap();
+        assert!(output.status.success());
+        let literal = dir.join("shot%03d.bmp");
+        fs::rename(numbered, &literal).unwrap();
+        let (_, width, height) = picture(&literal).unwrap();
         assert_eq!((width, height), (64, 64));
+
         assert!(picture(Path::new("/nonexistent.png")).is_err());
         fs::remove_dir_all(dir).unwrap();
     }

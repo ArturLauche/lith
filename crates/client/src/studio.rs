@@ -673,6 +673,11 @@ pub(crate) fn render_preview(project: &Project, cache_dir: &Path) -> Result<Path
     render_project(project, Some(cache_dir), &|_| {})
 }
 
+pub(crate) fn gif_picture(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+}
+
 fn render_project(
     project: &Project,
     preview_dir: Option<&Path>,
@@ -966,9 +971,21 @@ fn render_project(
             .args(["-hide_banner", "-loglevel", "error", "-i"])
             .arg(&source);
         for path in &image_paths {
-            command
-                .args(["-loop", "1", "-framerate", "30", "-i"])
-                .arg(path);
+            if gif_picture(path) {
+                command.args(["-ignore_loop", "1"]);
+            } else {
+                command.args([
+                    "-f",
+                    "image2",
+                    "-pattern_type",
+                    "none",
+                    "-loop",
+                    "1",
+                    "-framerate",
+                    "30",
+                ]);
+            }
+            command.arg("-i").arg(path);
         }
         if let Some(path) = &background_path {
             command.arg("-i").arg(path);
@@ -2211,27 +2228,35 @@ mod tests {
         let media = root.join("source.mp4");
         write_test_multitrack(&media, &[("Source", 440)]);
         let original = fs::read(&media).unwrap();
-        let image = root.join("overlay.png");
-        let mut image_command = Command::new("ffmpeg");
-        image_command
-            .args([
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=blue:s=64x64:d=1",
-                "-frames:v",
-                "1",
-                "-y",
-            ])
-            .arg(&image);
-        assert!(
-            crate::platform::media_output(&mut image_command, std::time::Duration::from_secs(10))
+        let image = root.join("shot%03d.bmp");
+        let gif = root.join("overlay.GIF");
+        let numbered = root.join("shot001.bmp");
+        for (path, frames) in [(&numbered, "1"), (&gif, "2")] {
+            let mut image_command = Command::new("ffmpeg");
+            image_command
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=blue:s=64x64:d=1",
+                    "-frames:v",
+                    frames,
+                    "-y",
+                ])
+                .arg(path);
+            assert!(
+                crate::platform::media_output(
+                    &mut image_command,
+                    std::time::Duration::from_secs(10)
+                )
                 .unwrap()
                 .status
                 .success()
-        );
+            );
+        }
+        fs::rename(numbered, &image).unwrap();
         let audio = root.join("music.wav");
         let mut audio_command = Command::new("ffmpeg");
         audio_command
@@ -2266,15 +2291,26 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative {
-                overlays: vec![creative::Overlay::Image(creative::ImageOverlay {
-                    path: image,
-                    start_ns: 0,
-                    end_ns: 1_000_000_000,
-                    x: 0,
-                    y: 0,
-                    width: 10_000,
-                    opacity: 50,
-                })],
+                overlays: vec![
+                    creative::Overlay::Image(creative::ImageOverlay {
+                        path: image,
+                        start_ns: 0,
+                        end_ns: 1_000_000_000,
+                        x: 0,
+                        y: 0,
+                        width: 10_000,
+                        opacity: 50,
+                    }),
+                    creative::Overlay::Image(creative::ImageOverlay {
+                        path: gif,
+                        start_ns: 1_000_000_000,
+                        end_ns: 1_300_000_000,
+                        x: 0,
+                        y: 0,
+                        width: 10_000,
+                        opacity: 50,
+                    }),
+                ],
                 background_audio: Some(creative::BackgroundAudio {
                     path: audio,
                     position_ns: 500_000_000,
@@ -2328,15 +2364,18 @@ mod tests {
         let quieter = render_trim(&project).unwrap();
         assert!((mean_volume(&quieter) - mean_volume(&rendered) + 6.0).abs() < 1.0);
         let preview = render_preview(&project, &root.join("preview")).unwrap();
-        let preview_pixel = pixel_at(&preview, 0.5);
-        let export_pixel = pixel_at(&quieter, 0.5);
-        assert!(
-            preview_pixel
-                .iter()
-                .zip(export_pixel)
-                .all(|(a, b)| a.abs_diff(b) <= 16),
-            "{preview_pixel:?} vs {export_pixel:?}"
-        );
+        for at in [0.5, 1.15] {
+            let preview_pixel = pixel_at(&preview, at);
+            let export_pixel = pixel_at(&quieter, at);
+            assert!((80..=180).contains(&export_pixel[2]), "{export_pixel:?}");
+            assert!(
+                preview_pixel
+                    .iter()
+                    .zip(export_pixel)
+                    .all(|(a, b)| a.abs_diff(b) <= 16),
+                "{preview_pixel:?} vs {export_pixel:?}"
+            );
+        }
         assert_eq!(fs::read(&media).unwrap(), original);
         let _ = fs::remove_dir_all(root);
     }
