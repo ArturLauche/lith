@@ -1,4 +1,6 @@
+use crate::desktop::Behavior;
 use crate::recorder::Settings;
+use iced::theme::palette::{Background, Extended, Pair};
 use iced::{Color, Theme, theme::Palette};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -15,6 +17,9 @@ pub struct Preferences {
     pub accent: String,
     pub export_presets: Vec<String>,
     pub auto_game_detection: bool,
+    pub behavior: Behavior,
+    /// Keeps the recording light steady instead of blinking.
+    pub reduce_motion: bool,
 }
 
 impl Default for Preferences {
@@ -25,6 +30,8 @@ impl Default for Preferences {
             accent: "Lavender".into(),
             export_presets: ["8", "10", "25"].map(String::from).to_vec(),
             auto_game_detection: false,
+            behavior: Behavior::default(),
+            reduce_motion: false,
         }
     }
 }
@@ -47,32 +54,60 @@ impl Preferences {
         }
         Ok(())
     }
+}
 
-    pub fn theme(&self, system_dark: bool) -> Theme {
-        let dark = match self.mode.as_str() {
-            "Dark" => true,
-            "Light" => false,
-            _ => system_dark,
+pub fn theme(mode: &str, accent: &str, system_dark: bool) -> Theme {
+    let dark = match mode {
+        "Dark" => true,
+        "Light" => false,
+        _ => system_dark,
+    };
+    let color = |dark_hex: u32, light_hex: u32| {
+        let [_, r, g, b] = (if dark { dark_hex } else { light_hex }).to_be_bytes();
+        Color::from_rgb8(r, g, b)
+    };
+    let pair = |background, text| Pair::new(background, text);
+    // The accent on this theme's surfaces, and the same accent for the panel that inverts them.
+    let ((dark_accent, dark_text), (light_accent, light_text)) = match accent {
+        "Blue" => ((0xa9c8ff, 0x0e2c55), (0x2f5fb0, 0xffffff)),
+        "Teal" => ((0x8fdcd3, 0x063733), (0x14706a, 0xffffff)),
+        _ => ((0xcdbbff, 0x2a1659), (0x6848b8, 0xffffff)),
+    };
+    let palette = Palette {
+        background: color(0x242321, 0xfbf8f1),
+        text: color(0xf4eee1, 0x2a2826),
+        primary: color(dark_accent, light_accent),
+        success: color(0x9fdcb9, 0x24744c),
+        warning: color(0xffcb7d, 0x8a5300),
+        danger: color(0xffa3a3, 0xb42f3f),
+    };
+    Theme::custom_with_fn("Lith", palette, move |palette| {
+        let mut extended = Extended::generate(palette);
+        let tone = |dark, light| pair(color(dark, light), palette.text);
+        // Greys with ivory on them, or ivory with greys around it: the window's backdrop, the
+        // page, raised containers, controls and outlines.
+        extended.background = Background {
+            base: tone(0x242321, 0xfbf8f1),
+            weakest: tone(0x181716, 0xd9d6cf),
+            weaker: tone(0x181716, 0xd9d6cf),
+            weak: tone(0x2f2d2b, 0xf1ede3),
+            neutral: tone(0x3a3835, 0xe7e2d7),
+            strong: tone(0x474440, 0xdcd6ca),
+            stronger: tone(0x57534e, 0xcbc4b7),
+            strongest: tone(0x87817a, 0x857e73),
         };
-        let mut palette = if dark { Palette::DARK } else { Palette::LIGHT };
-        palette.background = if dark {
-            Color::from_rgb8(26, 25, 35)
-        } else {
-            Color::from_rgb8(247, 246, 252)
-        };
-        palette.text = if dark {
-            Color::from_rgb8(236, 234, 245)
-        } else {
-            Color::from_rgb8(35, 32, 48)
-        };
-        palette.primary = match self.accent.as_str() {
-            "Blue" => Color::from_rgb8(75, 135, 224),
-            "Teal" => Color::from_rgb8(39, 155, 147),
-            _ if dark => Color::from_rgb8(166, 148, 240),
-            _ => Color::from_rgb8(115, 91, 190),
-        };
-        Theme::custom("Lith", palette)
-    }
+        extended.primary.base = pair(palette.primary, color(dark_text, light_text));
+        // Ivory on grey and graphite on ivory, with the accent that is readable there.
+        extended.primary.weak = pair(color(0xf0e9da, 0x353330), color(0x2a2826, 0xf6f0e3));
+        extended.primary.strong = pair(
+            color(light_accent, dark_accent),
+            color(light_text, dark_text),
+        );
+        extended.danger.base = pair(palette.danger, color(0x4a1018, 0xffffff));
+        // The secondary color is the muted text color.
+        extended.secondary.base = pair(color(0xb7b0a4, 0x635e57), palette.background);
+        extended
+    })
 }
 
 fn path() -> Result<PathBuf, String> {
@@ -143,6 +178,7 @@ mod tests {
         let mut prefs = Preferences::default();
         prefs.settings.microphone.source = "usb-mic-1".into();
         prefs.settings.audio_tracks = crate::recorder::AudioTrackMode::Separate;
+        prefs.behavior.start_at_login = true;
         let data = toml::to_string(&prefs).unwrap();
         let mut loaded: Preferences = toml::from_str(&data).unwrap();
         assert!(loaded.validate().is_ok());
@@ -151,6 +187,7 @@ mod tests {
             loaded.settings.audio_tracks,
             crate::recorder::AudioTrackMode::Separate
         );
+        assert_eq!(loaded.behavior, prefs.behavior);
         loaded.settings.filename_prefix = "../bad".into();
         assert!(loaded.validate().is_err());
     }

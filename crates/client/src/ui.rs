@@ -1,41 +1,102 @@
+mod clips;
+mod controls;
+mod diagnostics;
 mod library;
-mod preferences;
+mod meter;
+mod motion;
+mod overview;
+pub mod preferences;
+mod settings;
+mod studio;
+mod style;
+pub use style::{last, span};
+mod timeline;
 
-use crate::recorder::{AudioTrackMode, BUFFER_BYTES, MicrophoneMuteStatus, Settings};
-use crate::studio::creative::{BackgroundAudio, ImageOverlay, Overlay, TextOverlay};
-use crate::{Command, Status, smart_export, studio::Project};
+use crate::backend::Command;
+use crate::desktop::Behavior;
+use crate::recorder::{AudioTrackMode, Settings};
+use crate::smart_export;
+use crate::status::{Board, Request, Status};
+use crate::studio::{Extra, edit::Draft};
+use clips::GameFilter;
 use iced::keyboard::{self, Key, key::Named};
-use iced::widget::{
-    button, checkbox, column, container, image, pick_list, responsive, row, scrollable, slider,
-    text, text_input,
-};
-use iced::{Border, Element, Length, Subscription, Task, Theme, theme};
+use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
+use iced::widget::{column, container, row, space, stack, text};
+use iced::{Alignment, Element, Length, Point, Size, Subscription, Task, theme, window};
 use library::{Clip, Preview};
+use motion::slide;
 use preferences::Preferences;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use studio::Studio;
+use timeline::Selected;
 use tokio::sync::mpsc;
 
-pub fn run(sender: mpsc::UnboundedSender<Command>, status: Arc<Mutex<Status>>) -> iced::Result {
-    iced::application(
+pub fn run(
+    sender: mpsc::UnboundedSender<Command>,
+    board: Arc<Board>,
+    preferences: Preferences,
+    background: bool,
+) -> iced::Result {
+    // A daemon keeps running while its window is closed.
+    iced::daemon(
         move || {
+            let mut app = App::new(sender.clone(), board.clone(), preferences.clone());
+            let window = if background {
+                Task::none()
+            } else {
+                app.open_window()
+            };
+            let scan = app.scan();
             (
-                App::new(sender.clone(), status.clone()),
+                app,
                 Task::batch([
-                    blocking(preferences::load, Message::Loaded),
+                    window,
+                    scan,
                     iced::system::theme().map(Message::SystemTheme),
                 ]),
             )
         },
-        App::update,
+        |app: &mut App, message| {
+            let tab = app.tab;
+            let task = app.update(message);
+            app.notice_changes();
+            if app.tab == tab {
+                return task;
+            }
+            // Pages share one scrollable, so each has to be opened at its top.
+            Task::batch([
+                iced::widget::operation::snap_to("page", RelativeOffset::START),
+                task,
+            ])
+        },
         App::view,
     )
     .subscription(App::subscription)
-    .theme(|app: &App| app.prefs.theme(app.system_dark))
+    // The form's look is shown at once, before it is saved.
+    .theme(|app: &App, _| app.form.theme(app.system_dark))
     .title("Lith")
+    .settings(iced::Settings {
+        default_text_size: style::BODY.into(),
+        default_font: style::FONT,
+        fonts: style::FONT_FILES.map(Into::into).to_vec(),
+        ..Default::default()
+    })
     .run()
 }
+
+const WINDOW: Size = Size::new(1200.0, 760.0);
+const SIDEBAR: f32 = 212.0;
+/// Sidebar with icons only, for narrow windows.
+const RAIL: f32 = 76.0;
+/// The backdrop shows this much around the page.
+const FRAME: f32 = 10.0;
+const NAV_ITEM: f32 = 46.0;
+const NAV_GAP: f32 = 4.0;
+/// Previews kept in memory, about 520 kB each.
+const PREVIEW_LIMIT: usize = 100;
 
 fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -53,13 +114,16 @@ fn blocking<T: Send + 'static>(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
-    Home,
+    Overview,
     Clips,
+    Games,
+    Recording,
     Settings,
+    Diagnostics,
     Studio,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Field {
     Duration,
     Fps,
@@ -73,9 +137,10 @@ enum Field {
     MicrophoneVolume,
     Prefix,
     ExportPresets,
+    ToggleShortcut,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Form {
     duration: String,
     fps: String,
@@ -84,6 +149,7 @@ struct Form {
     output: String,
     encoder: String,
     shortcut: String,
+    toggle_shortcut: String,
     audio: bool,
     audio_source: String,
     #[cfg(target_os = "linux")]
@@ -98,6 +164,8 @@ struct Form {
     mode: String,
     accent: String,
     auto_game_detection: bool,
+    behavior: Behavior,
+    reduce_motion: bool,
 }
 
 impl From<&Preferences> for Form {
@@ -114,6 +182,7 @@ impl From<&Preferences> for Form {
             output: s.output.display().to_string(),
             encoder: s.encoder.clone(),
             shortcut: s.shortcut.clone(),
+            toggle_shortcut: s.toggle_shortcut.clone(),
             audio: s.audio,
             audio_source: s.audio_source.clone(),
             #[cfg(target_os = "linux")]
@@ -128,11 +197,17 @@ impl From<&Preferences> for Form {
             mode: prefs.mode.clone(),
             accent: prefs.accent.clone(),
             auto_game_detection: prefs.auto_game_detection,
+            behavior: prefs.behavior,
+            reduce_motion: prefs.reduce_motion,
         }
     }
 }
 
 impl Form {
+    fn theme(&self, system_dark: bool) -> iced::Theme {
+        preferences::theme(&self.mode, &self.accent, system_dark)
+    }
+
     fn preferences(&self) -> Result<Preferences, String> {
         let (width, height) = if self.resolution.eq_ignore_ascii_case("source") {
             (None, None)
@@ -146,8 +221,17 @@ impl Form {
                 Some(h.parse().map_err(|_| "Invalid height")?),
             )
         };
+        let key = |text: &str| text.replace(' ', "").to_ascii_lowercase();
+        if key(&self.shortcut) == key(&self.toggle_shortcut) {
+            return Err("Saving and turning replay on or off need different shortcuts".into());
+        }
+        if !std::path::Path::new(&self.output).is_absolute() {
+            return Err("Choose a clip folder, or type its whole path".into());
+        }
         let prefs = Preferences {
             auto_game_detection: self.auto_game_detection,
+            behavior: self.behavior,
+            reduce_motion: self.reduce_motion,
             settings: Settings {
                 output: self.output.clone().into(),
                 duration: self.duration.parse().map_err(|_| "Invalid duration")?,
@@ -156,7 +240,8 @@ impl Form {
                 width,
                 height,
                 encoder: self.encoder.clone(),
-                shortcut: self.shortcut.clone(),
+                shortcut: self.shortcut.trim().to_owned(),
+                toggle_shortcut: self.toggle_shortcut.trim().to_owned(),
                 audio: self.audio,
                 audio_source: self.audio_source.clone(),
                 #[cfg(target_os = "linux")]
@@ -189,8 +274,26 @@ impl Form {
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
+    Resized(Size),
+    CloseRequested(window::Id),
+    Focused(bool),
+    Hover(PathBuf),
+    Unhover(PathBuf),
+    #[cfg(target_os = "linux")]
+    PickFolder,
+    #[cfg(target_os = "linux")]
+    FolderPicked(Result<Option<PathBuf>, String>),
+    Dismiss,
+    DiscardChanges,
+    Advanced(bool),
+    ReduceMotion(bool),
+    #[cfg(unix)]
+    CopyCommand(&'static str),
+    #[cfg(unix)]
+    ConfigureHotkeys,
+    HideExplained,
     Key(keyboard::Event),
-    Loaded(Result<Preferences, String>),
+    Status(Box<Status>),
     SystemTheme(theme::Mode),
     Navigate(Tab),
     Start,
@@ -200,6 +303,8 @@ enum Message {
     Audio(bool),
     Microphone(bool),
     MicrophoneMute(bool),
+    /// Record the microphone, or not, without changing the settings.
+    MicrophoneNow(bool),
     AudioTracks(AudioTrackMode),
     #[cfg(windows)]
     RefreshAudio,
@@ -226,11 +331,28 @@ enum Message {
     Mode(String),
     Accent(String),
     AutoGameDetection(bool),
+    Behavior(Behavior),
     Apply,
     Applied(Result<Preferences, String>),
     Scanned(u64, Result<Vec<Clip>, String>),
     Previewed(u64, PathBuf, Result<Preview, String>),
+    ThumbnailShown(PathBuf),
+    ThumbnailHidden(PathBuf),
     Select(PathBuf),
+    Deselect,
+    Selecting(bool),
+    MarkAll,
+    ClearFilters,
+    Game(GameFilter),
+    OpenGame(GameFilter),
+    FavoritesOnly(bool),
+    Favorite(bool),
+    FavoriteClip(PathBuf, bool),
+    ShowAll,
+    CopyReport,
+    ContinuousRecording(bool),
+    #[cfg(unix)]
+    ForgetScreen,
     Search(String),
     CategoryText(String),
     SetCategory(Option<String>),
@@ -249,88 +371,141 @@ enum Message {
     Compress,
     Compressed(Result<(PathBuf, u64, String), String>),
     EditClip(PathBuf),
-    ProjectLoaded(ProjectLoadResult),
-    StudioSeek(f64),
+    ProjectLoaded(Result<studio::Opened, String>),
+    StudioMedia(u64, Result<studio::Media, String>),
+    StudioPicture(
+        PathBuf,
+        Result<(iced::widget::image::Handle, u32, u32), String>,
+    ),
+    /// Move the playhead and maybe select what was pressed.
+    StudioScrub(u64, Option<Selected>),
     StudioSeekReleased,
+    StudioSkip(bool),
+    StudioStep(i64),
     StudioPreviewed(u64, Result<Preview, String>),
     StudioPreviewRendered(u64, Result<PathBuf, String>),
     StudioPlayerToggle,
     StudioPlayerTick,
-    StudioSelectClip(usize),
+    StudioSelect(Selected),
+    /// Select one thing more, or one less.
+    StudioAlso(Selected),
+    /// Something was pressed at a time and let go without being dragged.
+    StudioClick(Selected, u64),
+    /// What the project would become if the pointer let go now, or nothing if it was cancelled.
+    StudioDrag(Option<Box<Draft>>),
+    StudioDrop,
+    /// The pointer rests on this frame of the source while it trims.
+    StudioRest(u64, u64),
+    /// Files are held over the window, at a place if the desktop tells it.
+    FilesOver(Vec<PathBuf>, Option<Point>),
+    FilesLeft,
+    FilesDropped(Vec<PathBuf>, Option<Point>),
+    /// Where the parts of Studio were when files were held over them, or dropped.
+    FilesAt(bool, Vec<PathBuf>, Point, studio::Places),
+    /// Put another video at a time.
+    StudioVideo(u64, Result<Extra, String>),
+    StudioExtra(PathBuf, Result<studio::Footage, String>),
+    /// A start or end that is being typed.
+    StudioType(bool, String),
+    StudioTyped,
+    /// Nothing changed for a moment, so playback can be prepared.
+    StudioReady(u64),
+    /// Scroll the timeline by some pixels, and where it is now.
+    StudioScroll(f32),
+    StudioScrolled(f32),
+    StudioMagnet(bool),
+    StudioSnap(bool),
     StudioSplit,
-    StudioDeleteClip,
-    StudioMoveClip(isize),
+    StudioDelete,
+    /// Swap the selected part with the next one, or with the one before.
+    StudioMovePart(bool),
     StudioUndo,
     StudioRedo,
-    StudioZoom(u8),
-    StudioTrimIn(String),
-    StudioTrimOut(String),
-    StudioTrackVolume(u32, u8),
+    /// Keep a part's footage between two times of the source.
+    StudioTrim(usize, u64, u64),
+    /// Start or end the part under the playhead right there.
+    StudioTrimHere(bool),
+    StudioNudge(bool, i64),
+    /// Where on the video an overlay lies, and its new size if that changed too.
+    StudioPlace(usize, u16, u16, Option<u16>),
+    StudioPlaced,
+    StudioChange(studio::Change),
     StudioTrackMute(u32, bool),
-    StudioMasterVolume(u8),
-    StudioCreativePath(String),
-    StudioCreativeText(String),
-    StudioAddImage,
-    StudioAddText,
-    StudioRemoveOverlay(usize),
-    StudioEditOverlay(usize, CreativeField, String),
-    StudioAddBackgroundAudio,
-    StudioClearBackgroundAudio,
-    StudioEditBackgroundAudio(CreativeAudioField, String),
-    StudioSaveTrim,
-    StudioSaved(ProjectSaveResult),
+    StudioAdd(studio::Adding),
+    StudioPicked(studio::Adding, Result<Option<PathBuf>, String>),
+    /// The length of a music file, and its path if it is to be added.
+    StudioMusic(Option<PathBuf>, Result<u64, String>),
+    StudioZoom(f32),
+    StudioSaved(Result<(), String>),
     StudioRender,
     StudioRendered(Result<PathBuf, String>),
     StudioBack,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum CreativeField {
-    Text,
-    Path,
-    Start,
-    End,
-    X,
-    Y,
-    Width,
-    Opacity,
-    FontSize,
+/// A message shown over the page, so it never moves what is under it.
+struct Toast {
+    text: String,
+    /// Problems stay until they are dismissed.
+    until: Option<Instant>,
+    leaving: Option<Instant>,
+    /// Tells one message from the next.
+    number: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum CreativeAudioField {
-    Path,
-    Position,
-    SourceIn,
-    SourceOut,
-    FadeIn,
-    FadeOut,
+/// The bar for unsaved settings, from appearing to saying goodbye.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Bar {
+    Hidden,
+    Open,
+    /// Everything was saved, which it shows for a moment.
+    Saved(Instant),
+    /// On its way out, after saving or after discarding.
+    Leaving(Instant, bool),
 }
 
-type ProjectLoadResult =
-    Result<(Project, Option<Preview>, Result<Option<Vec<u8>>, String>), String>;
-type ProjectSaveResult = Result<(Project, Result<Option<Vec<u8>>, String>), String>;
+/// How long things that leave are still drawn.
+const LEAVE: Duration = Duration::from_millis(260);
 
 struct App {
     sender: mpsc::UnboundedSender<Command>,
-    status: Arc<Mutex<Status>>,
+    board: Arc<Board>,
     shown: Status,
     prefs: Preferences,
     form: Form,
     system_dark: bool,
-    ready: bool,
     saving: bool,
+    /// The save in progress came from a settings page.
+    applying: bool,
     acting: bool,
     scanning: bool,
     rescan: bool,
     preview_busy: bool,
     tab: Tab,
+    window: Size,
+    /// The open window, or none while Lith is hidden in the tray.
+    window_id: Option<window::Id>,
+    opened: Instant,
+    /// The window was closed to come back in front.
+    reopen: bool,
+    focused: bool,
+    modifiers: keyboard::Modifiers,
+    toast: Option<Toast>,
+    /// The notices the toast already covered: this window's and the recorder's.
+    noticed: (String, String),
+    advanced: bool,
+    /// Several clips are being chosen.
+    selecting: bool,
+    marked: BTreeSet<PathBuf>,
     notice: String,
     clips: Vec<Clip>,
     previews: HashMap<PathBuf, Result<Preview, String>>,
+    /// Clips whose thumbnail is or was on screen, most recent last.
+    thumbnails: Vec<PathBuf>,
     selected: Option<PathBuf>,
     search: String,
     sort: String,
+    game: GameFilter,
+    favorites_only: bool,
     visible_clips: usize,
     rename: String,
     category: String,
@@ -342,30 +517,13 @@ struct App {
     compression: Option<Arc<Mutex<String>>>,
     export_encoder: &'static str,
     compression_notice: String,
-    project: Option<Project>,
-    studio_preview: Option<Result<Preview, String>>,
-    studio_waveform: Option<image::Handle>,
-    studio_waveform_error: Option<String>,
-    studio_seek_ns: u64,
-    studio_generation: u64,
-    studio_loading: bool,
-    studio_saving: bool,
-    studio_rendering: bool,
-    studio_rendered: Option<PathBuf>,
-    studio_player: Option<crate::studio::playback::PreviewPlayer>,
-    studio_player_status: Option<crate::studio::playback::PreviewStatus>,
-    studio_player_generation: u64,
-    studio_preview_rendering: bool,
-    studio_preview_requested: bool,
-    studio_seeking: bool,
-    studio_selected_clip: usize,
-    studio_undo: Vec<Project>,
-    studio_redo: Vec<Project>,
-    studio_zoom: u8,
-    trim_in: String,
-    trim_out: String,
-    studio_creative_path: String,
-    studio_creative_text: String,
+    /// Film and sound of clips that were opened, if they are to stay loaded.
+    loaded: std::collections::VecDeque<studio::Loaded>,
+    studio: Studio,
+    hovered: Option<PathBuf>,
+    /// Counts opened pages, so that each one moves into place.
+    pages: u64,
+    bar: Bar,
     #[cfg(windows)]
     audio_devices: Option<Result<Vec<crate::recorder::windows_audio::Device>, String>>,
     #[cfg(windows)]
@@ -377,28 +535,43 @@ struct App {
 }
 
 impl App {
-    fn new(sender: mpsc::UnboundedSender<Command>, status: Arc<Mutex<Status>>) -> Self {
-        let prefs = Preferences::default();
+    fn new(sender: mpsc::UnboundedSender<Command>, board: Arc<Board>, prefs: Preferences) -> Self {
+        let shown = board.view(false);
+        motion::set_still(prefs.reduce_motion);
         Self {
             sender,
-            status,
-            shown: Status::default(),
+            board,
+            shown,
             form: Form::from(&prefs),
             prefs,
             system_dark: true,
-            ready: false,
             saving: false,
+            applying: false,
             acting: false,
             scanning: false,
             rescan: false,
             preview_busy: false,
-            tab: Tab::Home,
+            tab: Tab::Overview,
+            window: WINDOW,
+            window_id: None,
+            opened: Instant::now(),
+            reopen: false,
+            focused: true,
+            modifiers: keyboard::Modifiers::default(),
+            toast: None,
+            noticed: Default::default(),
+            advanced: false,
+            selecting: false,
+            marked: BTreeSet::new(),
             notice: String::new(),
             clips: Vec::new(),
             previews: HashMap::new(),
+            thumbnails: Vec::new(),
             selected: None,
             search: String::new(),
             sort: "Newest".into(),
+            game: GameFilter::All,
+            favorites_only: false,
             visible_clips: 50,
             rename: String::new(),
             category: String::new(),
@@ -410,30 +583,11 @@ impl App {
             compression: None,
             export_encoder: "Auto",
             compression_notice: String::new(),
-            project: None,
-            studio_preview: None,
-            studio_waveform: None,
-            studio_waveform_error: None,
-            studio_seek_ns: 0,
-            studio_generation: 0,
-            studio_loading: false,
-            studio_saving: false,
-            studio_rendering: false,
-            studio_rendered: None,
-            studio_player: None,
-            studio_player_status: None,
-            studio_player_generation: 0,
-            studio_preview_rendering: false,
-            studio_preview_requested: false,
-            studio_seeking: false,
-            studio_selected_clip: 0,
-            studio_undo: Vec::new(),
-            studio_redo: Vec::new(),
-            studio_zoom: 1,
-            trim_in: String::new(),
-            trim_out: String::new(),
-            studio_creative_path: String::new(),
-            studio_creative_text: String::new(),
+            studio: Studio::default(),
+            loaded: Default::default(),
+            hovered: None,
+            pages: 0,
+            bar: Bar::Hidden,
             #[cfg(windows)]
             audio_devices: None,
             #[cfg(windows)]
@@ -445,8 +599,165 @@ impl App {
         }
     }
 
+    fn open_window(&mut self) -> Task<Message> {
+        let (id, open) = window::open(window::Settings {
+            size: self.window,
+            min_size: Some(Size::new(640.0, 480.0)),
+            // Closing hides Lith in the tray, so `CloseRequested` decides.
+            exit_on_close_request: false,
+            ..Default::default()
+        });
+        self.window_id = Some(id);
+        self.opened = Instant::now();
+        // Until the desktop says otherwise.
+        self.focused = false;
+        #[cfg(target_os = "linux")]
+        let open = open.discard().chain(
+            window::run(id, |window| {
+                let (sender, drops) = iced::futures::channel::mpsc::unbounded();
+                crate::drops::listen(window, sender);
+                drops
+            })
+            .then(|drops| {
+                Task::run(drops, |drop| match drop {
+                    crate::drops::Drop::Over(files, at) => Message::FilesOver(files, Some(at)),
+                    crate::drops::Drop::Left => Message::FilesLeft,
+                    crate::drops::Drop::Dropped(files, at) => {
+                        Message::FilesDropped(files, Some(at))
+                    }
+                })
+            }),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let open = open.discard();
+        open
+    }
+
+    fn quit(&mut self) -> Task<Message> {
+        if let Some(project) = self.studio.unsaved()
+            && let Err(error) = project.save()
+        {
+            eprintln!("Lith: could not save Studio edits: {error}");
+        }
+        // The recorder starts finishing now, even if an export keeps this process open.
+        let _ = self.sender.send(Command::Shutdown);
+        self.studio.stop();
+        #[cfg(target_os = "linux")]
+        crate::drops::stop();
+        iced::exit()
+    }
+
+    /// Turn new notices into a toast. The recorder's warnings already have a place on Overview.
+    fn notice_changes(&mut self) {
+        let edited = matches!(self.tab, Tab::Recording | Tab::Settings)
+            && self.form != Form::from(&self.prefs);
+        self.bar = match self.bar {
+            _ if edited => Bar::Open,
+            Bar::Open => Bar::Leaving(Instant::now(), false),
+            other => other,
+        };
+        let now = (self.notice.clone(), self.shown.notice.clone());
+        if now == self.noticed {
+            return;
+        }
+        let recorder = now.1 != self.noticed.1;
+        let text = if recorder { &now.1 } else { &now.0 };
+        self.toast =
+            if text.is_empty() || recorder && self.shown.warning && self.tab == Tab::Overview {
+                None
+            } else {
+                let lasting = recorder && self.shown.warning;
+                Some(Toast {
+                    text: match &self.shown.last_export {
+                        Some(path) if *text == format!("Saved {}", path.display()) => {
+                            "Replay saved".into()
+                        }
+                        _ => text.clone(),
+                    },
+                    until: (!lasting).then(|| Instant::now() + Duration::from_secs(8)),
+                    leaving: None,
+                    number: self.toast.as_ref().map_or(0, |toast| toast.number + 1),
+                })
+            };
+        self.noticed = now;
+    }
+
+    fn show_tab(&mut self, tab: Tab) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.hovered = None;
+        self.pages += 1;
+    }
+
+    /// Clips that an action applies to: the marked ones, or the one that is open.
+    fn chosen_clips(&self) -> Vec<Clip> {
+        self.clips
+            .iter()
+            .filter(|clip| {
+                if self.selecting {
+                    self.marked.contains(&clip.path)
+                } else {
+                    self.selected.as_ref() == Some(&clip.path)
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Change every chosen clip, continuing past the ones that fail.
+    fn change_clips(
+        &mut self,
+        change: impl Fn(&std::path::Path, &Clip) -> Result<(), String> + Send + 'static,
+    ) -> Task<Message> {
+        let clips = self.chosen_clips();
+        if clips.is_empty() {
+            return Task::none();
+        }
+        self.acting = true;
+        self.confirm_delete = false;
+        let dir = self.prefs.settings.output.clone();
+        blocking(
+            move || {
+                let errors: Vec<_> = clips
+                    .iter()
+                    .filter_map(|clip| change(&dir, clip).err())
+                    .collect();
+                match errors.as_slice() {
+                    [] => Ok(()),
+                    [error] => Err(error.clone()),
+                    [error, ..] => Err(format!("{} clips failed. First: {error}", errors.len())),
+                }
+            },
+            Message::ActionDone,
+        )
+    }
+
+    fn handle_request(&mut self, request: Request) -> Task<Message> {
+        match request {
+            Request::Reveal if self.window_id.is_some() => Task::none(),
+            // Double-clicking the launcher asks for a window that is only just appearing.
+            Request::Show
+                if self.window_id.is_some()
+                    && (self.focused || self.opened.elapsed() < Duration::from_secs(2)) =>
+            {
+                Task::none()
+            }
+            Request::Show | Request::Reveal => match self.window_id.take() {
+                None => self.open_window(),
+                // Wayland cannot raise a window, but a new one opens in front. Replacing it at
+                // once can break the connection, so the next tick opens the new one.
+                Some(id) => {
+                    self.reopen = true;
+                    window::close(id)
+                }
+            },
+            Request::Quit => self.quit(),
+        }
+    }
+
     fn scan(&mut self) -> Task<Message> {
-        self.selected = None;
         self.confirm_delete = false;
         if self.scanning {
             self.rescan = true;
@@ -457,75 +768,23 @@ impl App {
         let dir = self.prefs.settings.output.clone();
         self.loading = true;
         self.scanning = true;
-        self.previews.clear();
         blocking(
             move || library::scan(&dir),
             move |r| Message::Scanned(generation, r),
         )
     }
 
-    fn remember_studio_edit(&mut self, previous: Project) {
-        const HISTORY_LIMIT: usize = 20;
-        self.studio_undo.push(previous);
-        if self.studio_undo.len() > HISTORY_LIMIT {
-            self.studio_undo.remove(0);
-        }
-        self.studio_redo.clear();
-    }
-
-    fn sync_studio_trim(&mut self) {
-        if let Some(clip) = self
-            .project
-            .as_ref()
-            .and_then(|project| project.clips.get(self.studio_selected_clip))
-        {
-            self.trim_in = format!("{:.3}", clip.source_in_ns as f64 / 1e9);
-            self.trim_out = format!("{:.3}", clip.source_out_ns as f64 / 1e9);
-        } else {
-            self.trim_in.clear();
-            self.trim_out.clear();
-        }
-    }
-
-    fn invalidate_studio_player(&mut self) {
-        self.studio_player_generation += 1;
-        self.studio_preview_requested = false;
-        if let Some(player) = self.studio_player.take() {
-            player.stop();
-        }
-        self.studio_player_status = None;
-    }
-
-    fn render_studio_preview(&mut self) -> Task<Message> {
-        if self.studio_preview_rendering {
-            self.studio_preview_requested = true;
-            return Task::none();
-        }
-        let Some(project) = self.project.clone() else {
-            return Task::none();
-        };
-        self.studio_preview_requested = false;
-        self.studio_player_generation += 1;
-        let generation = self.studio_player_generation;
-        self.studio_preview_rendering = true;
-        let cache_dir = std::env::temp_dir().join(format!("lith-preview-{}", std::process::id()));
-        blocking(
-            move || crate::studio::render_preview(&project, &cache_dir),
-            move |result| Message::StudioPreviewRendered(generation, result),
-        )
-    }
-
     fn preview_next(&mut self) -> Task<Message> {
-        let mut paths: Vec<_> = self.clips.iter().take(3).map(|c| c.path.clone()).collect();
-        if let Some(path) = &self.selected {
-            paths.retain(|p| p != path);
-            paths.insert(0, path.clone());
-        }
-        self.previews.retain(|path, _| paths.contains(path));
         if self.preview_busy || self.loading {
             return Task::none();
         }
-        let Some(path) = paths.into_iter().find(|p| !self.previews.contains_key(p)) else {
+        let Some(path) = self
+            .thumbnails
+            .iter()
+            .rev()
+            .find(|path| !self.previews.contains_key(*path))
+            .cloned()
+        else {
             return Task::none();
         };
         self.preview_busy = true;
@@ -537,14 +796,44 @@ impl App {
         )
     }
 
+    fn send_preferences(&self, prefs: &Preferences) {
+        let preferences = Box::new(prefs.clone());
+        let _ = self.sender.send(Command::SetPreferences(preferences));
+    }
+
+    fn save_preferences(&mut self, prefs: Preferences) -> Task<Message> {
+        self.saving = true;
+        let login_changed = self.prefs.behavior.start_at_login != prefs.behavior.start_at_login;
+        blocking(
+            move || {
+                if login_changed {
+                    crate::desktop::set_start_at_login(prefs.behavior.start_at_login)?;
+                }
+                preferences::save(&prefs)?;
+                Ok(prefs)
+            },
+            Message::Applied,
+        )
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        #[cfg(target_os = "linux")]
+        crate::drops::want(self.takes_files());
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Key(keyboard::Event::ModifiersChanged(modifiers)) => {
+                self.modifiers = modifiers;
+            }
             Message::Key(keyboard::Event::KeyPressed {
                 key,
                 modifiers,
                 repeat: false,
                 ..
-            }) => {
+            }) if self.studio.draft.is_none() => {
                 if key == Key::Named(Named::Tab) && !modifiers.control() {
                     return if modifiers.shift() {
                         iced::widget::operation::focus_previous()
@@ -556,23 +845,32 @@ impl App {
                     && let Key::Character(key) = &key
                 {
                     let message = match key.as_str() {
-                        "1" => Some(Message::Navigate(Tab::Home)),
+                        "1" => Some(Message::Navigate(Tab::Overview)),
                         "2" => Some(Message::Navigate(Tab::Clips)),
-                        "3" => Some(Message::Navigate(Tab::Settings)),
-                        "4" if self.tab == Tab::Studio => Some(Message::StudioBack),
-                        "s" if self.tab == Tab::Settings => Some(Message::Apply),
+                        "3" => Some(Message::Navigate(Tab::Games)),
+                        "4" => Some(Message::Navigate(Tab::Recording)),
+                        "5" => Some(Message::Navigate(Tab::Settings)),
+                        "6" => Some(Message::Navigate(Tab::Diagnostics)),
+                        "s" if matches!(self.tab, Tab::Recording | Tab::Settings) => {
+                            Some(Message::Apply)
+                        }
                         "s" if self.shown.available_seconds > 0.0 && !self.shown.exporting => {
                             Some(Message::Save)
                         }
-                        "r" if self.tab == Tab::Home
-                            && self.ready
-                            && self.shown.state == "Stopped" =>
-                        {
+                        "r" if self.tab == Tab::Overview && self.shown.state == "Stopped" => {
                             Some(Message::Start)
                         }
-                        "r" if self.tab == Tab::Home && self.shown.state == "Recording" => {
+                        "r" if self.tab == Tab::Overview && self.shown.state == "Recording" => {
                             Some(Message::Stop)
                         }
+                        "a" if self.tab == Tab::Clips && !self.clips.is_empty() => {
+                            Some(Message::MarkAll)
+                        }
+                        "z" | "Z" if self.tab == Tab::Studio => Some(if modifiers.shift() {
+                            Message::StudioRedo
+                        } else {
+                            Message::StudioUndo
+                        }),
                         "f" if self.tab == Tab::Clips => {
                             return iced::widget::operation::focus("clip-search");
                         }
@@ -582,9 +880,40 @@ impl App {
                         return self.update(message);
                     }
                 }
+                if self.tab == Tab::Studio && !modifiers.control() && !modifiers.alt() {
+                    let message = match key.as_ref() {
+                        Key::Named(Named::Space) => Some(Message::StudioPlayerToggle),
+                        Key::Character("i") => Some(Message::StudioTrimHere(true)),
+                        Key::Character("o") => Some(Message::StudioTrimHere(false)),
+                        Key::Character("s") => Some(Message::StudioSplit),
+                        Key::Character("m") => self
+                            .studio
+                            .project
+                            .as_ref()
+                            .map(|project| Message::StudioMagnet(!project.magnet)),
+                        Key::Character("n") => self
+                            .studio
+                            .project
+                            .as_ref()
+                            .map(|project| Message::StudioSnap(!project.snap)),
+                        Key::Named(Named::Delete | Named::Backspace) => Some(Message::StudioDelete),
+                        Key::Named(step @ (Named::ArrowLeft | Named::ArrowRight)) => {
+                            // A tenth of a second, or a full one with Shift.
+                            let step_ns = if modifiers.shift() {
+                                1_000_000_000
+                            } else {
+                                100_000_000
+                            };
+                            let back = step == Named::ArrowLeft;
+                            Some(Message::StudioStep(if back { -step_ns } else { step_ns }))
+                        }
+                        _ => None,
+                    };
+                    return message.map_or_else(Task::none, |message| self.update(message));
+                }
                 if self.tab == Tab::Clips {
                     if key == Key::Named(Named::Delete)
-                        && self.selected.is_some()
+                        && !self.chosen_clips().is_empty()
                         && !self.confirm_delete
                     {
                         return self.update(Message::ConfirmDelete);
@@ -592,57 +921,145 @@ impl App {
                     if key == Key::Named(Named::Escape) && self.confirm_delete {
                         return self.update(Message::CancelDelete);
                     }
-                    if key == Key::Named(Named::Enter) && self.confirm_delete {
-                        return self.update(Message::Delete);
+                    if key == Key::Named(Named::Escape) && self.selecting {
+                        return self.update(Message::Selecting(false));
                     }
-                    if let Key::Named(Named::ArrowUp | Named::ArrowDown) = key
-                        && let Some(path) = self.adjacent_clip(key == Key::Named(Named::ArrowDown))
-                    {
-                        return self.update(Message::Select(path));
+                    if key == Key::Named(Named::Escape) && self.selected.is_some() {
+                        return self.update(Message::Deselect);
+                    }
+                    let columns = self.grid_columns() as isize;
+                    let step = match key {
+                        Key::Named(Named::ArrowLeft) => Some(-1),
+                        Key::Named(Named::ArrowRight) => Some(1),
+                        Key::Named(Named::ArrowUp) => Some(-columns),
+                        Key::Named(Named::ArrowDown) => Some(columns),
+                        _ => None,
+                    };
+                    if let Some((index, path)) = step.and_then(|step| self.adjacent_clip(step)) {
+                        self.visible_clips = self.visible_clips.max(index + 1);
+                        let select = self.update(Message::Select(path));
+                        // Selecting can narrow the grid, so locate the row afterwards.
+                        let offset = AbsoluteOffset {
+                            x: None,
+                            y: Some(self.grid_offset(index)),
+                        };
+                        return Task::batch([
+                            select,
+                            iced::widget::operation::scroll_to("clip-grid", offset),
+                        ]);
                     }
                     if key == Key::Named(Named::Enter)
                         && !self.confirm_delete
+                        && !self.selecting
                         && let Some(path) = self.selected.clone()
                     {
                         return self.update(Message::Open(path));
                     }
                 }
             }
-            Message::Tick => {
-                let shown = self.status.lock().unwrap().clone();
+            Message::Resized(size) => self.window = size,
+            Message::Focused(focused) => self.focused = focused,
+            Message::Dismiss => {
+                if let Some(toast) = &mut self.toast {
+                    toast.leaving = Some(Instant::now());
+                }
+            }
+            Message::Hover(path) => self.hovered = Some(path),
+            Message::Unhover(path) => {
+                if self.hovered.as_ref() == Some(&path) {
+                    self.hovered = None;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Message::PickFolder => {
+                return Task::perform(crate::desktop::pick_folder(), Message::FolderPicked);
+            }
+            #[cfg(target_os = "linux")]
+            Message::FolderPicked(result) => match result {
+                Ok(Some(folder)) => self.form.output = folder.display().to_string(),
+                Ok(None) => {}
+                Err(error) => self.notice = format!("Could not open a folder window: {error}"),
+            },
+            Message::Status(shown) => {
                 if shown.notice != self.shown.notice {
                     self.notice.clear();
                 }
-                self.shown = shown;
+                self.shown = *shown;
+                let mut requests = if self.shown.requests.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut self.board.lock().requests)
+                };
+                requests.dedup();
+                let mut tasks: Vec<_> = requests
+                    .into_iter()
+                    .map(|request| self.handle_request(request))
+                    .collect();
                 if self.shown.export_revision != self.revision {
                     self.revision = self.shown.export_revision;
-                    return self.scan();
+                    tasks.push(self.scan());
                 }
+                return Task::batch(tasks);
             }
-            Message::Loaded(result) => {
-                self.ready = true;
-                match result {
-                    Ok(prefs) => {
-                        self.form = Form::from(&prefs);
-                        let _ = self
-                            .sender
-                            .send(Command::SetAutoGameDetection(prefs.auto_game_detection));
-                        self.prefs = prefs;
+            Message::Tick => {
+                let now = Instant::now();
+                if let Some(toast) = &mut self.toast {
+                    if toast.leaving.is_none() && toast.until.is_some_and(|until| until < now) {
+                        toast.leaving = Some(now);
                     }
-                    Err(e) => self.notice = format!("Could not load preferences: {e}"),
+                    if toast.leaving.is_some_and(|since| now - since > LEAVE) {
+                        self.toast = None;
+                    }
                 }
-                return self.scan();
+                self.studio.forget_cut(now);
+                self.bar = match self.bar {
+                    Bar::Saved(since) if now - since > Duration::from_millis(1100) => {
+                        Bar::Leaving(now, true)
+                    }
+                    Bar::Leaving(since, _) if now - since > LEAVE => Bar::Hidden,
+                    other => other,
+                };
+                let mut tasks = Vec::new();
+                if std::mem::take(&mut self.reopen) && self.window_id.is_none() {
+                    tasks.push(self.open_window());
+                }
+                if self.studio.kept_at.elapsed() > Duration::from_secs(2) {
+                    tasks.push(self.keep_project());
+                }
+                return Task::batch(tasks);
             }
+            // A window that was already replaced by a newer one.
+            Message::CloseRequested(id) if self.window_id != Some(id) => return window::close(id),
+            Message::CloseRequested(id) if self.board.lock().tray => {
+                self.window_id = None;
+                self.studio.stop();
+                return Task::batch([
+                    window::close(id),
+                    Task::perform(crate::backend::explain_hiding(), |()| {
+                        Message::HideExplained
+                    }),
+                ]);
+            }
+            Message::CloseRequested(_) => return self.quit(),
             Message::SystemTheme(mode) => self.system_dark = mode != theme::Mode::Light,
             Message::Navigate(tab) => {
-                self.tab = tab;
+                let keep = if self.tab == Tab::Studio {
+                    self.studio.stop();
+                    self.keep_project()
+                } else {
+                    Task::none()
+                };
+                self.show_tab(tab);
                 self.notice.clear();
                 self.confirm_delete = false;
+                self.selecting = false;
+                self.marked.clear();
                 #[cfg(windows)]
-                if tab == Tab::Settings {
+                if tab == Tab::Recording {
                     self.audio_devices = None;
                     self.microphone_devices = None;
                     return Task::batch([
+                        keep,
                         blocking(
                             crate::recorder::windows_audio::devices,
                             Message::AudioDevices,
@@ -654,10 +1071,11 @@ impl App {
                     ]);
                 }
                 #[cfg(unix)]
-                if tab == Tab::Settings {
+                if tab == Tab::Recording {
                     self.pulse_microphones = None;
                     self.audio_applications = None;
                     return Task::batch([
+                        keep,
                         blocking(
                             crate::recorder::microphone_sources,
                             Message::PulseMicrophones,
@@ -668,589 +1086,20 @@ impl App {
                         ),
                     ]);
                 }
-                if tab == Tab::Clips && self.ready {
-                    return self.scan();
+                if matches!(tab, Tab::Clips | Tab::Games) {
+                    return Task::batch([keep, self.scan()]);
                 }
+                return keep;
             }
-            Message::EditClip(path) if !self.acting && !self.loading => {
-                self.tab = Tab::Studio;
-                self.project = None;
-                self.studio_preview = None;
-                self.invalidate_studio_player();
-                self.studio_waveform = None;
-                self.studio_waveform_error = None;
-                self.studio_loading = true;
-                self.studio_seek_ns = 0;
-                return blocking(
-                    move || {
-                        let duration = library::duration_ns(&path)?;
-                        let project = Project::open_or_create(path.clone(), duration)?;
-                        let preview = project
-                            .timeline_to_source_ns(0)
-                            .map(|seek| library::preview_at(&path, seek))
-                            .transpose()?;
-                        let waveform = crate::studio::waveform(&project);
-                        Ok((project, preview, waveform))
-                    },
-                    Message::ProjectLoaded,
-                );
+            Message::ContinuousRecording(on) => {
+                let _ = self.sender.send(Command::SetRecording(on));
             }
-            Message::ProjectLoaded(result) => {
-                self.studio_loading = false;
-                match result {
-                    Ok((project, preview, waveform)) => {
-                        self.studio_seek_ns = 0;
-                        self.studio_selected_clip = 0;
-                        self.studio_undo.clear();
-                        self.studio_redo.clear();
-                        self.project = Some(project);
-                        self.studio_preview = preview.map(Ok);
-                        self.sync_studio_trim();
-                        match waveform {
-                            Ok(waveform) => {
-                                self.studio_waveform = waveform.map(|pixels| {
-                                    image::Handle::from_rgba(
-                                        crate::studio::WAVEFORM_WIDTH,
-                                        crate::studio::WAVEFORM_HEIGHT,
-                                        pixels,
-                                    )
-                                })
-                            }
-                            Err(error) => self.studio_waveform_error = Some(error),
-                        }
-                    }
-                    Err(error) => self.notice = format!("Could not open Studio project: {error}"),
-                }
-            }
-            Message::StudioSeek(value) => {
-                self.studio_seek_ns = (value.max(0.0) * 1_000_000_000.0) as u64;
-                self.studio_seeking = true;
-            }
-            Message::StudioSeekReleased => {
-                self.studio_seeking = false;
-                let Some(project) = &self.project else {
-                    return Task::none();
-                };
-                if let Some(player) = &self.studio_player {
-                    player.seek(std::time::Duration::from_nanos(self.studio_seek_ns));
-                    return Task::none();
-                }
-                if !project.creative.overlays.is_empty()
-                    || project.creative.background_audio.is_some()
-                {
-                    return self.render_studio_preview();
-                }
-                let path = project.media.clone();
-                let Some(seek) = project.timeline_to_source_ns(self.studio_seek_ns) else {
-                    self.studio_loading = false;
-                    self.studio_preview = None;
-                    return Task::none();
-                };
-                self.studio_generation += 1;
-                let generation = self.studio_generation;
-                self.studio_loading = true;
-                return blocking(
-                    move || library::preview_at(&path, seek),
-                    move |result| Message::StudioPreviewed(generation, result),
-                );
-            }
-            Message::StudioPreviewed(generation, result)
-                if generation == self.studio_generation =>
-            {
-                self.studio_loading = false;
-                self.studio_preview = Some(result);
-            }
-            Message::StudioPreviewRendered(generation, result) => {
-                self.studio_preview_rendering = false;
-                if generation == self.studio_player_generation {
-                    self.studio_preview_requested = false;
-                    match result {
-                        Ok(path) => {
-                            let player = crate::studio::playback::PreviewPlayer::open(path);
-                            player.seek(std::time::Duration::from_nanos(self.studio_seek_ns));
-                            player.play();
-                            self.studio_player_status = Some(player.poll());
-                            self.studio_player = Some(player);
-                        }
-                        Err(error) => {
-                            self.notice = format!("Could not prepare timeline preview: {error}")
-                        }
-                    }
-                } else {
-                    if let Ok(path) = result {
-                        let _ = std::fs::remove_file(path);
-                    }
-                    if self.studio_preview_requested && self.project.is_some() {
-                        self.studio_preview_requested = false;
-                        return self.render_studio_preview();
-                    }
-                }
-            }
-            Message::StudioPlayerToggle => {
-                if let Some(player) = &self.studio_player {
-                    if self.studio_player_status.as_ref().is_some_and(|status| {
-                        status.state == crate::studio::playback::PreviewState::Playing
-                    }) {
-                        player.pause();
-                    } else {
-                        if self.studio_player_status.as_ref().is_some_and(|status| {
-                            status.state == crate::studio::playback::PreviewState::Ended
-                        }) {
-                            player.seek(std::time::Duration::ZERO);
-                        }
-                        player.play();
-                    }
-                } else {
-                    return self.render_studio_preview();
-                }
-            }
-            Message::StudioPlayerTick => {
-                if let Some(player) = &self.studio_player {
-                    let status = player.poll();
-                    if !self.studio_seeking {
-                        let position = status
-                            .frame
-                            .as_ref()
-                            .map_or(status.position, |frame| frame.pts);
-                        self.studio_seek_ns = position.as_nanos().min(u64::MAX as u128) as u64;
-                    }
-                    self.studio_player_status = Some(status);
-                }
-            }
-            Message::StudioSelectClip(index) => {
-                if self
-                    .project
-                    .as_ref()
-                    .is_some_and(|project| index < project.clips.len())
-                {
-                    self.studio_selected_clip = index;
-                    self.sync_studio_trim();
-                }
-            }
-            Message::StudioSplit if !self.studio_saving && !self.studio_rendering => {
-                let Some(mut project) = self.project.clone() else {
-                    return Task::none();
-                };
-                match project.split(self.studio_selected_clip, self.studio_seek_ns) {
-                    Ok(index) => {
-                        if let Some(previous) = self.project.clone() {
-                            self.remember_studio_edit(previous);
-                        }
-                        self.project = Some(project);
-                        self.studio_selected_clip = index;
-                        self.sync_studio_trim();
-                        self.invalidate_studio_player();
-                        return self.update(Message::StudioSeekReleased);
-                    }
-                    Err(error) => self.notice = error,
-                }
-            }
-            Message::StudioDeleteClip if !self.studio_saving && !self.studio_rendering => {
-                let Some(mut project) = self.project.clone() else {
-                    return Task::none();
-                };
-                match project.remove(self.studio_selected_clip) {
-                    Ok(()) => {
-                        if let Some(previous) = self.project.clone() {
-                            self.remember_studio_edit(previous);
-                        }
-                        self.project = Some(project);
-                        self.studio_selected_clip = self.project.as_ref().map_or(0, |project| {
-                            self.studio_selected_clip
-                                .min(project.clips.len().saturating_sub(1))
-                        });
-                        self.sync_studio_trim();
-                        self.invalidate_studio_player();
-                        return self.update(Message::StudioSeekReleased);
-                    }
-                    Err(error) => self.notice = error,
-                }
-            }
-            Message::StudioMoveClip(offset) if !self.studio_saving && !self.studio_rendering => {
-                let Some(mut project) = self.project.clone() else {
-                    return Task::none();
-                };
-                match project.reorder(self.studio_selected_clip, offset) {
-                    Ok(index) => {
-                        if let Some(previous) = self.project.clone() {
-                            self.remember_studio_edit(previous);
-                        }
-                        self.project = Some(project);
-                        self.studio_selected_clip = index;
-                        self.invalidate_studio_player();
-                        return self.update(Message::StudioSeekReleased);
-                    }
-                    Err(error) => self.notice = error,
-                }
-            }
-            Message::StudioUndo if !self.studio_saving && !self.studio_rendering => {
-                if let (Some(current), Some(previous)) =
-                    (self.project.clone(), self.studio_undo.pop())
-                {
-                    self.studio_redo.push(current);
-                    self.project = Some(previous);
-                    self.studio_selected_clip = self.project.as_ref().map_or(0, |project| {
-                        self.studio_selected_clip
-                            .min(project.clips.len().saturating_sub(1))
-                    });
-                    self.sync_studio_trim();
-                    self.invalidate_studio_player();
-                    return self.update(Message::StudioSeekReleased);
-                }
-            }
-            Message::StudioRedo if !self.studio_saving && !self.studio_rendering => {
-                if let (Some(current), Some(next)) = (self.project.clone(), self.studio_redo.pop())
-                {
-                    self.studio_undo.push(current);
-                    self.project = Some(next);
-                    self.studio_selected_clip = self.project.as_ref().map_or(0, |project| {
-                        self.studio_selected_clip
-                            .min(project.clips.len().saturating_sub(1))
-                    });
-                    self.sync_studio_trim();
-                    self.invalidate_studio_player();
-                    return self.update(Message::StudioSeekReleased);
-                }
-            }
-            Message::StudioZoom(zoom) => self.studio_zoom = zoom.clamp(1, 4),
-            Message::StudioTrimIn(value) => self.trim_in = value,
-            Message::StudioTrimOut(value) => self.trim_out = value,
-            Message::StudioTrackVolume(stream, volume) => {
-                let changed = if let Some(track) = self.project.as_mut().and_then(|project| {
-                    project
-                        .audio_tracks
-                        .iter_mut()
-                        .find(|track| track.stream == stream)
-                }) {
-                    track.volume = volume;
-                    true
-                } else {
-                    false
-                };
-                if changed {
-                    self.invalidate_studio_player();
-                }
-            }
-            Message::StudioTrackMute(stream, muted) => {
-                let changed = if let Some(track) = self.project.as_mut().and_then(|project| {
-                    project
-                        .audio_tracks
-                        .iter_mut()
-                        .find(|track| track.stream == stream)
-                }) {
-                    track.muted = muted;
-                    true
-                } else {
-                    false
-                };
-                if changed {
-                    self.invalidate_studio_player();
-                }
-            }
-            Message::StudioMasterVolume(volume) => {
-                if let Some(project) = &mut self.project {
-                    project.master_volume = volume;
-                }
-                if self.project.is_some() {
-                    self.invalidate_studio_player();
-                }
-            }
-            Message::StudioCreativePath(path) => self.studio_creative_path = path,
-            Message::StudioCreativeText(value) => self.studio_creative_text = value,
-            Message::StudioAddImage if !self.studio_saving && !self.studio_rendering => {
-                let Some(project) = &mut self.project else {
-                    return Task::none();
-                };
-                let duration = project.timeline_duration_ns();
-                if duration == 0 {
-                    self.notice = "Add a timeline clip before adding an overlay.".into();
-                } else {
-                    project.creative.overlays.push(Overlay::Image(ImageOverlay {
-                        path: PathBuf::from(self.studio_creative_path.trim()),
-                        start_ns: 0,
-                        end_ns: duration,
-                        x: 0,
-                        y: 0,
-                        width: 3_000,
-                        opacity: 100,
-                    }));
-                    self.invalidate_studio_player();
-                }
-            }
-            Message::StudioAddText if !self.studio_saving && !self.studio_rendering => {
-                let Some(project) = &mut self.project else {
-                    return Task::none();
-                };
-                let duration = project.timeline_duration_ns();
-                if duration == 0 {
-                    self.notice = "Add a timeline clip before adding an overlay.".into();
-                } else {
-                    project.creative.overlays.push(Overlay::Text(TextOverlay {
-                        text: self.studio_creative_text.clone(),
-                        start_ns: 0,
-                        end_ns: duration,
-                        x: 500,
-                        y: 500,
-                        font_size: 40,
-                    }));
-                    self.invalidate_studio_player();
-                }
-            }
-            Message::StudioRemoveOverlay(index)
-                if !self.studio_saving && !self.studio_rendering =>
-            {
-                if let Some(project) = &mut self.project
-                    && index < project.creative.overlays.len()
-                {
-                    project.creative.overlays.remove(index);
-                    self.invalidate_studio_player();
-                }
-            }
-            Message::StudioEditOverlay(index, field, value)
-                if !self.studio_saving && !self.studio_rendering =>
-            {
-                let parsed_time = || {
-                    value
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite() && *n >= 0.0)
-                        .map(|n| (n * 1e9).round() as u64)
-                };
-                if let Some(overlay) = self
-                    .project
-                    .as_mut()
-                    .and_then(|p| p.creative.overlays.get_mut(index))
-                {
-                    match (overlay, field) {
-                        (Overlay::Image(item), CreativeField::Path) => {
-                            item.path = PathBuf::from(value)
-                        }
-                        (Overlay::Image(item), CreativeField::Start) => {
-                            if let Some(n) = parsed_time() {
-                                item.start_ns = n
-                            }
-                        }
-                        (Overlay::Image(item), CreativeField::End) => {
-                            if let Some(n) = parsed_time() {
-                                item.end_ns = n
-                            }
-                        }
-                        (Overlay::Image(item), CreativeField::X) => {
-                            if let Ok(n) = value.parse() {
-                                item.x = n
-                            }
-                        }
-                        (Overlay::Image(item), CreativeField::Y) => {
-                            if let Ok(n) = value.parse() {
-                                item.y = n
-                            }
-                        }
-                        (Overlay::Image(item), CreativeField::Width) => {
-                            if let Ok(n) = value.parse() {
-                                item.width = n
-                            }
-                        }
-                        (Overlay::Image(item), CreativeField::Opacity) => {
-                            if let Ok(n) = value.parse() {
-                                item.opacity = n
-                            }
-                        }
-                        (Overlay::Text(item), CreativeField::Text) => item.text = value,
-                        (Overlay::Text(item), CreativeField::Start) => {
-                            if let Some(n) = parsed_time() {
-                                item.start_ns = n
-                            }
-                        }
-                        (Overlay::Text(item), CreativeField::End) => {
-                            if let Some(n) = parsed_time() {
-                                item.end_ns = n
-                            }
-                        }
-                        (Overlay::Text(item), CreativeField::X) => {
-                            if let Ok(n) = value.parse() {
-                                item.x = n
-                            }
-                        }
-                        (Overlay::Text(item), CreativeField::Y) => {
-                            if let Ok(n) = value.parse() {
-                                item.y = n
-                            }
-                        }
-                        (Overlay::Text(item), CreativeField::FontSize) => {
-                            if let Ok(n) = value.parse() {
-                                item.font_size = n
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.invalidate_studio_player();
-                }
-            }
-            Message::StudioAddBackgroundAudio if !self.studio_saving && !self.studio_rendering => {
-                if let Some(project) = &mut self.project {
-                    project.creative.background_audio = Some(BackgroundAudio {
-                        path: PathBuf::from(self.studio_creative_path.trim()),
-                        position_ns: 0,
-                        source_in_ns: 0,
-                        source_out_ns: project.timeline_duration_ns(),
-                        fade_in_ns: 0,
-                        fade_out_ns: 0,
-                    });
-                    self.invalidate_studio_player();
-                }
-            }
-            Message::StudioClearBackgroundAudio
-                if !self.studio_saving && !self.studio_rendering =>
-            {
-                if let Some(project) = &mut self.project {
-                    project.creative.background_audio = None;
-                    self.invalidate_studio_player();
-                }
-            }
-            Message::StudioEditBackgroundAudio(field, value)
-                if !self.studio_saving && !self.studio_rendering =>
-            {
-                let parsed_time = || {
-                    value
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite() && *n >= 0.0)
-                        .map(|n| (n * 1e9).round() as u64)
-                };
-                if let Some(audio) = self
-                    .project
-                    .as_mut()
-                    .and_then(|p| p.creative.background_audio.as_mut())
-                {
-                    match field {
-                        CreativeAudioField::Path => audio.path = PathBuf::from(value),
-                        CreativeAudioField::Position => {
-                            if let Some(n) = parsed_time() {
-                                audio.position_ns = n
-                            }
-                        }
-                        CreativeAudioField::SourceIn => {
-                            if let Some(n) = parsed_time() {
-                                audio.source_in_ns = n
-                            }
-                        }
-                        CreativeAudioField::SourceOut => {
-                            if let Some(n) = parsed_time() {
-                                audio.source_out_ns = n
-                            }
-                        }
-                        CreativeAudioField::FadeIn => {
-                            if let Some(n) = parsed_time() {
-                                audio.fade_in_ns = n
-                            }
-                        }
-                        CreativeAudioField::FadeOut => {
-                            if let Some(n) = parsed_time() {
-                                audio.fade_out_ns = n
-                            }
-                        }
-                    }
-                    self.invalidate_studio_player();
-                }
-            }
-            Message::StudioSaveTrim if !self.studio_saving => {
-                let Some(mut project) = self.project.clone() else {
-                    return Task::none();
-                };
-                let parse_time = |value: &str| {
-                    let seconds = value
-                        .parse::<f64>()
-                        .map_err(|_| "Trim time must be seconds".to_owned())?;
-                    if !seconds.is_finite()
-                        || seconds < 0.0
-                        || seconds > project.duration_ns as f64 / 1e9
-                    {
-                        return Err("Trim times must be within the clip duration".to_owned());
-                    }
-                    Ok((seconds * 1e9).round() as u64)
-                };
-                let (start, end) = match (parse_time(&self.trim_in), parse_time(&self.trim_out)) {
-                    (Ok(start), Ok(end)) => (start, end),
-                    (Err(error), _) | (_, Err(error)) => {
-                        self.notice = error;
-                        return Task::none();
-                    }
-                };
-                if let Err(error) = project.set_trim(self.studio_selected_clip, start, end) {
-                    self.notice = error;
-                    return Task::none();
-                }
-                self.invalidate_studio_player();
-                if let Some(previous) = self.project.clone() {
-                    self.remember_studio_edit(previous);
-                }
-                self.project = Some(project.clone());
-                self.studio_saving = true;
-                return blocking(
-                    move || {
-                        project.save()?;
-                        let waveform = crate::studio::waveform(&project);
-                        Ok((project, waveform))
-                    },
-                    Message::StudioSaved,
-                );
-            }
-            Message::StudioSaved(result) => {
-                self.studio_saving = false;
-                match result {
-                    Ok((project, waveform)) => {
-                        self.project = Some(project);
-                        self.sync_studio_trim();
-                        match waveform {
-                            Ok(waveform) => {
-                                self.studio_waveform = waveform.map(|pixels| {
-                                    image::Handle::from_rgba(
-                                        crate::studio::WAVEFORM_WIDTH,
-                                        crate::studio::WAVEFORM_HEIGHT,
-                                        pixels,
-                                    )
-                                });
-                                self.studio_waveform_error = None;
-                            }
-                            Err(error) => self.studio_waveform_error = Some(error),
-                        }
-                        self.notice = "Project saved.".into();
-                        return self.update(Message::StudioSeekReleased);
-                    }
-                    Err(error) => self.notice = format!("Could not save trim: {error}"),
-                }
-            }
-            Message::StudioRender if !self.studio_rendering && !self.studio_saving => {
-                let Some(project) = self.project.clone() else {
-                    return Task::none();
-                };
-                self.studio_rendering = true;
-                self.studio_rendered = None;
-                return blocking(
-                    move || crate::studio::render_trim(&project),
-                    Message::StudioRendered,
-                );
-            }
-            Message::StudioRendered(result) => {
-                self.studio_rendering = false;
-                match result {
-                    Ok(path) => {
-                        self.notice = format!("Rendered {}", clip_name(&path));
-                        self.studio_rendered = Some(path);
-                    }
-                    Err(error) => self.notice = format!("Could not render clip: {error}"),
-                }
-            }
-            Message::StudioBack => {
-                self.tab = Tab::Clips;
-                self.studio_loading = false;
-                self.project = None;
-                self.invalidate_studio_player();
+            #[cfg(unix)]
+            Message::ForgetScreen => {
+                let _ = self.sender.send(Command::ForgetScreen);
             }
             Message::Start => {
-                let _ = self
-                    .sender
-                    .send(Command::Start(self.prefs.settings.clone()));
+                let _ = self.sender.send(Command::Start);
             }
             Message::Stop => {
                 let _ = self.sender.send(Command::Stop);
@@ -1266,32 +1115,37 @@ impl App {
                 Field::Output => self.form.output = value,
                 Field::Encoder => self.form.encoder = value,
                 Field::Shortcut => self.form.shortcut = value,
+                Field::ToggleShortcut => self.form.toggle_shortcut = value,
                 Field::AudioSource => self.form.audio_source = value,
                 Field::MicrophoneSource => self.form.microphone.source = value,
                 Field::MicrophoneVolume => self.form.microphone_volume = value,
                 Field::Prefix => self.form.prefix = value,
                 Field::ExportPresets => self.form.export_presets = value,
             },
+            Message::Behavior(v) => self.form.behavior = v,
+            Message::Advanced(open) => self.advanced = open,
+            Message::ReduceMotion(on) => {
+                self.form.reduce_motion = on;
+                motion::set_still(on);
+            }
+            Message::DiscardChanges => {
+                self.form = Form::from(&self.prefs);
+                motion::set_still(self.form.reduce_motion);
+            }
+            #[cfg(unix)]
+            Message::CopyCommand(command) => {
+                self.notice = "Command copied.".into();
+                return iced::clipboard::write(command.into());
+            }
+            #[cfg(unix)]
+            Message::ConfigureHotkeys => {
+                let _ = self.sender.send(Command::ConfigureHotkeys);
+            }
             Message::Audio(v) => self.form.audio = v,
             Message::Microphone(v) => self.form.microphone.enabled = v,
-            Message::MicrophoneMute(v) => {
-                if self.tab == Tab::Home && self.shown.state == "Recording" {
-                    let _ = self.sender.send(Command::SetMicrophoneMute(v));
-                } else {
-                    self.form.microphone.muted = v;
-                    if self.tab == Tab::Home && self.ready && !self.saving {
-                        let mut prefs = self.prefs.clone();
-                        prefs.settings.microphone.muted = v;
-                        self.saving = true;
-                        return blocking(
-                            move || {
-                                preferences::save(&prefs)?;
-                                Ok(prefs)
-                            },
-                            Message::Applied,
-                        );
-                    }
-                }
+            Message::MicrophoneMute(v) => self.form.microphone.muted = v,
+            Message::MicrophoneNow(on) => {
+                let _ = self.sender.send(Command::SetMicrophone(on));
             }
             Message::AudioTracks(v) => self.form.audio_tracks = v,
             #[cfg(windows)]
@@ -1360,17 +1214,15 @@ impl App {
             }
             Message::Mode(v) => self.form.mode = v,
             Message::Accent(v) => self.form.accent = v,
-            Message::AutoGameDetection(enabled) => self.form.auto_game_detection = enabled,
-            Message::Apply if self.ready => match self.form.preferences() {
+            Message::AutoGameDetection(enabled) if !self.saving => {
+                let mut prefs = self.prefs.clone();
+                prefs.auto_game_detection = enabled;
+                return self.save_preferences(prefs);
+            }
+            Message::Apply => match self.form.preferences() {
                 Ok(prefs) if !self.saving => {
-                    self.saving = true;
-                    return blocking(
-                        move || {
-                            preferences::save(&prefs)?;
-                            Ok(prefs)
-                        },
-                        Message::Applied,
-                    );
+                    self.applying = true;
+                    return self.save_preferences(prefs);
                 }
                 Ok(_) => {}
                 Err(e) => self.notice = e,
@@ -1380,19 +1232,33 @@ impl App {
                 match result {
                     Ok(prefs) => {
                         let changed = self.prefs.settings.output != prefs.settings.output;
-                        let _ = self
-                            .sender
-                            .send(Command::SetAutoGameDetection(prefs.auto_game_detection));
+                        self.send_preferences(&prefs);
+                        // Edits on a settings page stay when something else was saved.
+                        let edited = self.form != Form::from(&self.prefs);
+                        let auto_game_detection = prefs.auto_game_detection;
+                        let muted = prefs.settings.microphone.muted;
                         self.prefs = prefs;
-                        self.notice =
-                            "Settings saved. Recording changes apply on next start.".into();
+                        if !self.prefs.behavior.keep_loaded {
+                            self.loaded.clear();
+                        }
+                        if edited && !self.applying {
+                            self.form.auto_game_detection = auto_game_detection;
+                            self.form.microphone.muted = muted;
+                        } else {
+                            self.form = Form::from(&self.prefs);
+                        }
+                        if self.applying {
+                            self.bar = Bar::Saved(Instant::now());
+                        }
                         if changed {
+                            self.applying = false;
                             self.selected = None;
                             return self.scan();
                         }
                     }
                     Err(e) => self.notice = format!("Could not save settings: {e}"),
                 }
+                self.applying = false;
             }
             Message::Scanned(generation, result) if generation == self.generation => {
                 self.scanning = false;
@@ -1403,7 +1269,24 @@ impl App {
                 self.loading = false;
                 match result {
                     Ok(clips) => {
+                        self.previews.retain(|path, _| {
+                            let find = |clips: &[Clip]| {
+                                clips.iter().find(|clip| &clip.path == path).cloned()
+                            };
+                            find(&self.clips)
+                                .zip(find(&clips))
+                                .is_some_and(|(old, new)| old.same_file(&new))
+                        });
                         self.clips = clips;
+                        self.thumbnails
+                            .retain(|path| self.clips.iter().any(|clip| &clip.path == path));
+                        if !self
+                            .clips
+                            .iter()
+                            .any(|clip| GameFilter::of(clip) == self.game)
+                        {
+                            self.game = GameFilter::All;
+                        }
                         if self
                             .selected
                             .as_ref()
@@ -1411,6 +1294,8 @@ impl App {
                         {
                             self.selected = None;
                         }
+                        self.marked
+                            .retain(|path| self.clips.iter().any(|clip| &clip.path == path));
                         return self.preview_next();
                     }
                     Err(e) => {
@@ -1426,11 +1311,82 @@ impl App {
                 }
                 return self.preview_next();
             }
+            Message::ThumbnailShown(path) => {
+                self.thumbnails.retain(|shown| *shown != path);
+                self.thumbnails.push(path);
+                if self.thumbnails.len() > PREVIEW_LIMIT {
+                    self.previews.remove(&self.thumbnails.remove(0));
+                }
+                return self.preview_next();
+            }
+            Message::ThumbnailHidden(path) => {
+                if !self.previews.contains_key(&path) {
+                    self.thumbnails.retain(|shown| *shown != path);
+                }
+            }
+            Message::Deselect => {
+                self.selected = None;
+                self.confirm_delete = false;
+            }
+            Message::Selecting(on) => {
+                self.selecting = on;
+                self.confirm_delete = false;
+                self.marked.clear();
+                if let Some(open) = self.selected.take().filter(|_| on) {
+                    self.marked.insert(open);
+                }
+            }
+            Message::MarkAll => {
+                self.selecting = true;
+                self.selected = None;
+                self.confirm_delete = false;
+                self.marked = self
+                    .filtered_clips()
+                    .into_iter()
+                    .map(|clip| clip.path.clone())
+                    .collect();
+            }
+            Message::ClearFilters => {
+                self.search.clear();
+                self.game = GameFilter::All;
+                self.favorites_only = false;
+            }
+            Message::Game(game) => {
+                self.game = game;
+                self.visible_clips = 50;
+            }
+            Message::OpenGame(game) => {
+                self.search.clear();
+                self.favorites_only = false;
+                self.selected = None;
+                return Task::batch([
+                    self.update(Message::Game(game)),
+                    self.update(Message::Navigate(Tab::Clips)),
+                ]);
+            }
+            Message::FavoritesOnly(only) => {
+                self.favorites_only = only;
+                self.visible_clips = 50;
+            }
+            Message::CopyReport => {
+                self.notice = "Report copied to the clipboard.".into();
+                return iced::clipboard::write(self.diagnostics_report());
+            }
             Message::Select(path) => {
                 if self.loading || !self.clips.iter().any(|c| c.path == path) {
                     return Task::none();
                 }
-                self.tab = Tab::Clips;
+                if self.tab == Tab::Clips && (self.selecting || self.modifiers.command()) {
+                    if !self.selecting {
+                        let _ = self.update(Message::Selecting(true));
+                    }
+                    self.confirm_delete = false;
+                    if !self.marked.remove(&path) {
+                        self.marked.insert(path);
+                    }
+                    return Task::none();
+                }
+                self.show_tab(Tab::Clips);
                 self.rename = path
                     .file_stem()
                     .unwrap_or_default()
@@ -1442,9 +1398,8 @@ impl App {
                     .find(|clip| clip.path == path)
                     .and_then(|clip| clip.category.clone())
                     .unwrap_or_default();
-                self.selected = Some(path.clone());
+                self.selected = Some(path);
                 self.confirm_delete = false;
-                return self.preview_next();
             }
             Message::Search(s) => {
                 self.search = s;
@@ -1465,6 +1420,25 @@ impl App {
                         Message::ActionDone,
                     );
                 }
+            }
+            Message::Favorite(favorite) if !self.acting && !self.loading => {
+                return self
+                    .change_clips(move |dir, clip| library::set_favorite(dir, clip, favorite));
+            }
+            Message::FavoriteClip(path, favorite) if !self.acting && !self.loading => {
+                if let Some(clip) = self.clips.iter().find(|clip| clip.path == path).cloned() {
+                    self.acting = true;
+                    let dir = self.prefs.settings.output.clone();
+                    return blocking(
+                        move || library::set_favorite(&dir, &clip, favorite),
+                        Message::ActionDone,
+                    );
+                }
+            }
+            Message::ShowAll => {
+                self.game = GameFilter::All;
+                self.favorites_only = false;
+                self.visible_clips = 50;
             }
             Message::Sort(s) => {
                 self.sort = s;
@@ -1492,17 +1466,9 @@ impl App {
             Message::ConfirmDelete if !self.acting && !self.loading => self.confirm_delete = true,
             Message::CancelDelete => self.confirm_delete = false,
             Message::Delete if self.confirm_delete && !self.acting && !self.loading => {
-                if let Some(clip) = self
-                    .clips
-                    .iter()
-                    .find(|c| Some(&c.path) == self.selected.as_ref())
-                    .cloned()
-                {
-                    self.acting = true;
-                    self.confirm_delete = false;
-                    let dir = self.prefs.settings.output.clone();
-                    return blocking(move || library::delete(&dir, &clip), Message::ActionDone);
-                }
+                self.notice.clear();
+                return self
+                    .change_clips(|dir, clip| library::trash(dir, clip, crate::platform::trash));
             }
             Message::ExportTarget(value) => self.export_target = value,
             Message::ExportEncoder(mode) => self.export_encoder = mode,
@@ -1573,18 +1539,53 @@ impl App {
                 }
                 return self.scan();
             }
-            _ => {}
+            message => return self.update_studio(message),
         }
         Task::none()
     }
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
-            iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::Tick),
+            Subscription::run_with(
+                Updates {
+                    board: self.board.clone(),
+                    counters: self.tab == Tab::Diagnostics,
+                },
+                updates,
+            ),
             iced::system::theme_changes().map(Message::SystemTheme),
             keyboard::listen().map(Message::Key),
+            window::close_requests().map(Message::CloseRequested),
+            iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Window(
+                    window::Event::Opened { size, .. } | window::Event::Resized(size),
+                ) => Some(Message::Resized(size)),
+                iced::Event::Window(window::Event::FileHovered(path)) => {
+                    Some(Message::FilesOver(vec![path], None))
+                }
+                iced::Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FilesLeft),
+                iced::Event::Window(window::Event::FileDropped(path)) => {
+                    Some(Message::FilesDropped(vec![path], None))
+                }
+                iced::Event::Window(window::Event::Focused) => Some(Message::Focused(true)),
+                iced::Event::Window(window::Event::Unfocused) => Some(Message::Focused(false)),
+                _ => None,
+            }),
         ];
-        if self.studio_player.is_some() {
+        // Only while something waits for time to pass; an idle window draws nothing.
+        if self.reopen
+            || matches!(self.bar, Bar::Saved(_) | Bar::Leaving(..))
+            || self
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.until.is_some() || toast.leaving.is_some())
+            || self.compression.is_some()
+            || self.studio.waiting()
+        {
+            let tick = iced::time::every(Duration::from_millis(250));
+            subscriptions.push(tick.map(|_| Message::Tick));
+        }
+        if self.studio.player.is_some() {
             subscriptions.push(
                 iced::time::every(std::time::Duration::from_millis(33))
                     .map(|_| Message::StudioPlayerTick),
@@ -1593,1429 +1594,374 @@ impl App {
         Subscription::batch(subscriptions)
     }
 
-    fn view(&self) -> Element<'_, Message> {
-        responsive(move |size| {
-            let body = match self.tab {
-                Tab::Home => self.home(size.width),
-                Tab::Clips => self.clips_view(size.width),
-                Tab::Settings if !self.ready => text("Loading settings…").into(),
-                Tab::Settings => self.settings_view(size.width),
-                Tab::Studio => self.studio_view(size.width),
-            };
-            let nav = row![
-                self.nav_button("Home", Tab::Home),
-                self.nav_button("Clips", Tab::Clips),
-                self.nav_button("Settings", Tab::Settings),
-            ]
-            .spacing(6);
-            column![
-                scrollable(container(body).max_width(1080).center_x(Length::Fill))
-                    .height(Length::Fill),
-                container(container(nav).padding(5).style(surface))
-                    .center_x(Length::Fill)
-                    .padding(12),
-            ]
-            .height(Length::Fill)
-            .into()
-        })
-        .into()
+    /// Width of a page inside its margins.
+    fn content_width(&self) -> f32 {
+        let sidebar = if self.narrow() { RAIL } else { SIDEBAR };
+        (self.window.width - sidebar - FRAME - 2.0 * self.margin()).min(1500.0)
     }
 
-    fn nav_button(&self, label: &'static str, tab: Tab) -> Element<'_, Message> {
-        let b = button(text(label).size(15))
-            .padding([10, 19])
-            .style(if self.tab == tab { primary } else { quiet })
-            .on_press(Message::Navigate(tab));
-        b.into()
+    /// Studio also gets the space that names in the sidebar would take.
+    fn narrow(&self) -> bool {
+        self.window.width < 900.0 || self.tab == Tab::Studio
     }
 
-    fn home(&self, width: f32) -> Element<'_, Message> {
-        let ready = self.shown.available_seconds > 0.0;
-        let running = self.shown.state == "Recording";
-        let stopped = self.shown.state == "Stopped";
-        let failed = self.shown.state == "Recording failed";
-        let duration = self.shown.target_seconds;
-        let status = column![
-            text("Replay buffer").size(14),
-            text(if running && ready {
-                "Ready to save"
-            } else {
-                &self.shown.state
-            })
-            .size(34),
-            text(if duration > 0 {
-                format!(
-                    "{:.1}s / {}s available",
-                    self.shown.available_seconds, duration
-                )
-            } else {
-                "Start a buffer to capture your desktop.".into()
-            })
-            .size(16),
-            iced::widget::progress_bar(
-                0.0..=f32::from(duration.max(1) as u16),
-                self.shown.available_seconds as f32
-            )
-            .girth(7),
-            row![
-                button(if self.shown.exporting {
-                    "Saving…"
-                } else {
-                    "Save clip"
-                })
-                .padding([9, 14])
-                .style(if ready { primary } else { quiet })
-                .on_press_maybe((ready && !self.shown.exporting).then_some(Message::Save)),
-                if stopped {
-                    button("Start buffer")
-                        .padding([9, 14])
-                        .style(if ready { quiet } else { primary })
-                        .on_press_maybe(self.ready.then_some(Message::Start))
-                } else {
-                    button(if failed {
-                        "Discard buffer"
-                    } else {
-                        "Stop buffer"
-                    })
-                    .padding([9, 14])
-                    .style(quiet)
-                    .on_press(Message::Stop)
-                },
-            ]
-            .spacing(8),
-            if stopped {
-                checkbox(self.prefs.settings.microphone.muted)
-                    .label("Mute microphone on next start")
-                    .on_toggle(Message::MicrophoneMute)
-            } else if self.prefs.settings.microphone.enabled {
-                match self.shown.microphone_mute {
-                    MicrophoneMuteStatus::Confirmed(muted) => checkbox(muted)
-                        .label("Mute microphone")
-                        .on_toggle(Message::MicrophoneMute),
-                    MicrophoneMuteStatus::Pending(muted) => checkbox(false).label(if muted {
-                        "Mute microphone · applying mute…"
-                    } else {
-                        "Mute microphone · applying unmute…"
-                    }),
-                    MicrophoneMuteStatus::Unavailable => {
-                        checkbox(false).label("Microphone mute unavailable")
-                    }
-                }
-            } else {
-                checkbox(false).label("Microphone disabled · enable it in Settings")
-            },
-        ]
-        .spacing(12);
-        let details = card(
-            column![
-                text("Capture details").size(20),
-                text(format!(
-                    "Encoder  ·  {}",
-                    if self.shown.encoder.is_empty() {
-                        "—"
-                    } else {
-                        &self.shown.encoder
-                    }
-                )),
-                text(format!(
-                    "Audio  ·  {}",
-                    if self.shown.audio.is_empty() {
-                        "—"
-                    } else {
-                        &self.shown.audio
-                    }
-                )),
-                text(format!(
-                    "Save shortcut  ·  {}",
-                    if cfg!(windows) && self.shown.shortcut_hint.is_empty() {
-                        "Ctrl+S in Lith"
-                    } else if self.shown.shortcut_hint.is_empty() {
-                        "Unbound"
-                    } else {
-                        &self.shown.shortcut_hint
-                    }
-                )),
-                text(format!(
-                    "Buffer storage  ·  {:.1} MiB",
-                    self.shown.buffer_bytes as f64 / 1048576.0
-                )),
-            ]
-            .spacing(7),
+    fn margin(&self) -> f32 {
+        if self.tab == Tab::Studio {
+            18.0
+        } else if self.window.width < 900.0 {
+            20.0
+        } else {
+            30.0
+        }
+    }
+
+    /// Whether settings fit beside their explanations.
+    fn wide(&self) -> bool {
+        self.content_width() >= 620.0
+    }
+
+    fn view(&self, _window: window::Id) -> Element<'_, Message> {
+        let page = match self.tab {
+            Tab::Overview => self.overview(),
+            Tab::Clips => self.clips_view(),
+            Tab::Games => self.games_view(),
+            Tab::Recording => self.recording_view(),
+            Tab::Settings => self.settings_view(),
+            Tab::Diagnostics => self.diagnostics_view(),
+            Tab::Studio => self.studio_view(),
+        };
+        // Forms are easier to read when a control stays near its explanation.
+        let form = matches!(self.tab, Tab::Recording | Tab::Settings | Tab::Diagnostics);
+        let width = if form {
+            self.content_width().min(860.0)
+        } else {
+            self.content_width()
+        };
+        let (top, bottom) = match self.tab {
+            Tab::Studio => (18.0, 18.0),
+            // The library scrolls under the sheet's lower edge.
+            Tab::Clips => (24.0, 0.0),
+            // Room to scroll the last setting out from under a bar.
+            _ => (24.0, if form { 88.0 } else { 28.0 }),
+        };
+        let page = slide(page, iced::Vector::new(0.0, 22.0), self.pages, true);
+        let page = container(page).width(width + 2.0 * self.margin()).padding(
+            iced::Padding::from([0.0, self.margin()])
+                .top(top)
+                .bottom(bottom),
         );
-        let recent: Element<'_, Message> = if self.loading {
-            column![text("Loading recent clips…")].into()
-        } else if self.clips.is_empty() {
-            column![
-                text("No saved clips yet."),
-                button("Browse clips")
-                    .style(button::secondary)
-                    .on_press(Message::Navigate(Tab::Clips))
-            ]
-            .spacing(8)
-            .into()
+        // The library keeps its toolbar in place and scrolls its own panes.
+        let page: Element<'_, Message> = if self.tab == Tab::Clips {
+            page.height(Length::Fill).into()
         } else {
-            let tiles: Vec<Element<'_, Message>> = self
-                .clips
-                .iter()
-                .take(3)
-                .map(|clip| {
-                    let mut tile = column![].spacing(6);
-                    if let Some(Ok(preview)) = self.previews.get(&clip.path) {
-                        tile = tile.push(image(preview.image.clone()).width(160).height(90));
-                    } else {
-                        tile = tile.push(
-                            container(text("Preview unavailable").size(12))
-                                .width(160)
-                                .height(90)
-                                .center_x(160)
-                                .center_y(90)
-                                .style(container::rounded_box),
-                        );
-                    }
-                    tile.push(
-                        button(text(clip_name(&clip.path)).size(14))
-                            .style(button::text)
-                            .on_press(Message::Select(clip.path.clone())),
-                    )
-                    .into()
-                })
-                .collect();
-            if width < 600.0 {
-                column(tiles).spacing(10).into()
-            } else {
-                row(tiles).spacing(12).into()
-            }
-        };
-        let replay: Element<'_, Message> = if width >= 760.0 {
-            row![
-                container(card(status)).width(Length::FillPortion(2)),
-                container(details).width(Length::FillPortion(1))
-            ]
-            .spacing(14)
-            .into()
-        } else {
-            column![card(status), details].spacing(12).into()
-        };
-        column![
-            heading("Lith", "Instant replay"),
-            replay,
-            self.feedback(),
-            if let Some(path) = &self.shown.last_export {
-                row![
-                    text(format!("Last saved · {}", clip_name(path))).size(14),
-                    button("Open")
-                        .style(quiet)
-                        .on_press(Message::Open(path.clone())),
-                ]
-                .spacing(8)
-                .align_y(iced::Alignment::Center)
-            } else {
-                row![]
-            },
-            text("Recent clips").size(22),
-            recent,
-        ]
-        .spacing(16)
-        .padding(20)
-        .width(Length::Fill)
-        .into()
-    }
-
-    fn filtered_clips(&self) -> Vec<&Clip> {
-        let query = self.search.to_lowercase();
-        let mut clips: Vec<_> = self
-            .clips
-            .iter()
-            .filter(|clip| {
-                clip_name(&clip.path).to_lowercase().contains(&query)
-                    || clip
-                        .category
-                        .as_deref()
-                        .is_some_and(|category| category.to_lowercase().contains(&query))
-            })
-            .collect();
-        match self.sort.as_str() {
-            "Name" => clips.sort_by_key(|c| clip_name(&c.path).to_lowercase()),
-            "Largest" => clips.sort_by_key(|c| std::cmp::Reverse(c.size)),
-            _ => {}
-        }
-        clips
-    }
-
-    fn adjacent_clip(&self, forward: bool) -> Option<PathBuf> {
-        let clips = self.filtered_clips();
-        let next = match clips
-            .iter()
-            .position(|clip| self.selected.as_ref() == Some(&clip.path))
-        {
-            Some(index) if forward => index.saturating_add(1).min(clips.len().saturating_sub(1)),
-            Some(index) => index.saturating_sub(1),
-            None => 0,
-        };
-        clips.get(next).map(|clip| clip.path.clone())
-    }
-
-    fn clips_view(&self, width: f32) -> Element<'_, Message> {
-        let clips = self.filtered_clips();
-        let mut list = column![].spacing(6);
-        for clip in clips.iter().take(self.visible_clips) {
-            let selected = self.selected.as_ref() == Some(&clip.path);
-            let thumbnail: Element<'_, Message> = match self.previews.get(&clip.path) {
-                Some(Ok(preview)) => image(preview.image.clone()).width(72).height(41).into(),
-                _ => container(text("Video").size(11))
-                    .center_x(72)
-                    .center_y(41)
-                    .style(surface)
-                    .into(),
-            };
-            list = list.push(
-                button(
-                    row![
-                        thumbnail,
-                        column![
-                            text(clip_name(&clip.path)).size(15),
-                            text(format!(
-                                "{:.1} MiB · {}{}",
-                                clip.size as f64 / 1048576.0,
-                                clip_date(clip),
-                                clip.category
-                                    .as_ref()
-                                    .map_or_else(String::new, |category| format!(" · {category}"))
-                            ))
-                            .size(12)
-                        ]
-                        .spacing(3)
-                        .width(Length::Fill),
-                    ]
-                    .spacing(12)
-                    .align_y(iced::Alignment::Center),
-                )
+            style::scroll(page)
+                .id("page")
                 .width(Length::Fill)
-                .padding(10)
-                .style(if selected { primary } else { quiet })
-                .on_press(Message::Select(clip.path.clone())),
-            );
-        }
-        if clips.len() > self.visible_clips {
-            list = list.push(
-                button("Show more clips")
-                    .style(quiet)
-                    .on_press(Message::MoreClips),
-            );
-        }
-        let detail = if let Some(path) = &self.selected {
-            let mut pane = column![text(clip_name(path)).size(21)].spacing(10);
-            if let Some(clip) = self.clips.iter().find(|c| &c.path == path) {
-                pane = pane.push(text(clip_date(clip)).size(13));
-                pane = pane.push(
-                    text(format!(
-                        "Category · {}",
-                        clip.category.as_deref().unwrap_or("Unassigned")
-                    ))
-                    .size(14),
-                );
-            }
-            match self.previews.get(path) {
-                Some(Ok(preview)) => {
-                    pane = pane
-                        .push(image(preview.image.clone()).width(320).height(180))
-                        .push(text(&preview.info).size(14));
-                }
-                Some(Err(e)) => pane = pane.push(text(format!("Preview unavailable: {e}"))),
-                None => pane = pane.push(text("Loading preview…")),
-            }
-            pane = pane.push(
-                row![
-                    button("Open").on_press(Message::Open(path.clone())),
-                    button("Edit clip")
-                        .style(button::secondary)
-                        .on_press(Message::EditClip(path.clone())),
-                    button("Folder")
-                        .style(button::secondary)
-                        .on_press(Message::Open(self.prefs.settings.output.clone())),
-                ]
-                .spacing(8),
-            );
-            pane = pane
-                .push(text("Smart Export").size(17))
-                .push(
-                    pick_list(
-                        self.prefs
-                            .export_presets
-                            .iter()
-                            .map(|size| format!("{size} MB"))
-                            .collect::<Vec<_>>(),
-                        None::<String>,
-                        |value| Message::ExportTarget(value.trim_end_matches(" MB").to_owned()),
-                    )
-                    .placeholder("Size presets"),
-                )
-                .push(text("Export encoder").size(14))
-                .push(pick_list(
-                    ["Auto", "Hardware", "Software"],
-                    Some(self.export_encoder),
-                    Message::ExportEncoder,
-                ))
-                .push(text("Maximum file size (MB)").size(14))
-                .push(text_input("Target MB", &self.export_target).on_input(Message::ExportTarget))
-                .push(
-                    button("Export compressed copy")
-                        .style(button::secondary)
-                        .on_press_maybe(
-                            (!self.acting && !self.loading && !self.confirm_delete)
-                                .then_some(Message::Compress),
-                        ),
-                );
-            pane = pane
-                .push(text("Rename clip").size(14))
-                .push(
-                    text_input("Clip name", &self.rename)
-                        .on_input(Message::RenameText)
-                        .on_submit_maybe(
-                            (!self.confirm_delete
-                                && !self.acting
-                                && !self.loading
-                                && library::valid_name(&self.rename))
-                            .then_some(Message::Rename),
-                        ),
-                )
-                .push(
-                    button("Rename").style(button::secondary).on_press_maybe(
-                        (!self.acting && !self.loading && library::valid_name(&self.rename))
-                            .then_some(Message::Rename),
-                    ),
-                );
-            pane = pane
-                .push(text("Manual category").size(14))
-                .push(
-                    text_input("Category (1–64 visible characters)", &self.category)
-                        .on_input(Message::CategoryText)
-                        .on_submit_maybe(
-                            (!self.acting && !self.loading && !self.category.trim().is_empty())
-                                .then_some(Message::SetCategory(Some(self.category.clone()))),
-                        ),
-                )
-                .push(
-                    row![
-                        button("Set category")
-                            .style(button::secondary)
-                            .on_press_maybe(
-                                (!self.acting && !self.loading && !self.category.trim().is_empty())
-                                    .then_some(Message::SetCategory(Some(self.category.clone()))),
-                            ),
-                        button("Clear manual override")
-                            .style(button::secondary)
-                            .on_press_maybe(
-                                (!self.acting && !self.loading)
-                                    .then_some(Message::SetCategory(None)),
-                            ),
-                    ]
-                    .spacing(8),
-                );
-            if self.confirm_delete {
-                pane = pane.push(text("Permanently delete this clip?")).push(
-                    row![
-                        button("Delete permanently")
-                            .style(button::danger)
-                            .on_press(Message::Delete),
-                        button("Cancel")
-                            .style(button::secondary)
-                            .on_press(Message::CancelDelete)
-                    ]
-                    .spacing(8),
-                );
-            } else {
-                pane = pane.push(button("Delete clip").style(button::danger).on_press_maybe(
-                    (!self.acting && !self.loading).then_some(Message::ConfirmDelete),
+                .height(Length::Fill)
+                .into()
+        };
+        let sheet = container(stack![page, self.messages()])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true)
+            .style(style::sheet);
+        container(row![self.sidebar(), sheet])
+            .padding(iced::Padding::new(FRAME).left(0.0))
+            .style(style::recessed)
+            .into()
+    }
+
+    /// Bars that float over the bottom of the page.
+    fn messages(&self) -> Element<'_, Message> {
+        let mut bars = column![].spacing(style::NEAR).max_width(660);
+        // Behind the sheet's lower edge.
+        let below = iced::Vector::new(0.0, 96.0);
+        if let Some(toast) = &self.toast {
+            let lasting = toast.until.is_none();
+            let mut bar = row![].spacing(12).align_y(Alignment::Center);
+            if lasting {
+                bar = bar.push(style::icon(
+                    style::WARNING,
+                    style::ICON,
+                    style::panel_warning,
                 ));
             }
-            card(pane)
-        } else {
-            card(
-                column![
-                    text("Clip details").size(20),
-                    text("Select a clip to inspect it.")
-                ]
-                .spacing(8),
-            )
-        };
-        let library = if self.loading {
-            column![text("Loading clips…")].into()
-        } else if self.clips.is_empty() {
-            card(
-                column![
-                    text("No clips found"),
-                    text("Saved MP4 clips appear in your output folder.")
-                ]
-                .spacing(6),
-            )
-        } else if clips.is_empty() {
-            card(column![text("No matching clips.")].spacing(6))
-        } else {
-            list.into()
-        };
-        let panes: Element<'_, Message> = if width >= 800.0 {
-            row![
-                container(library).width(Length::FillPortion(3)),
-                container(detail).width(Length::FillPortion(2))
-            ]
-            .spacing(16)
-            .into()
-        } else if self.selected.is_some() {
-            column![detail, library].spacing(12).into()
-        } else {
-            library
-        };
-        column![
-            heading("Clips", "Local recording library"),
-            row![
-                text_input("Search clips", &self.search)
-                    .id("clip-search")
-                    .on_input(Message::Search)
-                    .width(Length::Fill),
-                pick_list(
-                    ["Newest", "Name", "Largest"],
-                    Some(self.sort.as_str()),
-                    |s| Message::Sort(s.into())
+            let bar = container(
+                bar.push(
+                    text(toast.text.as_str())
+                        .size(style::SMALL)
+                        .font(style::MEDIUM)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                )
+                .push(
+                    controls::button(
+                        container(style::icon(style::CLOSE, 18.0, style::on_container))
+                            .center(Length::Fill),
+                    )
+                    .padding(0)
+                    .width(34)
+                    .height(34)
+                    .style(style::on_hero)
+                    .on_press(Message::Dismiss),
                 ),
-                button("Folder")
-                    .style(button::secondary)
-                    .on_press(Message::Open(self.prefs.settings.output.clone())),
-            ]
-            .spacing(8),
-            panes,
-            self.feedback(),
+            )
+            .padding(iced::Padding::from([5, 6]).left(20))
+            .style(style::floating);
+            let shown = toast.leaving.is_none();
+            bars = bars.push(slide(bar, below, toast.number, shown));
+        }
+        if self.bar != Bar::Hidden {
+            let shown = !matches!(self.bar, Bar::Leaving(..));
+            bars = bars.push(slide(self.unsaved_bar(), below, 0, shown));
+        }
+        container(bars.align_x(Alignment::Center))
+            .padding(iced::Padding::from([0.0, self.margin()]).bottom(20))
+            .align_bottom(Length::Fill)
+            .center_x(Length::Fill)
+            .into()
+    }
+
+    fn sidebar(&self) -> Element<'_, Message> {
+        let narrow = self.narrow();
+        let mark = container(style::icon(style::LOGO, 24.0, style::on_container))
+            .center(NAV_ITEM)
+            .style(|theme| style::filled_shape(style::container_color(theme), 16.0));
+        let mut logo = row![mark].spacing(12).align_y(Alignment::Center);
+        if !narrow {
+            logo = logo.push(text("lith").size(27).font(style::STRONG));
+        }
+        let items = column![
+            self.nav_item("Overview", style::OVERVIEW, Tab::Overview, "1"),
+            self.nav_item("Clips", style::CLIPS, Tab::Clips, "2"),
+            self.nav_item("Games", style::GAMES, Tab::Games, "3"),
+            space().height(NAV_ITEM / 2.0),
+            self.nav_item("Recording", style::RECORDING, Tab::Recording, "4"),
+            self.nav_item("Settings", style::SETTINGS, Tab::Settings, "5"),
+            self.nav_item("Diagnostics", style::DIAGNOSTICS, Tab::Diagnostics, "6"),
         ]
-        .spacing(16)
-        .padding(20)
-        .width(Length::Fill)
+        .spacing(NAV_GAP);
+        let width = if narrow { RAIL } else { SIDEBAR } - 30.0;
+        let pill = iced::widget::Canvas::new(motion::Marker {
+            at: nav_top(self.tab),
+            size: Size::new(width, NAV_ITEM),
+            vertical: true,
+            color: style::container_color,
+        })
+        .width(width);
+        container(column![
+            container(logo).padding(iced::Padding::ZERO.bottom(26)),
+            // A stack is as large as its first layer.
+            stack![pill.height(nav_top(Tab::Diagnostics) + NAV_ITEM), items],
+            space().height(Length::Fill),
+            self.recorder_card(),
+        ])
+        .width(if narrow { RAIL } else { SIDEBAR })
+        .height(Length::Fill)
+        .padding(iced::Padding::from([12, 15]).bottom(4))
         .into()
     }
 
-    fn studio_view(&self, width: f32) -> Element<'_, Message> {
-        let Some(project) = &self.project else {
-            return column![
-                heading("Lith Studio", "Preparing clip project"),
-                text(if self.studio_loading {
-                    "Loading media and project…"
-                } else {
-                    "Select a clip from the library to begin."
-                }),
-                button("Back to clips").on_press(Message::StudioBack),
-                self.feedback(),
-            ]
-            .spacing(14)
-            .padding(20)
-            .into();
-        };
-        let duration = project.timeline_duration_ns() as f64 / 1_000_000_000.0;
-        let current = self.studio_seek_ns as f64 / 1_000_000_000.0;
-        let selected = project.clips.get(self.studio_selected_clip);
-        let selected_active = selected.is_some_and(|clip| {
-            let end = clip.position_ns + clip.source_out_ns - clip.source_in_ns;
-            self.studio_seek_ns > clip.position_ns && self.studio_seek_ns < end
-        });
-        let player_frame = self
-            .studio_player_status
-            .as_ref()
-            .and_then(|status| status.frame.as_ref());
-        let preview: Element<'_, Message> = if let Some(frame) = player_frame {
-            image(image::Handle::from_rgba(
-                frame.width,
-                frame.height,
-                frame.rgba.clone(),
-            ))
-            .width(Length::Fill)
-            .height(Length::Shrink)
-            .into()
-        } else {
-            match &self.studio_preview {
-                Some(Ok(preview)) => image(preview.image.clone())
-                    .width(Length::Fill)
-                    .height(Length::Shrink)
-                    .into(),
-                Some(Err(error)) => text(format!("Preview unavailable: {error}")).into(),
-                None if self.studio_preview_rendering => text("Preparing timeline preview…").into(),
-                None if self.studio_loading => text("Loading preview…").into(),
-                None if project.timeline_to_source_ns(self.studio_seek_ns).is_none() => {
-                    text("Playhead is in a timeline gap.").into()
-                }
-                None => text("Preview unavailable.").into(),
-            }
-        };
-        let rendered: Element<'_, Message> = if let Some(path) = &self.studio_rendered {
-            button("Open rendered clip")
-                .style(button::secondary)
-                .on_press(Message::Open(path.clone()))
-                .into()
-        } else {
-            text("Render output appears beside the source clip")
-                .size(13)
-                .into()
-        };
-        let waveform: Element<'_, Message> = self.studio_waveform.as_ref().map_or_else(
-            || {
-                text(
-                    self.studio_waveform_error
-                        .as_deref()
-                        .unwrap_or("No audio waveform available"),
-                )
-                .size(13)
-                .into()
+    /// The recorder on every page: its state, and the one thing to do about it.
+    fn recorder_card(&self) -> Element<'_, Message> {
+        use overview::Engine;
+        let shown = &self.shown;
+        let engine = self.engine();
+        let ready = shown.available_seconds > 0.0;
+        let (name, detail) = match engine {
+            Engine::Stopped if ready => ("Replay is off", "You can still save".into()),
+            Engine::Stopped => ("Replay is off", "Nothing is kept".into()),
+            Engine::Starting => ("Turning on", "One moment".into()),
+            Engine::Failed => ("Stopped", "See Overview".into()),
+            Engine::Recording => match shown.recording_seconds {
+                Some(seconds) => ("Recording", style::clock(seconds as f64)),
+                None if ready => ("Replay is on", "Ready to save".into()),
+                None => ("Replay is on", "Just started".into()),
             },
-            |handle| {
-                image(handle.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fixed(crate::studio::WAVEFORM_HEIGHT as f32))
-                    .into()
-            },
-        );
-        let tracks =
-            column(project.audio_tracks.iter().map(|track| {
-                row![
-                    checkbox(track.muted)
-                        .label(format!("Mute {}", track.title))
-                        .on_toggle_maybe((!self.studio_saving).then_some(move |muted| {
-                            Message::StudioTrackMute(track.stream, muted)
-                        })),
-                    if self.studio_saving {
-                        Element::from(text(format!("{}%", track.volume)))
+        };
+        let (icon, hint, message) = match engine {
+            Engine::Stopped => (style::POWER, "Turn on instant replay", Some(Message::Start)),
+            _ => (
+                style::SAVE,
+                "Save replay",
+                (ready && !shown.exporting).then_some(Message::Save),
+            ),
+        };
+        let enabled = message.is_some();
+        let action = style::tip(
+            controls::button(
+                container(style::icon(
+                    icon,
+                    style::ICON,
+                    if enabled {
+                        style::on_accent
                     } else {
-                        slider(0..=200, track.volume, move |volume| {
-                            Message::StudioTrackVolume(track.stream, volume)
-                        })
-                        .into()
+                        style::disabled
                     },
-                    text(format!("{}%", track.volume)).size(13),
+                ))
+                .center(Length::Fill),
+            )
+            .padding(0)
+            .width(38)
+            .height(38)
+            .style(if enabled {
+                style::primary
+            } else {
+                style::secondary
+            })
+            .on_press_maybe(message),
+            hint,
+            iced::widget::tooltip::Position::Right,
+        );
+        let raised = |theme: &iced::Theme| style::filled_shape(theme.palette().background, 24.0);
+        if self.narrow() {
+            return container(
+                column![style::dot(self.engine_color()), action]
+                    .spacing(10)
+                    .align_x(Alignment::Center),
+            )
+            .padding(iced::Padding::from([4, 4]).top(12))
+            .style(raised)
+            .into();
+        }
+        let words = controls::button(
+            column![
+                row![
+                    style::dot(self.engine_color()),
+                    text(name)
+                        .size(style::SMALL)
+                        .font(style::MEDIUM)
+                        .wrapping(text::Wrapping::None)
                 ]
                 .spacing(8)
-                .into()
-            }))
-            .spacing(6);
-        let editable = !self.studio_saving && !self.studio_rendering;
-        let seconds = |value: u64| format!("{:.3}", value as f64 / 1e9);
-        let overlays = column(project.creative.overlays.iter().enumerate().map(
-            |(index, overlay)| {
-                let timing = match overlay {
-                    Overlay::Image(item) => (item.start_ns, item.end_ns, item.x, item.y),
-                    Overlay::Text(item) => (item.start_ns, item.end_ns, item.x, item.y),
-                };
-                let mut fields = column![
-                    text(match overlay {
-                        Overlay::Image(_) => format!("Image overlay {}", index + 1),
-                        Overlay::Text(_) => format!("Text overlay {}", index + 1),
-                    })
-                    .size(14)
-                ];
-                if let Overlay::Image(item) = overlay {
-                    fields = fields.push(
-                        text_input("Image file path", &item.path.to_string_lossy()).on_input_maybe(
-                            editable.then_some(move |v| {
-                                Message::StudioEditOverlay(index, CreativeField::Path, v)
-                            }),
-                        ),
-                    );
-                    fields = fields.push(
-                        row![
-                            text_input("Width (1..10000)", &item.width.to_string()).on_input_maybe(
-                                editable.then_some(move |v| {
-                                    Message::StudioEditOverlay(index, CreativeField::Width, v)
-                                })
-                            ),
-                            text_input("Opacity (0..100)", &item.opacity.to_string())
-                                .on_input_maybe(editable.then_some(move |v| {
-                                    Message::StudioEditOverlay(index, CreativeField::Opacity, v)
-                                })),
-                        ]
-                        .spacing(6),
-                    );
-                } else if let Overlay::Text(item) = overlay {
-                    fields = fields.push(text_input("Overlay text", &item.text).on_input_maybe(
-                        editable.then_some(move |v| {
-                            Message::StudioEditOverlay(index, CreativeField::Text, v)
-                        }),
-                    ));
-                    fields = fields.push(
-                        text_input("Font size (1..512)", &item.font_size.to_string())
-                            .on_input_maybe(editable.then_some(move |v| {
-                                Message::StudioEditOverlay(index, CreativeField::FontSize, v)
-                            })),
-                    );
-                }
-                fields = fields.push(
-                    row![
-                        text_input("Start (seconds)", &seconds(timing.0)).on_input_maybe(
-                            editable.then_some(move |v| Message::StudioEditOverlay(
-                                index,
-                                CreativeField::Start,
-                                v
-                            ))
-                        ),
-                        text_input("End (seconds)", &seconds(timing.1)).on_input_maybe(
-                            editable.then_some(move |v| Message::StudioEditOverlay(
-                                index,
-                                CreativeField::End,
-                                v
-                            ))
-                        ),
-                        text_input("X (0..10000)", &timing.2.to_string()).on_input_maybe(
-                            editable.then_some(move |v| Message::StudioEditOverlay(
-                                index,
-                                CreativeField::X,
-                                v
-                            ))
-                        ),
-                        text_input("Y (0..10000)", &timing.3.to_string()).on_input_maybe(
-                            editable.then_some(move |v| Message::StudioEditOverlay(
-                                index,
-                                CreativeField::Y,
-                                v
-                            ))
-                        ),
-                        button("Remove").on_press_maybe(
-                            editable.then_some(Message::StudioRemoveOverlay(index))
-                        ),
-                    ]
-                    .spacing(6),
-                );
-                container(fields).padding(8).into()
-            },
-        ))
-        .spacing(6);
-        let background_audio: Element<'_, Message> =
-            if let Some(audio) = &project.creative.background_audio {
-                column![
-                    text_input("Background audio file path", &audio.path.to_string_lossy())
-                        .on_input_maybe(editable.then_some(
-                            |v| Message::StudioEditBackgroundAudio(CreativeAudioField::Path, v)
-                        )),
-                    row![
-                        text_input("Position (seconds)", &seconds(audio.position_ns))
-                            .on_input_maybe(editable.then_some(|v| {
-                                Message::StudioEditBackgroundAudio(CreativeAudioField::Position, v)
-                            })),
-                        text_input("Trim in", &seconds(audio.source_in_ns)).on_input_maybe(
-                            editable.then_some(|v| Message::StudioEditBackgroundAudio(
-                                CreativeAudioField::SourceIn,
-                                v
-                            ))
-                        ),
-                        text_input("Trim out", &seconds(audio.source_out_ns)).on_input_maybe(
-                            editable.then_some(|v| Message::StudioEditBackgroundAudio(
-                                CreativeAudioField::SourceOut,
-                                v
-                            ))
-                        ),
-                    ]
-                    .spacing(6),
-                    row![
-                        text_input("Fade in (seconds)", &seconds(audio.fade_in_ns)).on_input_maybe(
-                            editable.then_some(|v| Message::StudioEditBackgroundAudio(
-                                CreativeAudioField::FadeIn,
-                                v
-                            ))
-                        ),
-                        text_input("Fade out (seconds)", &seconds(audio.fade_out_ns))
-                            .on_input_maybe(editable.then_some(|v| {
-                                Message::StudioEditBackgroundAudio(CreativeAudioField::FadeOut, v)
-                            })),
-                        button("Remove audio").on_press_maybe(
-                            editable.then_some(Message::StudioClearBackgroundAudio)
-                        ),
-                    ]
-                    .spacing(6),
-                ]
-                .spacing(6)
-                .into()
-            } else {
-                text("No background audio imported.").into()
-            };
-        let background_import: Element<'_, Message> = if project.creative.background_audio.is_none()
-        {
-            Element::from(
-                button("Import background audio from path")
-                    .on_press_maybe(editable.then_some(Message::StudioAddBackgroundAudio)),
-            )
-        } else {
-            text("").into()
-        };
-        let mut ordered = project.clips.iter().enumerate().collect::<Vec<_>>();
-        ordered.sort_by_key(|(_, clip)| clip.position_ns);
-        let mut timeline = row![].spacing(6);
-        let mut end_ns = 0;
-        for (index, clip) in ordered {
-            if clip.position_ns > end_ns {
-                let gap_width = (((clip.position_ns - end_ns) as f64 / 1e9)
-                    * 30.0
-                    * f64::from(self.studio_zoom))
-                .clamp(28.0, 180.0) as f32;
-                timeline = timeline.push(
-                    container(text("Gap").size(12))
-                        .width(Length::Fixed(gap_width))
-                        .padding(10),
-                );
-            }
-            let clip_duration = clip.source_out_ns - clip.source_in_ns;
-            let clip_width = ((clip_duration as f64 / 1e9) * 30.0 * f64::from(self.studio_zoom))
-                .clamp(64.0, 360.0) as f32;
-            timeline = timeline.push(
-                button(text(format!(
-                    "Clip {} · {:.2}s–{:.2}s",
-                    index + 1,
-                    clip.source_in_ns as f64 / 1e9,
-                    clip.source_out_ns as f64 / 1e9,
-                )))
-                .style(if index == self.studio_selected_clip {
-                    button::primary
-                } else {
-                    button::secondary
-                })
-                .width(Length::Fixed(clip_width))
-                .on_press(Message::StudioSelectClip(index)),
-            );
-            end_ns = end_ns.max(clip.position_ns + clip_duration);
-        }
-        let timeline = scrollable(timeline).width(Length::Fill);
-        let can_move_left = self.studio_selected_clip > 0;
-        let can_move_right = self.studio_selected_clip + 1 < project.clips.len();
-        let selected_exists = selected.is_some();
-        column![
-            text("Lith Studio").size(30),
-            text(clip_name(&project.media)).size(15),
-            container(preview)
-                .width(Length::Fill)
-                .max_width(if width >= 900.0 { 900 } else { 640 }),
-            text(format!("{current:.2}s  /  {duration:.2}s")).size(14),
-            slider(
-                0.0..=duration.max(0.001) as f32,
-                current.min(duration.max(0.001)) as f32,
-                |value| Message::StudioSeek(value as f64),
-            )
-            .on_release(Message::StudioSeekReleased),
-            row![
-                button(
-                    match self
-                        .studio_player_status
-                        .as_ref()
-                        .map(|status| &status.state)
-                    {
-                        Some(crate::studio::playback::PreviewState::Playing) => "Pause",
-                        _ if self.studio_preview_rendering => "Preparing…",
-                        _ => "Play",
-                    }
-                )
-                .style(button::secondary)
-                .on_press_maybe(
-                    (!self.studio_preview_rendering || !self.studio_preview_requested)
-                        .then_some(Message::StudioPlayerToggle)
-                ),
-                text(
-                    match self
-                        .studio_player_status
-                        .as_ref()
-                        .map(|status| &status.state)
-                    {
-                        Some(crate::studio::playback::PreviewState::Opening) => "Opening preview…",
-                        Some(crate::studio::playback::PreviewState::Playing) => "Playing",
-                        Some(crate::studio::playback::PreviewState::Paused) => "Paused",
-                        Some(crate::studio::playback::PreviewState::Ended) => "Ended",
-                        Some(crate::studio::playback::PreviewState::Failed(error)) => error,
-                        Some(crate::studio::playback::PreviewState::Stopped) => "Stopped",
-                        None if self.studio_preview_requested => "Preview queued…",
-                        None if self.studio_preview_rendering => "Rendering preview…",
-                        None => "Preview idle",
-                    }
-                )
-                .size(13),
-                if let Some(warning) = self
-                    .studio_player_status
-                    .as_ref()
-                    .and_then(|status| status.audio_warning.as_deref())
-                {
-                    Element::from(text(format!("Audio unavailable: {warning}")).size(12))
-                } else {
-                    Element::from(text(""))
-                },
+                .align_y(Alignment::Center),
+                style::note(detail).size(style::TINY),
             ]
-            .spacing(8),
-            text("Timeline").size(15),
-            timeline,
-            row![
-                button("Split at playhead").on_press_maybe(
-                    (selected_active && !self.studio_saving && !self.studio_rendering)
-                        .then_some(Message::StudioSplit)
-                ),
-                button("Delete selected")
-                    .style(button::danger)
-                    .on_press_maybe(
-                        (selected_exists && !self.studio_saving && !self.studio_rendering)
-                            .then_some(Message::StudioDeleteClip)
-                    ),
-                button("Move left").on_press_maybe(
-                    (can_move_left && !self.studio_saving && !self.studio_rendering)
-                        .then_some(Message::StudioMoveClip(-1))
-                ),
-                button("Move right").on_press_maybe(
-                    (can_move_right && !self.studio_saving && !self.studio_rendering)
-                        .then_some(Message::StudioMoveClip(1))
-                ),
-                button("Undo").on_press_maybe(
-                    (!self.studio_undo.is_empty() && !self.studio_saving && !self.studio_rendering)
-                        .then_some(Message::StudioUndo)
-                ),
-                button("Redo").on_press_maybe(
-                    (!self.studio_redo.is_empty() && !self.studio_saving && !self.studio_rendering)
-                        .then_some(Message::StudioRedo)
-                ),
-            ]
-            .spacing(6),
-            row![
-                text("Timeline zoom"),
-                slider(1..=4, self.studio_zoom, Message::StudioZoom),
-                text(format!("{}×", self.studio_zoom)).size(13),
-            ]
-            .spacing(8),
-            text("Saved mix waveform").size(15),
-            waveform,
-            text("Audio tracks").size(18),
-            tracks,
-            text("Creative overlays").size(18),
-            text_input("Image or audio file path", &self.studio_creative_path)
-                .on_input_maybe(editable.then_some(Message::StudioCreativePath)),
-            row![
-                button("Add image overlay")
-                    .on_press_maybe(editable.then_some(Message::StudioAddImage)),
-                text_input("Text to add", &self.studio_creative_text)
-                    .on_input_maybe(editable.then_some(Message::StudioCreativeText)),
-                button("Add text overlay")
-                    .on_press_maybe(editable.then_some(Message::StudioAddText)),
-            ]
-            .spacing(6),
-            overlays,
-            text("Background audio").size(18),
-            background_audio,
-            background_import,
-            row![
-                text("Master volume"),
-                if self.studio_saving {
-                    Element::from(text(format!("{}%", project.master_volume)))
-                } else {
-                    slider(0..=200, project.master_volume, Message::StudioMasterVolume).into()
-                },
-                text(format!("{}%", project.master_volume)).size(13),
-            ]
-            .spacing(8),
-            text(format!(
-                "Selected clip {} · source trim (seconds)",
-                self.studio_selected_clip + 1
-            ))
-            .size(15),
-            row![
-                text_input("In", &self.trim_in)
-                    .on_input_maybe((!self.studio_saving).then_some(Message::StudioTrimIn),),
-                text_input("Out", &self.trim_out)
-                    .on_input_maybe((!self.studio_saving).then_some(Message::StudioTrimOut),),
-                button(if self.studio_saving {
-                    "Saving…"
-                } else {
-                    "Save project"
-                })
-                .style(button::secondary)
-                .on_press_maybe(
-                    (!self.studio_saving && !self.studio_rendering)
-                        .then_some(Message::StudioSaveTrim)
-                ),
-            ]
-            .spacing(8),
-            button(if self.studio_rendering {
-                "Rendering…"
-            } else {
-                "Render timeline"
-            })
-            .style(primary)
-            .on_press_maybe(
-                (!self.studio_saving && !self.studio_rendering).then_some(Message::StudioRender)
-            ),
-            rendered,
-            text("Project saved beside the original clip. Scrubbing updates a frame preview.")
-                .size(13),
-            button("Back to clips")
-                .style(button::secondary)
-                .on_press(Message::StudioBack),
-            self.feedback(),
-        ]
-        .spacing(14)
-        .padding(20)
+            .spacing(3),
+        )
+        .padding(0)
         .width(Length::Fill)
-        .into()
-    }
-
-    fn settings_view(&self, width: f32) -> Element<'_, Message> {
-        let field = |label: &'static str, value: &str, key: Field| -> Element<'_, Message> {
-            column![
-                text(label).size(14),
-                text_input(label, value).on_input(move |v| Message::Field(key, v))
-            ]
-            .spacing(5)
-            .width(Length::Fill)
+        .style(style::plain)
+        .on_press(Message::Navigate(Tab::Overview));
+        container(row![words, action].align_y(Alignment::Center))
+            .padding(iced::Padding::from([12, 12]).left(16))
+            .style(raised)
             .into()
-        };
-        let recording = card(
-            column![
-                text("Recording").size(22),
-                text("Quality preset").size(14),
-                row![
-                    button("Balanced")
-                        .style(button::secondary)
-                        .on_press(Message::Field(Field::Bitrate, "6000".into())),
-                    button("High")
-                        .style(button::secondary)
-                        .on_press(Message::Field(Field::Bitrate, "12000".into())),
-                    button("Compact")
-                        .style(button::secondary)
-                        .on_press(Message::Field(Field::Bitrate, "3000".into())),
-                ]
-                .spacing(6),
-                pair(
-                    field("Duration (seconds)", &self.form.duration, Field::Duration),
-                    field("FPS", &self.form.fps, Field::Fps),
-                    width
-                ),
-                pair(
-                    field("Bitrate (kbps)", &self.form.bitrate, Field::Bitrate),
-                    field(
-                        "Resolution (Source or WIDTHxHEIGHT)",
-                        &self.form.resolution,
-                        Field::Resolution
-                    ),
-                    width
-                ),
-                text("Encoder").size(14),
-                pick_list(
-                    if cfg!(windows) {
-                        &["Auto", "Software", "NVENC"][..]
-                    } else {
-                        &["Auto", "Software", "VAAPI", "NVENC"][..]
-                    },
-                    Some(self.form.encoder.as_str()),
-                    |v| Message::Field(Field::Encoder, v.into())
-                ),
-            ]
-            .spacing(10),
-        );
-        #[cfg(windows)]
-        let (audio, shortcuts) = {
-            let selected = match &self.audio_devices {
-                Some(Ok(devices)) => devices
-                    .iter()
-                    .find(|d| d.id == self.form.audio_source)
-                    .cloned(),
-                _ => None,
-            };
-            let mut audio = column![
-                text("Audio").size(22),
-                checkbox(self.form.audio)
-                    .label("Record desktop audio")
-                    .on_toggle(Message::Audio),
-            ]
-            .spacing(10);
-            audio = match &self.audio_devices {
-                Some(Ok(devices)) => audio.push(
-                    pick_list(devices.clone(), selected, |device| {
-                        Message::Field(Field::AudioSource, device.id)
-                    })
-                    .placeholder("Select a playback device"),
-                ),
-                Some(Err(error)) => {
-                    audio.push(text(format!("Could not list playback devices: {error}")))
-                }
-                None => audio.push(text("Finding playback devices…")),
-            };
-            let selected_microphone = match &self.microphone_devices {
-                Some(Ok(devices)) => devices
-                    .iter()
-                    .find(|device| device.id == self.form.microphone.source)
-                    .cloned(),
-                _ => None,
-            };
-            audio = audio.push(
-                checkbox(self.form.microphone.enabled)
-                    .label("Record microphone")
-                    .on_toggle(Message::Microphone),
-            );
-            audio = match &self.microphone_devices {
-                Some(Ok(devices)) if self.form.microphone.enabled => audio.push(
-                    pick_list(devices.clone(), selected_microphone, |device| {
-                        Message::Field(Field::MicrophoneSource, device.id)
-                    })
-                    .placeholder("Select a microphone"),
-                ),
-                Some(Ok(_)) => audio.push(text(format!(
-                    "Microphone device · {} (enable recording to change)",
-                    selected_microphone
-                        .as_ref()
-                        .map_or("Not selected", |device| device.id.as_str())
-                ))),
-                Some(Err(error)) => {
-                    audio.push(text(format!("Could not list microphones: {error}")))
-                }
-                None => audio.push(text("Finding microphones…")),
-            };
-            audio = audio
-                .push(
-                    checkbox(self.form.microphone.muted)
-                        .label("Mute microphone on next start")
-                        .on_toggle_maybe(
-                            self.form
-                                .microphone
-                                .enabled
-                                .then_some(Message::MicrophoneMute),
-                        ),
-                )
-                .push({
-                    let volume = text_input(
-                        "Microphone recording volume (0–100)",
-                        &self.form.microphone_volume,
-                    );
-                    column![
-                        text("Microphone recording volume (0–100)").size(14),
-                        volume.on_input_maybe(
-                            self.form
-                                .microphone
-                                .enabled
-                                .then_some(|v| { Message::Field(Field::MicrophoneVolume, v) })
-                        ),
-                    ]
-                    .spacing(5)
-                })
-                .push(text("Audio tracks").size(14))
-                .push(pick_list(
-                    [
-                        AudioTrackMode::Mixed,
-                        AudioTrackMode::Separate,
-                        AudioTrackMode::MixedAndSeparate,
-                    ],
-                    Some(self.form.audio_tracks),
-                    Message::AudioTracks,
-                ))
-                .push(button("Refresh microphones").on_press(Message::RefreshMicrophones));
-            (
-                card(audio.push(button("Refresh playback devices").on_press(Message::RefreshAudio))),
-                card(column![
-                    text("Shortcuts").size(22),
-                    text(&self.shown.shortcut),
-                    field("Save replay shortcut", &self.form.shortcut, Field::Shortcut),
-                    text("Example: Ctrl+Shift+F9. Ctrl+S also saves a replay when Lith is focused.").size(13),
-                ].spacing(10)),
-            )
-        };
-        #[cfg(unix)]
-        let (audio, shortcuts) = {
-            let selected_microphone = match &self.pulse_microphones {
-                Some(Ok(sources)) => sources
-                    .iter()
-                    .find(|source| source.id == self.form.microphone.source)
-                    .cloned(),
-                _ => None,
-            };
-            let mut audio = column![
-                text("Audio").size(22),
-                checkbox(self.form.audio)
-                    .label("Record desktop audio")
-                    .on_toggle(Message::Audio),
-                field(
-                    "PulseAudio playback monitor source",
-                    &self.form.audio_source,
-                    Field::AudioSource
-                ),
-                checkbox(self.form.microphone.enabled)
-                    .label("Record microphone")
-                    .on_toggle(Message::Microphone),
-                checkbox(self.form.microphone.muted)
-                    .label("Mute microphone on next start")
-                    .on_toggle_maybe(
-                        self.form
-                            .microphone
-                            .enabled
-                            .then_some(Message::MicrophoneMute)
-                    ),
-                column![
-                    text("Microphone recording volume (0–100)").size(14),
-                    text_input(
-                        "Microphone recording volume (0–100)",
-                        &self.form.microphone_volume
-                    )
-                    .on_input_maybe(
-                        self.form
-                            .microphone
-                            .enabled
-                            .then_some(|v| { Message::Field(Field::MicrophoneVolume, v) })
-                    ),
-                ]
-                .spacing(5),
-            ];
-            audio = match &self.pulse_microphones {
-                Some(Ok(sources)) if self.form.microphone.enabled => audio.push(
-                    pick_list(sources.clone(), selected_microphone, |source| {
-                        Message::Field(Field::MicrophoneSource, source.id)
-                    })
-                    .placeholder("Select a microphone"),
-                ),
-                Some(Ok(_)) => audio.push(text(format!(
-                    "Microphone device · {} (enable recording to change)",
-                    selected_microphone
-                        .as_ref()
-                        .map_or("Not selected", |source| source.id.as_str())
-                ))),
-                Some(Err(error)) => audio
-                    .push(text(format!("Could not list microphones: {error}")))
-                    .push(field(
-                        "PulseAudio microphone source",
-                        &self.form.microphone.source,
-                        Field::MicrophoneSource,
-                    )),
-                None => audio.push(text("Finding microphones…")),
-            };
-            let application_list = match &self.audio_applications {
-                Some(Ok(applications)) if applications.is_empty() => {
-                    column![text("No active playback applications found.").size(13)]
-                }
-                Some(Ok(applications)) => {
-                    let mut list = column![];
-                    for application in applications {
-                        list = list.push(
-                            text(format!(
-                                "{} · {} stream{}",
-                                application.name,
-                                application.streams.len(),
-                                if application.streams.len() == 1 {
-                                    ""
-                                } else {
-                                    "s"
-                                }
-                            ))
-                            .size(14),
-                        );
-                    }
-                    list
-                }
-                Some(Err(error)) => {
-                    column![text(format!("Could not discover playback apps: {error}")).size(13)]
-                }
-                None => column![text("Discovering playback applications…").size(13)],
-            };
-            #[cfg(target_os = "linux")]
-            let application_list = {
-                let mut list = column![].spacing(5);
-                if let Some(Ok(applications)) = &self.audio_applications {
-                    for application in applications {
-                        if application.stable {
-                            let id = application.id.clone();
-                            list = list.push(
-                                checkbox(self.form.selected_audio_applications.contains(&id))
-                                    .label(format!("{} · {}", application.name, id))
-                                    .on_toggle(move |included| {
-                                        Message::AudioApplication(id.clone(), included)
-                                    }),
-                            );
-                        } else {
-                            list = list.push(
-                                text(format!("{} · no stable application ID", application.name))
-                                    .size(13),
-                            );
-                        }
-                    }
-                } else {
-                    list = list.push(application_list);
-                }
-
-                let mut controls = column![
-                    text("Desktop audio capture mode").size(14),
-                    pick_list(
-                        ["Monitor", "Selected applications"],
-                        Some(match self.form.linux_audio_mode {
-                            crate::recorder::LinuxAudioMode::Monitor => "Monitor",
-                            crate::recorder::LinuxAudioMode::SelectedApplications => {
-                                "Selected applications"
-                            }
-                        }),
-                        |mode| Message::LinuxAudioMode(mode.into()),
-                    ),
-                    text("Changes apply when the next recording buffer starts.").size(13),
-                ]
-                .spacing(6);
-                if self.form.linux_audio_mode
-                    == crate::recorder::LinuxAudioMode::SelectedApplications
-                {
-                    controls = controls
-                        .push(text("The desktop monitor is inactive in this mode.").size(13))
-                        .push(if self.form.selected_audio_applications.is_empty() {
-                            text("No applications selected; recording will contain silence.").size(13)
-                        } else {
-                            text("Only the selected applications are captured; there is no monitor fallback.")
-                                .size(13)
-                        });
-                }
-                for id in &self.form.selected_audio_applications {
-                    let unavailable = self.audio_applications.as_ref().and_then(|result| {
-                        result.as_ref().ok().map(|applications| {
-                            !applications
-                                .iter()
-                                .any(|application| application.stable && application.id == *id)
-                        })
-                    });
-                    if unavailable != Some(false) {
-                        let label = if unavailable == Some(true) {
-                            format!("Saved selection unavailable · {id}")
-                        } else {
-                            format!("Saved selection not verified · {id}")
-                        };
-                        controls = controls.push(
-                            row![
-                                text(label).size(13),
-                                button("Clear")
-                                    .style(button::secondary)
-                                    .on_press(Message::ClearAudioApplication(id.clone())),
-                            ]
-                            .spacing(8)
-                            .align_y(iced::Alignment::Center),
-                        );
-                    }
-                }
-                controls
-                    .push(text("Available playback applications").size(14))
-                    .push(list)
-            };
-            let audio = card(
-                audio
-                    .push(button("Refresh microphones").on_press(Message::RefreshPulseMicrophones))
-                    .push(text("Audio tracks").size(14))
-                    .push(pick_list(
-                        [AudioTrackMode::Mixed, AudioTrackMode::Separate, AudioTrackMode::MixedAndSeparate],
-                        Some(self.form.audio_tracks),
-                        Message::AudioTracks,
-                    ))
-                    .push(application_list)
-                    .push(button("Refresh applications").on_press(Message::RefreshApplications))
-                    .push(text("Playback sources ending in .monitor are excluded from microphone selection.").size(13))
-                    .spacing(10),
-            );
-            let shortcuts = card(
-            column![
-                text("Shortcuts").size(22),
-                text(format!(
-                    "Portal binding  ·  {}",
-                    if self.shown.shortcut_hint.is_empty() {
-                        "Unbound"
-                    } else {
-                        &self.shown.shortcut_hint
-                    }
-                )),
-                text(&self.shown.shortcut).size(14),
-                field("Requested shortcut", &self.form.shortcut, Field::Shortcut),
-                text("CLI fallback: lith-client save").size(14),
-            text("In Lith: Ctrl+1–3 switches pages. Ctrl+R toggles capture on Home. Ctrl+S saves a clip or settings.").size(13),
-            ]
-            .spacing(10),
-        );
-            (audio, shortcuts)
-        };
-        let storage = card(
-            column![
-                text("Storage").size(22),
-                field("Output folder", &self.form.output, Field::Output),
-                field("Clip filename prefix", &self.form.prefix, Field::Prefix),
-                field(
-                    "Export presets in MB (comma separated)",
-                    &self.form.export_presets,
-                    Field::ExportPresets
-                ),
-                text(format!(
-                    "Live buffer  ·  {:.1} / {} MiB",
-                    self.shown.buffer_bytes as f64 / 1048576.0,
-                    BUFFER_BYTES / 1048576
-                ))
-                .size(14),
-                text("Exports and active snapshots use additional storage.").size(13),
-            ]
-            .spacing(10),
-        );
-        let appearance = card(
-            column![
-                text("Appearance").size(22),
-                text("Theme").size(14),
-                pick_list(
-                    ["System", "Dark", "Light"],
-                    Some(self.form.mode.as_str()),
-                    |s| Message::Mode(s.into())
-                ),
-                text("Accent").size(14),
-                pick_list(
-                    ["Lavender", "Blue", "Teal"],
-                    Some(self.form.accent.as_str()),
-                    |s| Message::Accent(s.into())
-                ),
-            ]
-            .spacing(10),
-        );
-        let categories = card(
-            column![
-                text("Clip categories").size(22),
-                checkbox(self.form.auto_game_detection)
-                    .label("Automatically detect game categories")
-                    .on_toggle(Message::AutoGameDetection),
-                text("When enabled, newly saved clips may receive an automatic category. Manual assignments take precedence.")
-                    .size(13),
-            ]
-            .spacing(10),
-        );
-        let save = button(if self.saving {
-            "Saving…"
-        } else {
-            "Save settings"
-        })
-        .padding([9, 14])
-        .style(primary)
-        .on_press_maybe((!self.saving).then_some(Message::Apply));
-        column![
-            row![
-                container(heading("Settings", "Configure the next recording session"))
-                    .width(Length::Fill),
-                save,
-            ]
-            .spacing(10)
-            .align_y(iced::Alignment::Center),
-            self.feedback(),
-            recording,
-            pair(audio, shortcuts, width),
-            pair(storage, appearance, width),
-            categories,
-        ]
-        .spacing(16)
-        .padding(20)
-        .width(Length::Fill)
-        .into()
     }
 
-    fn feedback(&self) -> Element<'_, Message> {
-        let export = if let Some(progress) = &self.compression {
-            format!("Smart Export · {}", progress.lock().unwrap())
+    fn nav_item(
+        &self,
+        label: &'static str,
+        icon: &'static [u8],
+        tab: Tab,
+        key: &str,
+    ) -> Element<'_, Message> {
+        // A clip open in Studio still belongs to the library.
+        let active = self.tab == tab || (self.tab == Tab::Studio && tab == Tab::Clips);
+        let color = if active {
+            style::on_container
         } else {
-            self.compression_notice.clone()
+            style::muted
         };
-        let notice = if self.notice.is_empty() {
-            &self.shown.notice
-        } else {
-            &self.notice
-        };
-        let mut messages = column![].spacing(6);
-        for message in [notice, &export] {
-            if !message.is_empty() {
-                messages = messages.push(card(text(message.to_owned()).size(14)));
-            }
+        let narrow = self.narrow();
+        let mut content = row![style::icon(icon, 22.0, color)]
+            .spacing(14)
+            .align_y(Alignment::Center);
+        if !narrow {
+            content = content.push(text(label).font(style::MEDIUM));
         }
-        messages.into()
+        let content = container(content).center_y(Length::Fill);
+        let button = controls::button(if narrow {
+            content.center_x(Length::Fill)
+        } else {
+            content
+        })
+        .padding([0, if narrow { 0 } else { 18 }])
+        .width(Length::Fill)
+        .height(NAV_ITEM)
+        .style(move |theme, status| style::nav(theme, status, active))
+        .on_press(Message::Navigate(tab));
+        if narrow {
+            style::tip(
+                button,
+                format!("{label} (Ctrl+{key})"),
+                iced::widget::tooltip::Position::Right,
+            )
+        } else {
+            button.into()
+        }
     }
+
+    /// The clip `step` places from the selected one in the filtered list.
+    fn adjacent_clip(&self, step: isize) -> Option<(usize, PathBuf)> {
+        let clips = self.filtered_clips();
+        let index = clips
+            .iter()
+            .position(|clip| self.selected.as_ref() == Some(&clip.path))
+            .map_or(0, |index| {
+                index
+                    .checked_add_signed(step)
+                    .filter(|next| *next < clips.len())
+                    .unwrap_or(index)
+            });
+        clips.get(index).map(|clip| (index, clip.path.clone()))
+    }
+}
+
+/// The recorder's status as a stream of changes.
+struct Updates {
+    board: Arc<Board>,
+    /// Include counters that change all the time.
+    counters: bool,
+}
+
+impl std::hash::Hash for Updates {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.counters.hash(state);
+    }
+}
+
+fn updates(source: &Updates) -> impl iced::futures::Stream<Item = Message> + use<> {
+    use iced::futures::SinkExt;
+    let (board, counters) = (source.board.clone(), source.counters);
+    iced::stream::channel(
+        1,
+        async move |mut output: iced::futures::channel::mpsc::Sender<_>| {
+            let mut sent = None;
+            loop {
+                let status = board.view(counters);
+                if sent.as_ref() != Some(&status) {
+                    if output
+                        .send(Message::Status(Box::new(status.clone())))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    sent = Some(status);
+                }
+                board.changed().await;
+            }
+        },
+    )
+}
+
+/// Where a page's item lies in the sidebar. Studio is reached from a clip.
+fn nav_top(tab: Tab) -> f32 {
+    let index = match tab {
+        Tab::Overview => 0.0,
+        Tab::Clips | Tab::Studio => 1.0,
+        Tab::Games => 2.0,
+        Tab::Recording => 3.0,
+        Tab::Settings => 4.0,
+        Tab::Diagnostics => 5.0,
+    };
+    // The second group starts after a gap.
+    let gap = if index >= 3.0 {
+        NAV_ITEM / 2.0 + NAV_GAP
+    } else {
+        0.0
+    };
+    index * (NAV_ITEM + NAV_GAP) + gap
 }
 
 fn clip_name(path: &std::path::Path) -> String {
@@ -3025,74 +1971,266 @@ fn clip_name(path: &std::path::Path) -> String {
         .into()
 }
 
-fn clip_date(clip: &Clip) -> String {
-    let age = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-        .saturating_sub(clip.date);
-    let elapsed = if clip.date == 0 {
-        "unknown date".into()
-    } else if age < 60 {
-        "just now".into()
-    } else if age < 3600 {
-        format!("{}m ago", age / 60)
-    } else if age < 86400 {
-        format!("{}h ago", age / 3600)
-    } else {
-        format!("{}d ago", age / 86400)
-    };
-    format!(
-        "{} · {elapsed}",
-        if clip.created { "Created" } else { "Modified" }
-    )
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio::{Project, TimelineClip};
 
-fn heading<'a>(title: &'static str, subtitle: &'static str) -> Element<'a, Message> {
-    column![text(title).size(32), text(subtitle).size(15)]
-        .spacing(3)
-        .into()
-}
+    const S: u64 = 1_000_000_000;
 
-fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content)
-        .width(Length::Fill)
-        .padding(18)
-        .style(surface)
-        .into()
-}
-
-fn surface(theme: &Theme) -> container::Style {
-    let palette = theme.extended_palette();
-    container::Style {
-        background: Some(palette.background.weak.color.into()),
-        border: Border {
-            radius: 11.0.into(),
-            width: 1.0,
-            color: palette.background.neutral.color,
-        },
-        ..container::Style::default()
+    fn app() -> App {
+        let (sender, _) = mpsc::unbounded_channel();
+        let mut app = App::new(sender, Arc::default(), Preferences::default());
+        app.loading = false;
+        app
     }
-}
 
-fn primary(theme: &Theme, status: button::Status) -> button::Style {
-    let mut style = button::primary(theme, status);
-    style.border.radius = 7.0.into();
-    style
-}
-
-fn quiet(theme: &Theme, status: button::Status) -> button::Style {
-    let mut style = button::text(theme, status);
-    style.border.radius = 7.0.into();
-    if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        style.background = Some(theme.extended_palette().background.neutral.color.into());
+    fn key(app: &mut App, key: Named) {
+        let _ = app.update(Message::Key(keyboard::Event::KeyPressed {
+            key: Key::Named(key),
+            modified_key: Key::Named(key),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(),
+            text: None,
+            repeat: false,
+        }));
     }
-    style
-}
 
-fn pair<'a>(a: Element<'a, Message>, b: Element<'a, Message>, width: f32) -> Element<'a, Message> {
-    if width < 600.0 {
-        column![a, b].spacing(10).into()
-    } else {
-        row![a, b].spacing(10).into()
+    #[test]
+    fn enter_never_trashes_a_clip_and_marks_follow_the_selection() {
+        let dir = std::env::temp_dir().join(format!("lith-ui-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(dir.join(format!("{name}.mp4")), name).unwrap();
+        }
+        let mut app = app();
+        app.prefs.settings.output = dir.clone();
+        app.clips = library::scan(&dir).unwrap();
+        app.show_tab(Tab::Clips);
+        let paths: Vec<_> = app.clips.iter().map(|clip| clip.path.clone()).collect();
+        let _ = app.update(Message::Select(paths[0].clone()));
+        key(&mut app, Named::Delete);
+        assert!(app.confirm_delete);
+        // Enter in the search field reaches the window as well.
+        key(&mut app, Named::Enter);
+        assert!(app.confirm_delete && !app.acting);
+        key(&mut app, Named::Escape);
+        assert!(!app.confirm_delete);
+
+        let _ = app.update(Message::Selecting(true));
+        let _ = app.update(Message::Select(paths[2].clone()));
+        let chosen: Vec<_> = app
+            .chosen_clips()
+            .into_iter()
+            .map(|clip| clip.path)
+            .collect();
+        assert_eq!(chosen, [paths[0].clone(), paths[2].clone()]);
+        let _ = app.update(Message::Select(paths[0].clone()));
+        assert_eq!(app.chosen_clips().len(), 1);
+        let _ = app.update(Message::Selecting(false));
+        assert!(app.marked.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn files_go_where_they_are_dropped_and_a_cut_can_be_taken_back() {
+        let mut app = app();
+        let project = Project {
+            version: 1,
+            media: "clip.mp4".into(),
+            duration_ns: 20 * S,
+            clips: vec![TimelineClip {
+                position_ns: 0,
+                source_in_ns: 0,
+                source_out_ns: 20 * S,
+                extra: None,
+            }],
+            magnet: true,
+            snap: true,
+            master_volume: 100,
+            audio_tracks: Vec::new(),
+            creative: Default::default(),
+        };
+        // Without an open clip there is nothing to drop on, and Lith says so.
+        let _ = app.update(Message::FilesDropped(vec!["a.png".into()], None));
+        assert!(app.notice.contains("Open a clip"));
+        app.tab = Tab::Studio;
+        app.studio.project = Some(project.clone());
+        assert!(app.takes_files());
+        let extra = Extra {
+            path: "other.mp4".into(),
+            duration_ns: 5 * S,
+            sound: None,
+        };
+        let _ = app.update(Message::StudioVideo(15 * S, Ok(extra)));
+        let clips = |app: &App| app.studio.project.as_ref().unwrap().clips.clone();
+        assert_eq!(clips(&app).len(), 2);
+        assert_eq!(
+            (app.studio.selected, app.studio.playhead),
+            (Selected::Part(1), 20 * S)
+        );
+        assert!(clips(&app)[1].extra.is_some());
+        let _ = app.update(Message::StudioUndo);
+
+        // A typed end cuts, and for a moment one press brings it back.
+        let _ = app.update(Message::StudioSelect(Selected::Part(0)));
+        let _ = app.update(Message::StudioType(false, "0:07.5".into()));
+        let _ = app.update(Message::StudioTyped);
+        assert_eq!(clips(&app)[0].source_out_ns, 7_500_000_000);
+        assert!(app.studio.waiting(), "a tick has to end the offer");
+        let _ = app.update(Message::StudioUndo);
+        assert_eq!(app.studio.project, Some(project.clone()));
+        let _ = app.update(Message::StudioType(true, "nonsense".into()));
+        let _ = app.update(Message::StudioTyped);
+        assert!(app.notice.contains("nonsense"));
+        assert_eq!(app.studio.project, Some(project));
+    }
+
+    #[test]
+    fn a_finished_drag_is_one_step_and_a_cancelled_one_is_none() {
+        use crate::studio::edit::{self, Edge, Grip, Rules};
+        let clip = |position_ns, source_in_ns, source_out_ns| TimelineClip {
+            position_ns,
+            source_in_ns,
+            source_out_ns,
+            extra: None,
+        };
+        let project = Project {
+            version: 1,
+            media: "clip.mp4".into(),
+            duration_ns: 20 * S,
+            clips: vec![clip(0, 0, 5 * S), clip(5 * S, 5 * S, 20 * S)],
+            magnet: true,
+            snap: true,
+            master_volume: 100,
+            audio_tracks: Vec::new(),
+            creative: Default::default(),
+        };
+        let mut app = app();
+        app.studio.project = Some(project.clone());
+        let drag = |edge, to: u64| {
+            let grip = Grip {
+                target: Selected::Part(0),
+                edge,
+                at: 5 * S,
+            };
+            let rules = Rules {
+                reach: 0,
+                playhead: 0,
+                music_ns: 0,
+            };
+            let draft = edit::drag(&project, &[Selected::Part(0)], grip, to as i64, &rules);
+            Message::StudioDrag(Some(Box::new(draft)))
+        };
+        let _ = app.update(Message::StudioScrub(4 * S, None));
+        let _ = app.update(drag(Edge::End, 3 * S));
+        assert_eq!(app.studio.project, Some(project.clone()), "only a draft");
+        // Keys that would change the project wait until the pointer lets go.
+        key(&mut app, Named::Delete);
+        let _ = app.update(Message::StudioDrag(None));
+        let _ = app.update(Message::StudioDrop);
+        assert_eq!(app.studio.project, Some(project.clone()));
+
+        for to in [4 * S, 3 * S, 2 * S] {
+            let _ = app.update(drag(Edge::End, to));
+        }
+        let _ = app.update(Message::StudioDrop);
+        let trimmed = app.studio.project.clone().unwrap();
+        assert_eq!(trimmed.timeline_duration_ns(), 17 * S);
+        assert!(app.studio.playhead < 2 * S, "at the cut");
+        let _ = app.update(Message::StudioUndo);
+        assert_eq!(app.studio.project, Some(project.clone()), "in one step");
+        let _ = app.update(Message::StudioRedo);
+        assert_eq!(app.studio.project, Some(trimmed));
+        let _ = app.update(Message::StudioUndo);
+
+        // Moved behind the other part, it stays selected under its new number.
+        let _ = app.update(drag(Edge::Whole, 19 * S));
+        let _ = app.update(Message::StudioDrop);
+        assert_eq!(app.studio.selected, Selected::Part(1));
+        // The magnet can be undone, snapping is a setting.
+        let _ = app.update(Message::StudioMagnet(false));
+        let _ = app.update(Message::StudioSnap(false));
+        let _ = app.update(Message::StudioUndo);
+        let now = app.studio.project.as_ref().unwrap();
+        assert!(now.magnet && !now.snap);
+        // Several things are removed in one step, but never the whole video.
+        let _ = app.update(Message::StudioAlso(Selected::Part(0)));
+        let _ = app.update(Message::StudioDelete);
+        assert_eq!(app.studio.project.as_ref().unwrap().clips.len(), 2);
+    }
+
+    #[test]
+    fn studio_edits_close_gaps_and_can_be_undone() {
+        let mut app = app();
+        app.studio.project = Some(Project {
+            version: 1,
+            media: "clip.mp4".into(),
+            duration_ns: 20 * S,
+            clips: vec![TimelineClip {
+                position_ns: 0,
+                source_in_ns: 0,
+                source_out_ns: 20 * S,
+                extra: None,
+            }],
+            magnet: true,
+            snap: true,
+            master_volume: 100,
+            audio_tracks: Vec::new(),
+            creative: Default::default(),
+        });
+        let spans = |app: &App| -> Vec<_> {
+            let clips = &app.studio.project.as_ref().unwrap().clips;
+            clips
+                .iter()
+                .map(|clip| {
+                    (
+                        clip.position_ns / S,
+                        clip.source_in_ns / S,
+                        clip.source_out_ns / S,
+                    )
+                })
+                .collect()
+        };
+        for at in [5, 12] {
+            let _ = app.update(Message::StudioScrub(at * S, None));
+            let _ = app.update(Message::StudioSplit);
+        }
+        assert_eq!(spans(&app), [(0, 0, 5), (5, 5, 12), (12, 12, 20)]);
+        let _ = app.update(Message::StudioTrim(0, S, 5 * S));
+        assert_eq!(spans(&app), [(0, 1, 5), (4, 5, 12), (11, 12, 20)]);
+        let _ = app.update(Message::StudioSelect(Selected::Part(1)));
+        let _ = app.update(Message::StudioDelete);
+        assert_eq!(spans(&app), [(0, 1, 5), (4, 12, 20)]);
+
+        // Dragging a title about is one step to undo, and shortening keeps it inside.
+        let _ = app.update(Message::StudioScrub(9 * S, None));
+        let _ = app.update(Message::StudioAdd(studio::Adding::Text));
+        for x in [100, 200, 300] {
+            let _ = app.update(Message::StudioPlace(0, x, 50, None));
+        }
+        let _ = app.update(Message::StudioPlaced);
+        let _ = app.update(Message::StudioTrim(1, 12 * S, 15 * S));
+        let project = app.studio.project.as_ref().unwrap();
+        assert_eq!(project.timeline_duration_ns(), 7 * S);
+        assert!(project.validate().is_ok());
+        for _ in 0..2 {
+            let _ = app.update(Message::StudioUndo);
+        }
+        let creative = &app.studio.project.as_ref().unwrap().creative;
+        let crate::studio::creative::Overlay::Text(title) = &creative.overlays[0] else {
+            panic!("the title is gone");
+        };
+        assert_ne!(title.x, 100, "one undo takes the whole drag back");
+        for _ in 0..5 {
+            let _ = app.update(Message::StudioUndo);
+        }
+        assert_eq!(spans(&app), [(0, 0, 20)]);
+        // The last part stays.
+        let _ = app.update(Message::StudioDelete);
+        assert_eq!(spans(&app).len(), 1);
     }
 }

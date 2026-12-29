@@ -1,0 +1,326 @@
+//! Continuous recording: finished replay segments are copied beside the clips and joined on stop.
+
+use super::{Shared, all_segments, export_segments};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const PREFIX: &str = ".lith-recording-";
+const INDEX: &str = "index.csv";
+/// The index is renamed to this once the clip exists, so an interrupted cleanup can resume.
+const DONE: &str = "done.csv";
+const TRACKS: &str = "tracks.txt";
+/// Held while a Lith process owns the folder; the system releases it if the process dies.
+const LOCK: &str = "lock";
+/// Copy often enough that pruning, which keeps at least two spare segments, never wins.
+const POLL: Duration = Duration::from_millis(500);
+/// Space left free in the clip folder beyond what joining the recording needs.
+const MIN_FREE: u64 = 512 * 1024 * 1024;
+
+pub struct Recording {
+    pub started: Instant,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<io::Result<Vec<PathBuf>>>>,
+}
+
+impl Recording {
+    pub(super) fn start(
+        buffer: PathBuf,
+        output: PathBuf,
+        prefix: String,
+        shared: Shared,
+    ) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let worker = thread::Builder::new()
+            .name("lith-recording".into())
+            .spawn(move || collect(&buffer, &output, &prefix, &shared, &stopping))?;
+        Ok(Self {
+            started: Instant::now(),
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    /// Ask the recording to end after the segment being written now.
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Wait for the clips. A capture size change splits a recording into several.
+    pub fn finish(mut self) -> io::Result<Vec<PathBuf>> {
+        self.request_stop();
+        self.worker.take().map_or_else(
+            || Ok(Vec::new()),
+            |worker| match worker.join() {
+                Ok(result) => result,
+                Err(_) => Err(io::Error::other("Recording stopped unexpectedly")),
+            },
+        )
+    }
+}
+
+struct Folder {
+    path: PathBuf,
+    series: u32,
+    lock: File,
+}
+
+fn collect(
+    buffer: &Path,
+    output: &Path,
+    prefix: &str,
+    shared: &Shared,
+    stop: &AtomicBool,
+) -> io::Result<Vec<PathBuf>> {
+    // Segments finished before the start are replay, not recording.
+    let mut last = {
+        let _lock = shared.gate.lock().unwrap();
+        all_segments(buffer)?.pop().map(|(_, path, _)| path)
+    };
+    let mut folders: Vec<Folder> = Vec::new();
+    let mut staged = 0;
+    let mut deadline = None;
+    'recording: loop {
+        // Read before copying, so the final segments of a stopped recorder are still collected.
+        let ended = shared.done.load(Ordering::Relaxed);
+        let segments = {
+            let _lock = shared.gate.lock().unwrap();
+            // Keep what was copied if the buffer disappears.
+            let Ok(segments) = all_segments(buffer) else {
+                break;
+            };
+            // Open files stay readable after pruning.
+            segments
+                .into_iter()
+                .filter(|(_, path, _)| Some(path) > last.as_ref())
+                .map(|(series, path, duration)| Ok((File::open(&path)?, series, path, duration)))
+                .collect::<io::Result<Vec<_>>>()?
+        };
+        let copied = !segments.is_empty();
+        for (mut source, series, path, duration) in segments {
+            // Joining writes a second copy while the first still exists.
+            let size = source.metadata()?.len();
+            let needed = staged + size * 2 + MIN_FREE;
+            if crate::platform::free_space(output).is_some_and(|free| free < needed) {
+                *shared.warning.lock().unwrap() =
+                    Some("Recording stopped: the clip folder is almost full.".into());
+                break 'recording;
+            }
+            if folders.last().is_none_or(|folder| folder.series != series) {
+                let tracks = shared
+                    .report
+                    .lock()
+                    .unwrap()
+                    .audio_tracks
+                    .get(&series)
+                    .cloned();
+                folders.push(create_folder(output, series, &tracks.unwrap_or_default())?);
+            }
+            if let (Some(folder), Some(name)) = (folders.last(), path.file_name()) {
+                let mut target = File::create_new(folder.path.join(name))?;
+                io::copy(&mut source, &mut target)?;
+                staged += size;
+                // Listed only once complete, so recovery never sees a partial segment.
+                writeln!(
+                    OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .open(folder.path.join(INDEX))?,
+                    "{},{duration:.6}",
+                    name.to_string_lossy()
+                )?;
+            }
+            last = Some(path);
+        }
+        if ended {
+            break;
+        }
+        if stop.load(Ordering::Relaxed) {
+            // The first segment to finish after the request is the one that covers it.
+            let now = Instant::now();
+            match deadline {
+                None => deadline = Some(now + Duration::from_secs(5)),
+                Some(deadline) if copied || now >= deadline => break,
+                Some(_) => {}
+            }
+        }
+        thread::sleep(POLL);
+    }
+    let mut clips = Vec::new();
+    for folder in folders {
+        clips.push(join(&folder.path, folder.lock, output, prefix)?);
+    }
+    if clips.is_empty() {
+        return Err(io::Error::other("Nothing was recorded"));
+    }
+    Ok(clips)
+}
+
+fn create_folder(output: &Path, series: u32, tracks: &[String]) -> io::Result<Folder> {
+    for nonce in 0..1000 {
+        let path = output.join(format!("{PREFIX}{}-{nonce}", std::process::id()));
+        match crate::platform::private_dir_builder().create(&path) {
+            Ok(()) => {
+                let lock = File::create_new(path.join(LOCK))?;
+                lock.try_lock().map_err(io::Error::other)?;
+                fs::write(path.join(TRACKS), tracks.join("\n"))?;
+                return Ok(Folder { path, series, lock });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("Could not create a recording folder"))
+}
+
+/// Segments listed in a recording folder. Names and file types are checked before any use.
+fn listed(folder: &Path, index: &str) -> io::Result<Vec<(PathBuf, f64)>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid recording folder");
+    fs::read_to_string(folder.join(index))?
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .map(|line| {
+            let (name, duration) = line.trim_end().split_once(',').ok_or_else(invalid)?;
+            if !super::is_segment_name(name) {
+                return Err(invalid());
+            }
+            let duration = duration.parse::<f64>().map_err(|_| invalid())?;
+            Ok((folder.join(name), duration))
+        })
+        .collect()
+}
+
+/// Join a locked recording folder into a clip, then remove the files Lith put there.
+fn join(folder: &Path, lock: File, output: &Path, prefix: &str) -> io::Result<PathBuf> {
+    let clip = export(folder, &listed(folder, INDEX)?, output, prefix)?;
+    if fs::rename(folder.join(INDEX), folder.join(DONE)).is_ok() {
+        clean(folder, lock);
+    }
+    Ok(clip)
+}
+
+/// Join what an interrupted recording left. A power cut can damage its last segments; everything
+/// before them becomes a clip and the folder is kept.
+fn rescue(
+    folder: &Path,
+    lock: File,
+    output: &Path,
+    prefix: &str,
+) -> io::Result<(PathBuf, Option<PathBuf>)> {
+    let mut segments = listed(folder, INDEX)?;
+    let intact = segments
+        .iter()
+        .take_while(|(path, _)| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|file| file.is_file() && file.len() > 0 && file.len() % 188 == 0)
+        })
+        .count();
+    if intact == segments.len() || intact == 0 {
+        return Ok((join(folder, lock, output, prefix)?, None));
+    }
+    segments.truncate(intact);
+    let clip = export(folder, &segments, output, prefix)?;
+    // Without its index the folder is not recovered a second time.
+    fs::rename(folder.join(INDEX), folder.join("damaged.csv"))?;
+    Ok((clip, Some(folder.to_owned())))
+}
+
+fn export(
+    folder: &Path,
+    segments: &[(PathBuf, f64)],
+    output: &Path,
+    prefix: &str,
+) -> io::Result<PathBuf> {
+    let regular = |path: &Path| fs::symlink_metadata(path).is_ok_and(|file| file.is_file());
+    if !segments.iter().all(|(path, _)| regular(path)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "A recorded segment is missing",
+        ));
+    }
+    let tracks = fs::read_to_string(folder.join(TRACKS))?
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    export_segments(folder, segments, output, prefix, &tracks)
+}
+
+/// Remove an exported recording. Only files Lith wrote are deleted, the list last.
+fn clean(folder: &Path, lock: File) {
+    let Ok(segments) = listed(folder, DONE) else {
+        return;
+    };
+    for (path, _) in &segments {
+        let _ = fs::remove_file(path);
+    }
+    for name in [TRACKS, DONE] {
+        let _ = fs::remove_file(folder.join(name));
+    }
+    drop(lock);
+    let _ = fs::remove_file(folder.join(LOCK));
+    // Fails, and keeps the folder, if anything else is in it.
+    let _ = fs::remove_dir(folder);
+}
+
+/// Recording folders belong to this user and nobody else can write to them.
+fn owned(folder: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(folder) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+            return false;
+        }
+    }
+    metadata.is_dir()
+}
+
+/// Join recordings that a Lith process left in the clip folder when it died. Each clip comes with
+/// the folder that still holds damaged footage, if any.
+pub fn recover(output: &Path, prefix: &str) -> Vec<Result<(PathBuf, Option<PathBuf>), String>> {
+    let Ok(entries) = fs::read_dir(output) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(PREFIX))
+        .map(|entry| entry.path())
+        .filter(|folder| fs::symlink_metadata(folder).is_ok_and(|entry| entry.is_dir()))
+        .filter_map(|folder| {
+            if !owned(&folder) {
+                return Some(Err(format!(
+                    "{} can be changed by other users, so Lith left it alone",
+                    folder.display()
+                )));
+            }
+            let lock = OpenOptions::new()
+                .write(true)
+                .open(folder.join(LOCK))
+                .ok()?;
+            // Another recording or recovery owns this folder.
+            lock.try_lock().ok()?;
+            if folder.join(DONE).exists() {
+                clean(&folder, lock);
+                return None;
+            }
+            if !folder.join(INDEX).exists() {
+                return None;
+            }
+            Some(
+                rescue(&folder, lock, output, prefix)
+                    .map_err(|error| format!("{}: {error}", folder.display())),
+            )
+        })
+        .collect()
+}

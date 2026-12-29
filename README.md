@@ -1,122 +1,201 @@
 # Lith
 
-Lith is a small instant replay recorder. Linux uses the ScreenCast desktop portal and PipeWire. The Windows preview uses Windows Graphics Capture for the primary display. Both encode H.264 with FFmpeg and keep a short rolling buffer. The Iced window starts and stops the buffer and saves completed video segments as MP4 clips.
+**Something great just happened in your game. Press a key, and the last 30 seconds are saved as a video.**
 
-## Status
+Lith is an instant replay recorder for Linux, with an early Windows preview. It aims to be a local-first alternative to Medal and NVIDIA ShadowPlay: no account, no uploads, and no particular graphics card required.
 
-V0.1 preparation is in progress. The build and synthetic export tests can run without a compositor. Live screen and audio capture still need testing on a compatible Wayland desktop before a release is tagged.
+> **Early preview.** Lith has not had a release yet. The recorder passes its automated tests, but it still needs testing on real desktops, games and Windows PCs. See [what has been tested](#what-has-been-tested).
 
-## Linux requirements
+## How it works
 
-- Linux with a Wayland compositor and working ScreenCast portal implementation (`xdg-desktop-portal` plus a backend for your desktop)
-- PipeWire and its development headers (`libpipewire-0.3` and SPA headers)
-- FFmpeg with the `libx264` encoder; VAAPI or NVENC support is optional
-- `ffprobe` for clip metadata and export verification, and `xdg-open` to open clips and folders
-- For desktop audio, FFmpeg with the `pulse` input and a PulseAudio-compatible server, such as PipeWire with `pipewire-pulse`
-- Rust toolchain supporting edition 2024, Cargo, `pkg-config`, C compiler, and Clang/libclang for PipeWire bindings
-- A writable XDG runtime directory or XDG cache directory
+```text
+your screen + sound ──► encoder ──► replay buffer ──► press save ──► MP4 clip
+                                    (last 30 s,
+                                     older video is thrown away)
+```
 
-On Debian/Ubuntu, the build packages are typically `libpipewire-0.3-dev`, `libspa-0.2-dev`, `libasound2-dev`, `libclang-dev`, `pkg-config`, and `build-essential`. Runtime packages vary by desktop; install `ffmpeg`, `pipewire`, `xdg-desktop-portal`, and the matching portal backend. No network service or account is used.
+1. **You turn on instant replay.** Lith records your screen and sound, but keeps only the last few seconds or minutes. You choose how long.
+2. **You play.** Old footage is deleted as new footage arrives, so the buffer does not fill your disk.
+3. **You press save.** The buffered footage becomes a normal MP4 file in your clip folder, and recording continues.
 
-## Build and install
+Everything stays on your computer. Lith records the screen through your desktop's own screen-sharing system and does not inject anything into games.
+
+## What it can do
+
+- **Instant replay:** save the last 2 seconds to 10 minutes. High quality settings can shorten the longest replays.
+- **Continuous recording:** record a whole session while instant replay keeps running.
+- **Sound your way:** record desktop audio and your microphone, mixed or as separate tracks. On Linux you can record only the applications you choose.
+- **Graphics card encoding:** uses VAAPI or NVENC when available, and the processor otherwise.
+- **Clip library:** search, sort, rename, favorite and group clips by game.
+- **Smart Export:** make a copy that fits under a file size limit, such as 10 MB.
+- **Studio:** cut clips on a timeline, and add text, pictures or music by dragging.
+- **Out of the way:** on Linux, Lith runs from the tray with its window closed, can open at login, and tells you when a replay is saved.
+- **Crash recovery:** if the encoder fails, Lith restarts it and keeps the finished footage.
+
+## Quick start on Linux
+
+You need a Wayland desktop with screen sharing support, PipeWire, and FFmpeg with `libx264`. There is no download yet, so build Lith with a current stable [Rust toolchain](https://rustup.rs):
 
 ```sh
+git clone https://github.com/ariisadev/lith.git
+cd lith
 cargo build --release -p lith-client
 ./packaging/install.sh
 ```
 
-The install script places `lith-client` and a desktop entry under `${PREFIX:-$HOME/.local}`. Set `DESTDIR` for staging a package. To run without installing:
+<details>
+<summary>Packages needed to build and run</summary>
 
-```sh
-cargo run --release -p lith-client
-```
+- **To build on Debian or Ubuntu:** `build-essential pkg-config libclang-dev libpipewire-0.3-dev libspa-0.2-dev libasound2-dev`
+- **To run:** `ffmpeg` (including `ffprobe`), `pipewire`, `xdg-desktop-portal` and the portal backend for your desktop
+- **For desktop audio:** `pipewire-pulse` or PulseAudio, and an FFmpeg with the `pulse` input
+- **To open clips and folders:** `xdg-open`, usually from `xdg-utils`
 
-The server crate is a scaffold and is not part of the recorder or release package.
+The installer copies Lith and its menu entry into `~/.local`. Set `PREFIX` to change that, or `DESTDIR` to stage a package. `./packaging/package-linux.sh` creates `target/lith-linux-x86_64.tar.gz` from the release build. That archive needs a glibc at least as new as the build machine's.
+
+</details>
+
+Then save your first clip:
+
+1. Open Lith from your application menu, or run `lith-client`.
+2. On **Overview**, press **Turn on** and approve the screen when your desktop asks.
+3. Wait for the line to fill a little, then press **F9** or **Save replay**. Your desktop may ask you to confirm the shortcut or give it a different key.
+4. Find the video under **Clips**, or in `~/Videos/Lith`.
+
+You can close the window while you play. Lith keeps running in the tray; right-click its icon and choose **Quit Lith** to stop it. On desktops without a tray, such as standard GNOME, closing the window quits Lith and turns instant replay off.
+
+### If the shortcut does not work
+
+Some desktops do not let applications register global shortcuts. Add shortcuts in your desktop's keyboard settings that run `lith-client save` and `lith-client toggle`. For example:
+
+- **Sway:** `bindsym F9 exec lith-client save`
+- **Hyprland:** `bind = , F9, exec, lith-client save`
+
+**Alt+F9** turns instant replay on or off, also inside a game. If that was a slip, you have a minute: **F9** still saves the footage, and Alt+F9 again continues it.
 
 ## Windows preview
 
-1. On a Windows x64 desktop, extract `lith-windows-x64.zip` to a folder you can write to.
-2. Install a Windows FFmpeg build with `libx264`. Add its `bin` folder to your user PATH, then open a fresh PowerShell and check both tools:
+The Windows version compiles, but nobody has tested its screen and sound capture on a real Windows PC yet.
+
+1. Install [FFmpeg](https://ffmpeg.org/download.html) with `libx264` and add its `bin` folder to your `PATH`.
+2. Build Lith with Rust and the MSVC build tools:
 
    ```powershell
-   Get-Command ffmpeg, ffprobe
-   ffmpeg -hide_banner -encoders | Select-String libx264
+   cargo build --locked --release -p lith-client
+   ./packaging/package-windows.ps1
    ```
 
-3. Run `lith-client.exe` from the extracted folder. Choose **Software** for the first recording. Start the buffer, move a window on your primary display, and save a clip once the replay meter shows available time.
+3. Extract `target/lith-windows-x64.zip` and run `lith-client.exe`.
+4. For the first test, choose **Processor** under **Recording → Advanced → Record with**. Lith records the primary display.
+5. Keep the window open. The tray icon is not available on Windows yet, so closing the window quits Lith.
 
-The ZIP contains Lith and this README. It does not include FFmpeg or codecs. If you plan to redistribute an FFmpeg build, review the exact binary's license, corresponding-source and notice obligations, and any codec distribution requirements. Builds with libx264 use GPL components. See [FFmpeg's licensing notes](https://ffmpeg.org/legal.html).
+<details>
+<summary>Windows details</summary>
 
-To build and package from source with Rust and MSVC build tools on Windows:
+- **Check FFmpeg:** in a new PowerShell window, run `Get-Command ffmpeg, ffprobe` and `ffmpeg -hide_banner -encoders | Select-String libx264`.
+- **Audio:** choose an output device under **Recording**. Lith records what that device plays, and reopens it if it disconnects or the default changes.
+- **Shortcut:** set it under **Settings → Shortcuts**. It works while instant replay is on. If another program uses it, choose a different one and turn instant replay off and on again.
+- **Files:** settings are in `%APPDATA%\Lith`, the replay buffer in `%LOCALAPPDATA%\Lith\Replay`, and clips in `%USERPROFILE%\Videos\Lith`.
+- **FFmpeg licensing:** the ZIP does not include FFmpeg. Before redistributing a build, check its [license terms](https://ffmpeg.org/legal.html). Builds with `libx264` include GPL components.
 
-```powershell
-cargo build --locked --release -p lith-client
-./packaging/package-windows.ps1
-```
+</details>
 
-Open **Settings → Audio**, enable desktop audio, and choose the default playback device or a specific output. Lith uses WASAPI loopback, so the selected device is a sound output. When an active output disappears or the system default changes while recording the default, Lith stops the buffer and keeps completed segments available. Save any replay you need, then restart recording with the current device. If a device fails at startup, Lith can continue video-only and shows a warning.
+## Choosing settings
 
-Set the global Save replay shortcut under **Settings → Shortcuts**, for example `Ctrl+Shift+F9`. The shortcut is registered when the buffer starts and released when it stops. If Windows reports a conflict, change the shortcut and restart the buffer. Ctrl+S with Lith focused and the Save clip button still work.
+The defaults are 30 seconds at 30 FPS. Changes under **Recording** apply the next time you turn on instant replay.
 
-Windows preferences use `%APPDATA%\Lith`, replay storage uses `%LOCALAPPDATA%\Lith\Replay`, and the default clip folder is `%USERPROFILE%\Videos\Lith`. A display size change stops capture and leaves completed segments available to save. Native Windows capture and audio still need a Windows desktop test.
+| Setting | What it means | Good starting point |
+| --- | --- | --- |
+| Replay length | How far back a saved clip goes | 30–60 seconds |
+| Frame rate | How smooth the video looks | 60 for games, 30 for slower PCs |
+| Quality | Video detail per second. Higher makes larger files | **Balanced**, or **High** for fast games |
+| Resolution | Size of the video | **Same as the screen** (under Advanced) |
+| Record with | The hardware that compresses the video (under Advanced) | **Automatic** |
+| Sound tracks | Whether sounds are combined or kept apart for editing | **Mixed** |
 
-## Use
+The microphone is off until you enable it.
 
-1. Open **Settings** to choose a quality preset or set resolution, FPS, bitrate, and replay duration yourself. `Source` uses the captured dimensions. Recording settings take effect the next time you start the buffer.
-2. On **Home**, start the buffer and, on Linux, approve the ScreenCast prompt. The replay meter counts finished segments, including during warm-up.
-3. Use **Save clip** or the shortcut shown on Home. Successful saves appear in **Clips**.
-4. Open **Clips** to search and sort the current output folder or open, rename, and delete an existing MP4. Delete removes the file after confirmation.
+Under **Settings → Startup and alerts**, Lith can open at login, turn on instant replay when it opens, and play a sound or show a notification for each saved replay. The sound also ends up in recordings of desktop audio.
 
-Select a clip and use **Smart Export** to set a maximum size in MB (1 MB = 1,000,000 bytes). Choose a preset or enter a custom size. Edit the presets under **Settings → Storage**. Lith shows progress and saves an H.264 MP4 copy beside the original, preserving every audio track. **Auto** uses your recorder encoder preference and detects VAAPI or NVENC when that preference is Auto. **Hardware** probes VAAPI and NVENC regardless of the recorder preference. The export can fall back to **Software**, and the success message shows which encoder wrote the copy. A very small target can require several attempts or fail with a prompt to increase the limit.
+**Keyboard shortcuts inside Lith:** Ctrl+1 to Ctrl+6 switch pages, Ctrl+R turns instant replay on or off on Overview, Ctrl+S saves a replay or your settings, and Ctrl+F searches clips. In Clips, Ctrl+click selects several. In Studio, Space plays, S splits, I and O set the start and end, and Ctrl+Z undoes.
 
-Settings are stored in `$XDG_CONFIG_HOME/lith/settings.toml`, which defaults to `$HOME/.config/lith/settings.toml`. Appearance can follow the system theme or use a fixed light or dark theme.
+Deleted clips go to your desktop's trash, where you can restore them.
 
-The Clips page browses the configured output folder. Changing that folder takes effect for capture on the next start. If you save from the current buffer after changing folders, use **Open** next to the saved clip on Home to reach it.
+## Troubleshooting
 
-Use Ctrl+1 through Ctrl+3 to switch pages, Ctrl+R to start or stop recording on Home, and Ctrl+S to save a clip or apply settings. In Clips, Ctrl+F focuses search, and the arrow keys select a clip when focus is outside a text field.
+Open **Diagnostics** first. It shows the encoder in use, dropped frames and recent problems, and can copy a report.
 
-Desktop audio is enabled by default for new installations. Use **Record desktop audio** to change it. On Linux, enter `@DEFAULT_MONITOR@` or a playback monitor source name. The Windows page lists available output endpoints.
+| Problem | What to try |
+| --- | --- |
+| The wrong screen is recorded | Use **Recording → Choose another screen**, then turn on instant replay again. |
+| No desktop audio | Run `pactl info`. Lith needs `pipewire-pulse` or PulseAudio, and an FFmpeg with the `pulse` input. |
+| The encoder keeps failing | Choose **Processor** under **Recording → Advanced**. If that works, check the graphics driver with `vainfo` or `nvidia-smi`. |
+| Dropped frames keep rising | Use VAAPI or NVENC, then lower the frame rate or resolution. |
+| "Not enough free space for the replay buffer" | Shorten the replay, lower the quality, or free space under `~/.cache`. |
+| The shortcut does nothing | Bind `lith-client save` in your desktop's keyboard settings. |
 
-Microphone recording is off by default. Enable **Record microphone** in Settings to select a PulseAudio-compatible input, set its recording gain, or mute it. The gain affects Lith's recorded mix and does not change the system microphone volume. On Windows, Lith lists available input devices. If a microphone cannot start, Lith continues without it and reports a warning. **Audio tracks** can be **Mixed**, **Separate**, or **Mixed + separate**; the last mode puts the compatible mix first, followed by desktop and microphone tracks. Linux Settings shows active PipeWire playback applications; use **Refresh applications** to update the snapshot. Application-specific isolation and a live input meter are not available yet.
-
-If the audio source cannot start, Lith reports the problem and records video only. If recording fails after starting, use **Save clip** to recover the completed segments before starting a new buffer.
-
-The default output is `$XDG_VIDEOS_DIR/Lith` when that variable is available, otherwise `$HOME/Videos/Lith`. The replay buffer lives in a private `lith` directory under `$XDG_RUNTIME_DIR`, or under the XDG cache directory when runtime storage is unavailable. Lith removes its active buffer when stopped and cleans buffers left by dead processes on the next start. A small queue drops frames if encoding cannot keep up. Longer encoder stalls may appear as repeated frames in the clip.
-
-Lith prunes old segments against a 512 MiB live buffer budget. High bitrate settings can shorten the retained history. An export can temporarily keep its selected segments on disk while recording continues.
-
-`Auto` tries an accessible VAAPI render device, then NVENC, then `libx264`. The probes encode a synthetic frame; this checks whether FFmpeg can use the encoder at startup, not whether a real screen capture has been verified. Select `Software` to avoid hardware probing. A selected hardware encoder that fails its probe produces an error.
-
-## Global shortcut and compositor bindings
-
-Lith requests the GlobalShortcuts portal with the preferred trigger shown in the window. Your desktop may show a shortcut approval dialog or assign a different trigger. If the portal is unavailable, the window and this command still work:
-
-```sh
-lith-client save
-```
-
-Configure a compositor keybinding to run that command. For example, in Sway add `bindsym F9 exec lith-client save` to your own Sway config; in Hyprland add `bind = , F9, exec, lith-client save` to your own Hyprland config. Other desktops can use their keyboard shortcut settings to launch the same command. Lith does not edit compositor files. The command exits with an error when Lith is stopped, warming up, or export fails. The command socket is private to the current user.
-
-## Limits and support
+## What has been tested
 
 | Area | Status |
 | --- | --- |
-| Linux compile, formatting, Clippy, unit tests | Passed locally; CI workflow added, run pending |
-| Iced window startup | Rendered in an isolated virtual KWin session |
-| ScreenCast portal and PipeWire capture | Implemented; live Wayland verification pending |
-| GlobalShortcuts portal | Implemented with CLI fallback; compositor verification pending |
-| CLI socket save | Verified the stopped-buffer response against a running instance in virtual KWin |
-| VAAPI and NVENC | Runtime probe implemented; no GPU has been verified |
-| Software `libx264` | Runtime fallback implemented; end-to-end playback verification pending |
-| Desktop audio | Synthetic AAC export tested; live PulseAudio and PipeWire capture and sync unverified |
-| GNOME, KDE, Sway, Hyprland | Unverified individually |
-| Windows | Cross-target compilation and synthetic tests pass; native WGC and WASAPI runtime checks pending |
+| Automated tests on Linux | Pass |
+| 1080p at 60 FPS for 60 seconds, generated video | Passes with VAAPI on an RX 9060 XT and with software encoding on a Ryzen 5 5600 |
+| Sound in time with video | Within 0.1 s in a test audio setup |
+| Tray icon, closing and reopening the window | Tested on KDE Plasma (Wayland) |
+| Real screen, game and microphone capture | Not tested yet |
+| GNOME, Sway, Hyprland | Not tested yet |
+| NVENC | Implemented, not tested on a real card |
+| Effect on game FPS | Not measured yet |
+| Windows | Compiles, capture not tested |
 
-Capture currently accepts negotiated BGRx and BGRA raw frames. A format or resolution change during recording stops the buffer with an error. Restart it to renegotiate. Multiple audio tracks, per-application audio isolation, and multi-monitor selection are not implemented. Export uses completed segments at a nominal two-second cadence. Clip length is approximate, particularly at low frame rates and during warm-up. The newest partial segment is omitted.
+Known limits:
 
-Choose an output filesystem that supports hard links. Lith uses them to publish finished clips without replacing an existing file.
+- Lith records one screen at a time.
+- Clip lengths are approximate, because footage is stored in pieces of about two seconds.
+- There is no live microphone level meter.
 
-## Development checks
+## More detail
+
+<details>
+<summary>Where files are stored</summary>
+
+- **Clips:** `$XDG_VIDEOS_DIR/Lith`, or `~/Videos/Lith`. You can change this in Settings.
+- **Settings:** `$XDG_CONFIG_HOME/lith/settings.toml`, or `~/.config/lith/settings.toml`.
+- **Replay buffer:** a private folder under `$XDG_RUNTIME_DIR`, which is usually memory. If there is not enough room, Lith uses the cache folder on disk. The buffer is limited to 512 MiB, so high quality settings can shorten long replays. It is removed when you stop, and leftovers from a crash are cleaned up on the next start.
+
+</details>
+
+<details>
+<summary>What happens when something goes wrong</summary>
+
+- **The encoder crashes or stalls:** Lith restarts it and keeps the finished footage. **Automatic** then switches to software encoding. After repeated failures within a minute the buffer stops, but you can still save what it holds.
+- **The computer cannot keep up:** Lith drops frames instead of using more and more memory. Short stalls look like repeated frames, and stalls over two seconds leave a jump.
+- **A sound source disappears:** on Linux, Lith records silence and reconnects when it returns. If a source cannot start, recording continues without it.
+- **The screen size changes:** replays use the older footage until the new size has a finished piece. A continuous recording is split into separate clips.
+- **Lith crashes during a continuous recording:** turning on instant replay again recovers the copied footage. Recording also ends by itself when less than 512 MiB of disk space is left.
+
+</details>
+
+<details>
+<summary>Encoders and Smart Export</summary>
+
+Lith records H.264 video. **Automatic** tries VAAPI, then NVENC, then software encoding, using a short test each time. If you choose an encoder that does not work, Lith reports an error instead of switching.
+
+Smart Export writes an H.264 copy beside the original and keeps every audio track. Sizes use 1 MB = 1,000,000 bytes. Very small sizes can need several attempts or fail. You can edit the sizes under **Settings → Clips**.
+
+</details>
+
+<details>
+<summary>Audio options</summary>
+
+- **Desktop audio** is on by default. On Linux the source is `@DEFAULT_MONITOR@` or the name of a playback monitor.
+- **Chosen apps**, on Linux, records up to eight application streams at once.
+- **Audio tracks** can be **Mixed**, **Separate** or **Mixed + separate**. The last one puts the combined track first, so ordinary players still play everything.
+- **Microphone volume** changes only the recording, not your system's microphone level.
+
+</details>
+
+## Development
 
 ```sh
 cargo fmt --all -- --check
@@ -125,4 +204,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Project roadmaps and release notes are kept locally and are not included in the repository.
+`crates/client` is the application and `crates/shared` holds the screen capture code. `crates/server` is an unused scaffold. The interface uses the [Rubik](https://github.com/googlefonts/rubik) font under the SIL Open Font License, included in `crates/client/assets/fonts`.
+
+Tests marked `ignored` need a private PipeWire setup (`LITH_ISOLATED_PIPEWIRE=1`) or run for a minute, for example:
+
+```sh
+LITH_TEST_ENCODER=VAAPI cargo test --release -p lith-client sustains_1080p60 -- --ignored --nocapture
+```
+
+Changes are listed in the [changelog](CHANGELOG.md).

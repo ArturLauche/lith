@@ -1,4 +1,4 @@
-use super::{Format, FrameMessage, packed_frame};
+use super::{Format, FrameGate, FrameMessage, Pacer, packed_frame};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,14 +16,14 @@ use windows_capture::settings::{
 pub struct CaptureSession {
     control: Option<CaptureControl<Handler, io::Error>>,
     receiver: Receiver<FrameMessage>,
-    queued: Arc<AtomicBool>,
+    queued: Arc<FrameGate>,
 }
 
 impl CaptureSession {
     /// Start capture of the primary display with the Windows capture indicator.
     pub fn start_primary(fps: u32) -> io::Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel(2);
-        let queued = Arc::new(AtomicBool::new(false));
+        let queued = Arc::new(FrameGate::new(fps));
+        let (sender, receiver) = queued.channel();
         let control = start(fps, sender, queued.clone())?;
         Ok(Self {
             control: Some(control),
@@ -35,7 +35,7 @@ impl CaptureSession {
     pub fn recv_timeout(&self, timeout: Duration) -> Result<FrameMessage, RecvTimeoutError> {
         let message = self.receiver.recv_timeout(timeout);
         if matches!(message, Ok(FrameMessage::Frame(..))) {
-            self.queued.store(false, Ordering::Relaxed);
+            self.queued.release();
         }
         if matches!(message, Err(RecvTimeoutError::Timeout))
             && self
@@ -75,7 +75,7 @@ impl Drop for CaptureSession {
 pub fn capture_primary(
     fps: u32,
     sender: SyncSender<FrameMessage>,
-    queued: Arc<AtomicBool>,
+    queued: Arc<FrameGate>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
     if stop.load(Ordering::Relaxed) {
@@ -95,7 +95,7 @@ pub fn capture_primary(
 fn start(
     fps: u32,
     sender: SyncSender<FrameMessage>,
-    queued: Arc<AtomicBool>,
+    queued: Arc<FrameGate>,
 ) -> io::Result<CaptureControl<Handler, io::Error>> {
     if !(1..=120).contains(&fps) {
         return Err(io::Error::new(
@@ -111,36 +111,30 @@ fn start(
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        (
-            sender,
-            queued,
-            Duration::from_secs_f64(1.0 / f64::from(fps)),
-        ),
+        (sender, queued, Pacer::new(fps)),
     );
     Handler::start_free_threaded(settings).map_err(io::Error::other)
 }
 
 struct Handler {
     sender: SyncSender<FrameMessage>,
-    queued: Arc<AtomicBool>,
-    interval: Duration,
+    queued: Arc<FrameGate>,
     origin: Option<(i64, Instant)>,
-    due: Option<Instant>,
+    pacer: Pacer,
     format: Option<Format>,
 }
 
 impl GraphicsCaptureApiHandler for Handler {
-    type Flags = (SyncSender<FrameMessage>, Arc<AtomicBool>, Duration);
+    type Flags = (SyncSender<FrameMessage>, Arc<FrameGate>, Pacer);
     type Error = io::Error;
 
     fn new(context: Context<Self::Flags>) -> io::Result<Self> {
-        let (sender, queued, interval) = context.flags;
+        let (sender, queued, pacer) = context.flags;
         Ok(Self {
             sender,
             queued,
-            interval,
             origin: None,
-            due: None,
+            pacer,
             format: None,
         })
     }
@@ -161,13 +155,7 @@ impl GraphicsCaptureApiHandler for Handler {
         {
             return Err(io::Error::other("unsupported Windows capture format"));
         }
-        if let Some(previous) = self.format {
-            if previous != format {
-                return Err(io::Error::other(
-                    "Windows capture size changed; restart capture",
-                ));
-            }
-        } else {
+        if self.format != Some(format) {
             self.sender
                 .try_send(FrameMessage::Format(format))
                 .map_err(io::Error::other)?;
@@ -185,27 +173,25 @@ impl GraphicsCaptureApiHandler for Handler {
         let time = origin
             .checked_add(Duration::from_nanos(elapsed))
             .ok_or_else(|| io::Error::other("Windows capture timestamp overflow"))?;
-        if self.due.is_some_and(|due| time < due) || self.queued.load(Ordering::Relaxed) {
+        if !self.pacer.accepts(time) {
+            return Ok(());
+        }
+        if !self.queued.claim() {
+            // A fast screen must not count one lost frame several times.
+            self.pacer.advance(time);
             return Ok(());
         }
 
+        // Errors below end capture, so the claimed slot needs no release.
         let mut buffer = frame.buffer().map_err(io::Error::other)?;
         let pitch = i32::try_from(buffer.row_pitch()).map_err(io::Error::other)?;
         let bytes = buffer.as_raw_buffer();
         let pixels = packed_frame(bytes, 0, bytes.len(), pitch, format.width, format.height)
             .ok_or_else(|| io::Error::other("invalid Windows capture stride"))?;
-        self.queued.store(true, Ordering::Relaxed);
         match self.sender.try_send(FrameMessage::Frame(time, pixels)) {
-            Ok(()) => {
-                let due = self.due.unwrap_or(time);
-                self.due = Some(if time.duration_since(due) >= self.interval {
-                    time + self.interval
-                } else {
-                    due + self.interval
-                });
-            }
+            Ok(()) => self.pacer.advance(time),
             Err(mpsc::TrySendError::Disconnected(_)) => control.stop(),
-            Err(mpsc::TrySendError::Full(_)) => self.queued.store(false, Ordering::Relaxed),
+            Err(mpsc::TrySendError::Full(_)) => self.queued.release(),
         }
         Ok(())
     }

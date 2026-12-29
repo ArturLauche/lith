@@ -2,14 +2,16 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
 pub(crate) mod creative;
+pub(crate) mod edit;
 pub(crate) mod playback;
 
 const VERSION: u32 = 1;
+/// Projects with other videos in them, which older versions must not open as if they had none.
+const VERSION_EXTRA: u32 = 2;
 pub(crate) const WAVEFORM_WIDTH: u32 = 640;
 pub(crate) const WAVEFORM_HEIGHT: u32 = 96;
 const MAX_WAVEFORM_SECONDS: u64 = 10 * 60;
@@ -22,6 +24,12 @@ pub(crate) struct Project {
     pub media: PathBuf,
     pub duration_ns: u64,
     pub clips: Vec<TimelineClip>,
+    /// Clips stick together: trimming and moving leave no gaps.
+    #[serde(default = "on")]
+    pub magnet: bool,
+    /// Dragged edges snap to cuts, the playhead and other things.
+    #[serde(default = "on")]
+    pub snap: bool,
     #[serde(default = "default_master_volume")]
     pub master_volume: u8,
     #[serde(default)]
@@ -32,6 +40,10 @@ pub(crate) struct Project {
 
 fn default_master_volume() -> u8 {
     100
+}
+
+fn on() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -47,6 +59,40 @@ pub(crate) struct TimelineClip {
     pub position_ns: u64,
     pub source_in_ns: u64,
     pub source_out_ns: u64,
+    /// The video this is a part of, if it is not the clip that was opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Extra>,
+}
+
+/// Another video that was added to the timeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub(crate) struct Extra {
+    pub path: PathBuf,
+    pub duration_ns: u64,
+    /// The stream that is heard, if it has sound.
+    pub sound: Option<u32>,
+}
+
+impl Extra {
+    pub fn open(path: PathBuf, duration_ns: u64) -> Result<Self, String> {
+        let tracks = audio_tracks(&path)?;
+        Ok(Self {
+            // The first track is the mix, or the only one.
+            sound: tracks.first().map(|track| track.stream),
+            path,
+            duration_ns,
+        })
+    }
+}
+
+impl TimelineClip {
+    pub fn length_ns(&self) -> u64 {
+        self.source_out_ns - self.source_in_ns
+    }
+
+    pub fn end_ns(&self) -> u64 {
+        self.position_ns + self.length_ns()
+    }
 }
 
 impl Project {
@@ -54,8 +100,9 @@ impl Project {
         let project_path = project_path(&media);
         match fs::read_to_string(&project_path) {
             Ok(data) => {
-                let project: Self = toml::from_str(&data).map_err(|e| e.to_string())?;
+                let mut project: Self = toml::from_str(&data).map_err(|e| e.to_string())?;
                 project.validate()?;
+                project.clips.sort_by_key(|clip| clip.position_ns);
                 if fs::canonicalize(&project.media).map_err(|e| e.to_string())?
                     != fs::canonicalize(&media).map_err(|e| e.to_string())?
                 {
@@ -72,7 +119,10 @@ impl Project {
                         position_ns: 0,
                         source_in_ns: 0,
                         source_out_ns: duration_ns,
+                        extra: None,
                     }],
+                    magnet: true,
+                    snap: true,
                     master_volume: 100,
                     audio_tracks: Vec::new(),
                     creative: creative::Creative::default(),
@@ -97,7 +147,13 @@ impl Project {
             .map_err(|e| e.to_string())?
             .as_nanos();
         let temp = parent.join(format!(".lith-project-{}-{nonce}.tmp", std::process::id()));
-        let data = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let mut project = self.clone();
+        project.version = if project.extras().is_empty() {
+            VERSION
+        } else {
+            VERSION_EXTRA
+        };
+        let data = toml::to_string_pretty(&project).map_err(|e| e.to_string())?;
         let result = (|| {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
@@ -116,13 +172,63 @@ impl Project {
         result.map_err(|e: io::Error| e.to_string())
     }
 
+    /// A project that is only one sound track of a file.
+    pub fn of_track(media: PathBuf, duration_ns: u64, stream: u32) -> Self {
+        Self {
+            version: VERSION,
+            media,
+            duration_ns,
+            clips: Vec::new(),
+            magnet: true,
+            snap: true,
+            master_volume: 100,
+            audio_tracks: vec![AudioTrack {
+                stream,
+                title: String::new(),
+                volume: 100,
+                muted: false,
+            }],
+            creative: creative::Creative::default(),
+        }
+    }
+
+    /// Every other video on the timeline, once.
+    pub fn extras(&self) -> Vec<&Extra> {
+        let mut extras: Vec<&Extra> = Vec::new();
+        for extra in self.clips.iter().filter_map(|clip| clip.extra.as_ref()) {
+            if !extras.contains(&extra) {
+                extras.push(extra);
+            }
+        }
+        extras
+    }
+
+    /// The video that a clip is a part of, and its length.
+    pub fn source<'a>(&'a self, clip: &'a TimelineClip) -> (&'a Path, u64) {
+        clip.extra
+            .as_ref()
+            .map_or((self.media.as_path(), self.duration_ns), |extra| {
+                (extra.path.as_path(), extra.duration_ns)
+            })
+    }
+
+    /// The sound track that other videos are heard on: the first that is not a mix of the others.
+    pub fn extra_track(&self) -> Option<&AudioTrack> {
+        let mix = |track: &&AudioTrack| track.title.eq_ignore_ascii_case("mixed");
+        self.audio_tracks
+            .iter()
+            .find(|track| !mix(track))
+            .or_else(|| self.audio_tracks.first())
+    }
+
     pub fn set_trim(
         &mut self,
         index: usize,
         source_in_ns: u64,
         source_out_ns: u64,
     ) -> Result<(), String> {
-        if source_in_ns >= source_out_ns || source_out_ns > self.duration_ns {
+        let length_ns = self.clips.get(index).map(|clip| self.source(clip).1);
+        if source_in_ns >= source_out_ns || length_ns.is_some_and(|length| source_out_ns > length) {
             return Err("Trim bounds must be inside the source clip".into());
         }
         let clip = self.clips.get_mut(index).ok_or("Select a timeline clip")?;
@@ -152,6 +258,7 @@ impl Project {
                 position_ns: timeline_ns,
                 source_in_ns: source_split,
                 source_out_ns: clip.source_out_ns,
+                extra: clip.extra,
             },
         );
         Ok(index + 1)
@@ -165,27 +272,94 @@ impl Project {
         Ok(())
     }
 
-    pub fn reorder(&mut self, index: usize, offset: isize) -> Result<usize, String> {
-        if index >= self.clips.len() {
-            return Err("Select a timeline clip".into());
+    /// Swap a clip with the one before or after it.
+    pub fn reorder(&mut self, index: usize, later: bool) -> Result<usize, String> {
+        let first = if later {
+            Some(index)
+        } else {
+            index.checked_sub(1)
         }
-        let total_duration = self.clips.iter().try_fold(0u64, |total, clip| {
-            total.checked_add(clip.source_out_ns - clip.source_in_ns)
-        });
-        if total_duration.is_none() {
-            return Err("Reordered timeline duration overflows".into());
+        .filter(|first| first + 1 < self.clips.len())
+        .ok_or("Clip cannot move farther in that direction")?;
+        let [one, two] = &mut self.clips[first..first + 2] else {
+            unreachable!()
+        };
+        let (start, end) = (one.position_ns, two.end_ns());
+        two.position_ns = start;
+        one.position_ns = end - one.length_ns();
+        self.clips.swap(first, first + 1);
+        self.settle()?;
+        Ok(if later { index + 1 } else { index - 1 })
+    }
+
+    /// Trim a clip. With the magnet later ones move up; without it others stay where they are,
+    /// and the clip ends where they begin.
+    pub fn trim(&mut self, index: usize, start_ns: u64, end_ns: u64) -> Result<(), String> {
+        let (before, after) = self.room(index);
+        let clip = self.clips.get(index).ok_or("Select a timeline clip")?;
+        let (mut start_ns, mut end_ns) = (start_ns, end_ns);
+        let mut position_ns = clip.position_ns;
+        if !self.magnet {
+            // Where the source begins on the timeline, which may be before zero.
+            let first = clip.position_ns as i64 - clip.source_in_ns as i64;
+            start_ns = start_ns.max((before - first).max(0) as u64);
+            end_ns = end_ns.min((after - first).max(0) as u64);
+            position_ns = (first + start_ns as i64) as u64;
         }
-        let destination = index
-            .checked_add_signed(offset)
-            .filter(|next| *next < self.clips.len())
-            .ok_or("Clip cannot move farther in that direction")?;
-        self.clips.swap(index, destination);
+        // Overlays are fitted to the new length before they are checked again.
+        let creative = std::mem::take(&mut self.creative);
+        let result = self.set_trim(index, start_ns, end_ns);
+        self.creative = creative;
+        result?;
+        self.clips[index].position_ns = position_ns;
+        self.settle()
+    }
+
+    /// Times that a clip must stay between: nothing with the magnet, else its neighbours.
+    fn room(&self, index: usize) -> (i64, i64) {
+        if self.magnet {
+            return (i64::MIN, i64::MAX);
+        }
+        let before = index
+            .checked_sub(1)
+            .and_then(|before| self.clips.get(before))
+            .map_or(0, |clip| clip.end_ns() as i64);
+        let after = self.clips.get(index + 1);
+        (
+            before,
+            after.map_or(i64::MAX, |clip| clip.position_ns as i64),
+        )
+    }
+
+    /// Delete a clip.
+    pub fn cut(&mut self, index: usize) -> Result<(), String> {
+        if self.clips.len() == 1 {
+            return Err("A video needs at least one clip".into());
+        }
+        self.remove(index)?;
+        self.settle()
+    }
+
+    pub fn set_magnet(&mut self, on: bool) -> Result<(), String> {
+        self.magnet = on;
+        self.settle()
+    }
+
+    /// Close gaps if the magnet is on, and fit overlays and music into the new length.
+    fn settle(&mut self) -> Result<(), String> {
+        if self.magnet {
+            self.close_gaps();
+        }
+        self.creative.fit(self.timeline_duration_ns());
+        self.validate()
+    }
+
+    fn close_gaps(&mut self) {
         let mut position_ns = 0;
         for clip in &mut self.clips {
             clip.position_ns = position_ns;
-            position_ns += clip.source_out_ns - clip.source_in_ns;
+            position_ns += clip.length_ns();
         }
-        Ok(destination)
     }
 
     pub fn timeline_duration_ns(&self) -> u64 {
@@ -196,15 +370,15 @@ impl Project {
             .unwrap_or(0)
     }
 
-    pub fn timeline_to_source_ns(&self, timeline_ns: u64) -> Option<u64> {
+    pub fn timeline_to_source(&self, timeline_ns: u64) -> Option<(&Path, u64)> {
         self.clips
             .iter()
             .filter_map(|clip| {
                 let end = clip.position_ns + clip.source_out_ns - clip.source_in_ns;
-                (timeline_ns >= clip.position_ns && timeline_ns < end).then_some((
-                    clip.position_ns,
-                    clip.source_in_ns + timeline_ns - clip.position_ns,
-                ))
+                (timeline_ns >= clip.position_ns && timeline_ns < end).then(|| {
+                    let source = clip.source_in_ns + timeline_ns - clip.position_ns;
+                    (clip.position_ns, (self.source(clip).0, source))
+                })
             })
             .min_by_key(|(position, _)| *position)
             .map(|(_, source)| source)
@@ -217,7 +391,7 @@ impl Project {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.version != VERSION {
+        if ![VERSION, VERSION_EXTRA].contains(&self.version) {
             return Err(format!("Unsupported Lith project version {}", self.version));
         }
         if self.media.as_os_str().is_empty() || self.duration_ns == 0 {
@@ -227,7 +401,7 @@ impl Project {
             return Err("Project timelines are limited to 256 clips".into());
         }
         for clip in &self.clips {
-            if clip.source_in_ns >= clip.source_out_ns || clip.source_out_ns > self.duration_ns {
+            if clip.source_in_ns >= clip.source_out_ns || clip.source_out_ns > self.source(clip).1 {
                 return Err("Timeline clip has invalid source bounds".into());
             }
             clip.position_ns
@@ -346,7 +520,7 @@ pub(crate) fn waveform(project: &Project) -> Result<Option<Vec<u8>>, String> {
         })
         .collect::<Vec<_>>();
     let filters = format!(
-        "{};{}amix=inputs={}:duration=longest,volume={},atrim=duration=600,aformat=channel_layouts=mono,aresample=8000,showwavespic=s={WAVEFORM_WIDTH}x{WAVEFORM_HEIGHT}:draw=scale,format=rgba",
+        "{};{}amix=inputs={}:duration=longest:normalize=0,volume={},atrim=duration=600,aformat=channel_layouts=mono,aresample=8000,showwavespic=s={WAVEFORM_WIDTH}x{WAVEFORM_HEIGHT}:draw=scale:colors=0xC6B5ED,format=rgba",
         inputs.join(";"),
         (0..tracks.len())
             .map(|index| format!("[a{index}]"))
@@ -377,15 +551,25 @@ pub(crate) fn waveform(project: &Project) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(output.stdout))
 }
 
+#[cfg(test)]
 pub(crate) fn render_trim(project: &Project) -> Result<PathBuf, String> {
-    render_project(project, None)
+    render_project(project, None, &|_| {})
+}
+
+/// Render the timeline beside its source, reporting the percentage that is done.
+pub(crate) fn render(project: &Project, progress: &dyn Fn(u32)) -> Result<PathBuf, String> {
+    render_project(project, None, progress)
 }
 
 pub(crate) fn render_preview(project: &Project, cache_dir: &Path) -> Result<PathBuf, String> {
-    render_project(project, Some(cache_dir))
+    render_project(project, Some(cache_dir), &|_| {})
 }
 
-fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathBuf, String> {
+fn render_project(
+    project: &Project,
+    preview_dir: Option<&Path>,
+    progress: &dyn Fn(u32),
+) -> Result<PathBuf, String> {
     let preview = preview_dir.is_some();
     let project = project.clone().with_audio_tracks()?;
     project.validate()?;
@@ -438,6 +622,23 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
         .filter(|track| !track.muted && track.volume > 0)
         .collect::<Vec<_>>();
     project.creative.validate_assets()?;
+    let extras = project.extras();
+    let extra_paths = extras
+        .iter()
+        .map(|extra| {
+            fs::canonicalize(&extra.path)
+                .map_err(|error| format!("{} is missing: {error}", extra.path.display()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // Everything in one video has the shape and the frame rate of the clip that was opened.
+    let shape = if extras.is_empty() {
+        None
+    } else {
+        Some(shape(&source)?)
+    };
+    let extra_volume = project
+        .extra_track()
+        .map_or(100, |track| if track.muted { 0 } else { track.volume });
     let image_paths = project.creative.image_paths()?;
     let background_path = project.creative.background_audio_path()?;
     if active.len() > MAX_WAVEFORM_TRACKS {
@@ -468,7 +669,9 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
             return Err("Background audio trim exceeds the media duration".into());
         }
     }
-    let expected_audio = usize::from(!active.is_empty() || background_path.is_some());
+    let heard = |extra: &Extra| extra.sound.filter(|_| extra_volume > 0);
+    let sounding = !active.is_empty() || extras.iter().any(|extra| heard(extra).is_some());
+    let expected_audio = usize::from(sounding || background_path.is_some());
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -481,13 +684,37 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
     let result = (|| {
         project.creative.write_text_files(&scratch)?;
         let mut filters = Vec::new();
-        let video_inputs = clips
-            .iter()
-            .enumerate()
-            .map(|(index, _)| format!("[vsrc{index}]"))
-            .collect::<String>();
-        filters.push(format!("[0:v:0]split={}{}", clips.len(), video_inputs));
-        if !active.is_empty() {
+        let image_start = 1;
+        let background_input = image_start + image_paths.len();
+        let extra_input = background_input + usize::from(background_path.is_some());
+        // The input of each clip's video: the opened clip, or one of the others.
+        let input = |clip: &TimelineClip| match &clip.extra {
+            None => 0,
+            Some(extra) => {
+                extra_input + extras.iter().position(|other| *other == extra).unwrap_or(0)
+            }
+        };
+        let of = |number: usize, label: &str| {
+            clips
+                .iter()
+                .enumerate()
+                .filter(|(_, clip)| input(clip) == number)
+                .map(|(index, _)| format!("[{label}{index}]"))
+                .collect::<Vec<_>>()
+        };
+        let same = shape.as_deref().unwrap_or("null");
+        for number in std::iter::once(0).chain(extra_input..extra_input + extras.len()) {
+            let outputs = of(number, "vsrc");
+            if !outputs.is_empty() {
+                filters.push(format!(
+                    "[{number}:v:0]{same},split={}{}",
+                    outputs.len(),
+                    outputs.concat()
+                ));
+            }
+        }
+        let outputs = of(0, "mix");
+        if !active.is_empty() && !outputs.is_empty() {
             filters.extend(active.iter().enumerate().map(|(index, track)| {
                 format!(
                     "[0:{}]volume={}[a{index}]",
@@ -496,22 +723,25 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
                 )
             }));
             filters.push(format!(
-                "{}amix=inputs={}:duration=longest:dropout_transition=0[mixbase]",
+                "{}amix=inputs={}:duration=longest:normalize=0,asplit={}{}",
                 (0..active.len())
                     .map(|index| format!("[a{index}]"))
                     .collect::<String>(),
                 active.len(),
+                outputs.len(),
+                outputs.concat(),
             ));
-            if clips.len() > 1 {
+        }
+        for (index, extra) in extras.iter().enumerate() {
+            let number = extra_input + index;
+            let outputs = of(number, "mix");
+            if let Some(stream) = heard(extra) {
                 filters.push(format!(
-                    "[mixbase]asplit={}{}",
-                    clips.len(),
-                    (0..clips.len())
-                        .map(|index| format!("[mix{index}]"))
-                        .collect::<String>(),
+                    "[{number}:{stream}]volume={},aresample=48000,aformat=channel_layouts=stereo,asplit={}{}",
+                    f64::from(extra_volume) / 100.0,
+                    outputs.len(),
+                    outputs.concat(),
                 ));
-            } else {
-                filters.push("[mixbase]anull[mix0]".into());
             }
         }
         let mut concat_inputs = Vec::new();
@@ -529,24 +759,35 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
                     format!(",tpad=start_mode=add:start_duration={gap:.9}:color=black")
                 },
             ));
-            if !active.is_empty() {
-                filters.push(format!(
-                    "[mix{index}]atrim=start={:.9}:end={:.9},asetpts=PTS-STARTPTS{}[a{index}]",
-                    clip.source_in_ns as f64 / 1e9,
-                    clip.source_out_ns as f64 / 1e9,
-                    if gap_ns == 0 {
-                        String::new()
-                    } else {
-                        format!(",adelay={}:all=1", gap_ns.div_ceil(1_000_000))
-                    },
-                ));
-                concat_inputs.push(format!("[v{index}][a{index}]"));
+            if sounding {
+                let delay = if gap_ns == 0 {
+                    String::new()
+                } else {
+                    format!(",adelay={}:all=1", gap_ns.div_ceil(1_000_000))
+                };
+                let silent = match &clip.extra {
+                    None => active.is_empty(),
+                    Some(extra) => heard(extra).is_none(),
+                };
+                filters.push(if silent {
+                    format!(
+                        "anullsrc=r=48000:cl=stereo,atrim=duration={:.9}{delay}[sound{index}]",
+                        clip.length_ns() as f64 / 1e9
+                    )
+                } else {
+                    format!(
+                        "[mix{index}]atrim=start={:.9}:end={:.9},asetpts=PTS-STARTPTS{delay}[sound{index}]",
+                        clip.source_in_ns as f64 / 1e9,
+                        clip.source_out_ns as f64 / 1e9,
+                    )
+                });
+                concat_inputs.push(format!("[v{index}][sound{index}]"));
             } else {
                 concat_inputs.push(format!("[v{index}]"));
             }
             timeline_position_ns = clip.position_ns + clip.source_out_ns - clip.source_in_ns;
         }
-        if !active.is_empty() {
+        if sounding {
             filters.push(format!(
                 "{}concat=n={}:v=1:a=1[vout][aout]",
                 concat_inputs.concat(),
@@ -559,36 +800,34 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
                 clips.len(),
             ));
         }
-        let image_start = 1;
-        let background_input = image_start + image_paths.len();
         let (creative_video_filters, creative_video) =
             project.creative.video_filters("vout", image_start);
         filters.extend(creative_video_filters);
         let video_output = format!("[{creative_video}]");
         let audio_source = if expected_audio == 1 {
-            if active.is_empty() {
-                "creativebg"
-            } else {
-                "aout"
-            }
+            if sounding { "aout" } else { "creativebg" }
         } else {
             ""
         };
         if let Some(background_filter) = project.creative.background_audio_filter(background_input)
         {
             filters.push(background_filter);
-            if !active.is_empty() {
-                filters.push("[aout][creativebg]amix=inputs=2:duration=longest:dropout_transition=0[creativea]".into());
+            if sounding {
+                filters.push(
+                    "[aout][creativebg]amix=inputs=2:duration=longest:normalize=0[creativea]"
+                        .into(),
+                );
             }
         }
         if expected_audio == 1 {
-            let source = if background_path.is_some() && !active.is_empty() {
+            let source = if background_path.is_some() && sounding {
                 "creativea"
             } else {
                 audio_source
             };
+            // Pad to the full timeline: the preview clock follows audio and would stop early.
             filters.push(format!(
-                "[{source}]atrim=duration={expected_duration:.9},volume={}[mastera]",
+                "[{source}]apad,atrim=duration={expected_duration:.9},volume={},alimiter=limit=1:level=0:latency=1[mastera]",
                 f64::from(project.master_volume) / 100.0
             ));
         }
@@ -624,6 +863,9 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
         if let Some(path) = &background_path {
             command.arg("-i").arg(path);
         }
+        for path in &extra_paths {
+            command.arg("-i").arg(path);
+        }
         command
             .current_dir(&scratch)
             .args(["-filter_complex", &filters.join(";")])
@@ -642,14 +884,24 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
         }
         command.args(["-c:a", "aac", "-b:a", if preview { "96k" } else { "160k" }]);
         command
+            .args(["-progress", "pipe:1", "-nostats"])
             .args(["-movflags", "+faststart", "-f", "mp4", "-y"])
-            .arg(&temp)
-            .stdout(Stdio::null());
-        let output =
-            crate::platform::media_output(&mut command, std::time::Duration::from_secs(120))
-                .map_err(|e| e.to_string())?;
-        if !output.status.success() || !fs::metadata(&temp).is_ok_and(|metadata| metadata.len() > 0)
-        {
+            .arg(&temp);
+        let status = crate::platform::media_progress(
+            &mut command,
+            std::time::Duration::from_secs(30 * 60),
+            |line| {
+                if let Some(us) = line
+                    .strip_prefix("out_time_us=")
+                    .and_then(|value| value.parse::<f64>().ok())
+                {
+                    // The rest of the bar is checking the finished file.
+                    progress((us / 1e4 / expected_duration).clamp(0.0, 95.0) as u32);
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        if !status.success() || !fs::metadata(&temp).is_ok_and(|metadata| metadata.len() > 0) {
             return Err("FFmpeg could not render the trimmed clip".into());
         }
         let mut probe = Command::new("ffprobe");
@@ -718,7 +970,37 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
     result
 }
 
-fn project_path(media: &Path) -> PathBuf {
+/// A filter that gives any video the size and frame rate of this one, with black borders.
+fn shape(media: &Path) -> Result<String, String> {
+    let mut command = Command::new("ffprobe");
+    command
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+        .args(["stream=width,height,avg_frame_rate", "-of", "csv=p=0"])
+        .arg(media);
+    let output = crate::platform::media_output(&mut command, std::time::Duration::from_secs(10))
+        .map_err(|e| e.to_string())?;
+    let details = String::from_utf8_lossy(&output.stdout);
+    let mut fields = details.trim().split(',');
+    let mut size = || fields.next()?.parse::<u32>().ok().filter(|size| *size > 0);
+    let (Some(width), Some(height)) = (size(), size()) else {
+        return Err("Could not read the size of the clip".into());
+    };
+    let rate = fields
+        .next()
+        .filter(|rate| {
+            rate.split_once('/').is_some_and(|(frames, seconds)| {
+                [frames, seconds]
+                    .iter()
+                    .all(|part| part.parse::<u32>().is_ok_and(|part| part > 0))
+            })
+        })
+        .unwrap_or("30/1");
+    Ok(format!(
+        "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={rate},format=yuv420p"
+    ))
+}
+
+pub(crate) fn project_path(media: &Path) -> PathBuf {
     media.with_extension("lithproj")
 }
 
@@ -758,6 +1040,8 @@ mod tests {
             media: "clip.mp4".into(),
             duration_ns: 20,
             clips,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -770,19 +1054,20 @@ mod tests {
             position_ns: 2,
             source_in_ns: 4,
             source_out_ns: 12,
+            extra: None,
         }]);
-        assert_eq!(project.timeline_to_source_ns(3), Some(5));
-        assert_eq!(project.timeline_to_source_ns(1), None);
+        assert_eq!(project.timeline_to_source(3).map(|at| at.1), Some(5));
+        assert_eq!(project.timeline_to_source(1), None);
         let right = project.split(0, 5).unwrap();
         assert_eq!(right, 1);
         assert_eq!(project.clips[0].source_out_ns, 7);
         assert_eq!(project.clips[1].source_in_ns, 7);
-        assert_eq!(project.timeline_to_source_ns(6), Some(8));
+        assert_eq!(project.timeline_to_source(6).map(|at| at.1), Some(8));
         project.set_trim(1, 8, 11).unwrap();
         assert_eq!(project.timeline_duration_ns(), 8);
         project.remove(0).unwrap();
         assert_eq!(project.clips.len(), 1);
-        assert_eq!(project.timeline_to_source_ns(5), Some(8));
+        assert_eq!(project.timeline_to_source(5).map(|at| at.1), Some(8));
     }
 
     #[test]
@@ -791,19 +1076,31 @@ mod tests {
             position_ns: 4,
             source_in_ns: 0,
             source_out_ns: 3,
+            extra: None,
         };
         let second = TimelineClip {
             position_ns: 10,
             source_in_ns: 6,
             source_out_ns: 10,
+            extra: None,
         };
         let mut project = model_project(vec![first.clone(), second.clone()]);
         let encoded = toml::to_string(&project).unwrap();
         let decoded: Project = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.clips, vec![first, second]);
-        assert_eq!(project.reorder(1, -1).unwrap(), 0);
+        assert_eq!(project.reorder(1, false).unwrap(), 0);
         assert_eq!(project.clips[0].position_ns, 0);
         assert_eq!(project.clips[1].position_ns, 4);
+
+        // Without the magnet the gap between them stays.
+        project.magnet = false;
+        project.clips[1].position_ns = 9;
+        assert_eq!(project.reorder(0, true).unwrap(), 1);
+        let positions: Vec<_> = project.clips.iter().map(|clip| clip.position_ns).collect();
+        assert_eq!(positions, [0, 8]);
+        assert!(project.reorder(1, true).is_err());
+        project.set_magnet(true).unwrap();
+        assert_eq!(project.clips[1].position_ns, 3);
     }
 
     #[test]
@@ -812,6 +1109,7 @@ mod tests {
             position_ns: 0,
             source_in_ns: 0,
             source_out_ns: 1,
+            extra: None,
         };
         let mut project = model_project(vec![clip.clone(); MAX_TIMELINE_CLIPS]);
         assert!(project.split(0, 0).is_err());
@@ -1074,6 +1372,8 @@ mod tests {
             version: VERSION,
             media: media.clone(),
             duration_ns: 10_000_000_000,
+            magnet: true,
+            snap: true,
             master_volume: 75,
             audio_tracks: vec![AudioTrack {
                 stream: 2,
@@ -1086,6 +1386,7 @@ mod tests {
                 position_ns: 2_000_000_000,
                 source_in_ns: 1_000_000_000,
                 source_out_ns: 5_000_000_000,
+                extra: None,
             }],
         };
         project.save().unwrap();
@@ -1102,6 +1403,8 @@ mod tests {
             version: VERSION,
             media: "clip.mp4".into(),
             duration_ns: 10,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1109,10 +1412,11 @@ mod tests {
                 position_ns: 0,
                 source_in_ns: 4,
                 source_out_ns: 4,
+                extra: None,
             }],
         };
         assert!(project.validate().is_err());
-        project.version = VERSION + 1;
+        project.version = VERSION_EXTRA + 1;
         project.clips[0].source_out_ns = 5;
         assert!(project.validate().is_err());
     }
@@ -1134,6 +1438,7 @@ mod tests {
             position_ns: 0,
             source_in_ns: 0,
             source_out_ns: 10,
+            extra: None,
         }]);
         project.creative = creative::Creative {
             overlays: vec![creative::Overlay::Text(creative::TextOverlay {
@@ -1174,6 +1479,8 @@ mod tests {
             version: VERSION,
             media: media.clone(),
             duration_ns: 8,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1181,6 +1488,7 @@ mod tests {
                 position_ns: 2,
                 source_in_ns: 1,
                 source_out_ns: 4,
+                extra: None,
             }],
         };
         project.save().unwrap();
@@ -1211,6 +1519,8 @@ mod tests {
             version: VERSION,
             media: media.clone(),
             duration_ns: 2_000_000_000,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1218,6 +1528,7 @@ mod tests {
                 position_ns: 0,
                 source_in_ns: 0,
                 source_out_ns: 2_000_000_000,
+                extra: None,
             }],
         }
         .with_audio_tracks()
@@ -1238,6 +1549,8 @@ mod tests {
             version: VERSION,
             media: silence,
             duration_ns: 2_000_000_000,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1245,6 +1558,7 @@ mod tests {
                 position_ns: 0,
                 source_in_ns: 0,
                 source_out_ns: 2_000_000_000,
+                extra: None,
             }],
         }
         .with_audio_tracks()
@@ -1257,6 +1571,8 @@ mod tests {
             version: VERSION,
             media: mixed,
             duration_ns: 2_000_000_000,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1264,6 +1580,7 @@ mod tests {
                 position_ns: 0,
                 source_in_ns: 0,
                 source_out_ns: 2_000_000_000,
+                extra: None,
             }],
         }
         .with_audio_tracks()
@@ -1277,6 +1594,8 @@ mod tests {
             version: VERSION,
             media: ambiguous,
             duration_ns: 2_000_000_000,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1284,6 +1603,7 @@ mod tests {
                 position_ns: 0,
                 source_in_ns: 0,
                 source_out_ns: 2_000_000_000,
+                extra: None,
             }],
         }
         .with_audio_tracks()
@@ -1311,6 +1631,8 @@ mod tests {
             version: VERSION,
             media: media.clone(),
             duration_ns: 10_000_000_000,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1318,6 +1640,7 @@ mod tests {
                 position_ns: 0,
                 source_in_ns: 0,
                 source_out_ns: 10_000_000_000,
+                extra: None,
             }],
         };
         project.set_trim(0, 2_000_000_000, 7_000_000_000).unwrap();
@@ -1376,6 +1699,8 @@ mod tests {
             version: VERSION,
             media: media.clone(),
             duration_ns: 3_000_000_000,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1383,6 +1708,7 @@ mod tests {
                 position_ns: 0,
                 source_in_ns: 500_000_000,
                 source_out_ns: 1_500_000_000,
+                extra: None,
             }],
         };
         let project = project.with_audio_tracks().unwrap();
@@ -1451,6 +1777,68 @@ mod tests {
     }
 
     #[test]
+    fn other_videos_take_the_shape_of_the_clip_and_keep_their_sound() {
+        let root = std::env::temp_dir().join(format!("lith-extras-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let make = |name: &str, args: &str| {
+            let path = root.join(name);
+            let mut command = Command::new("ffmpeg");
+            command
+                .args(["-v", "error"])
+                .args(args.split(' '))
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+                .arg(&path);
+            let limit = std::time::Duration::from_secs(20);
+            let output = crate::platform::media_output(&mut command, limit).unwrap();
+            assert!(output.status.success(), "{output:?}");
+            path
+        };
+        let red = "-f lavfi -i color=red:s=320x180:r=30:d=2";
+        let media = make("clip.mp4", red);
+        let loud = make(
+            "loud.mp4",
+            "-f lavfi -i color=blue:s=200x200:r=25:d=2 -f lavfi -i sine=f=440:r=44100:d=2 -shortest",
+        );
+        let quiet = make("quiet.mkv", "-f lavfi -i color=lime:s=640x360:r=60:d=1");
+        let (two, one) = (2_000_000_000, 1_000_000_000);
+        let mut project = Project::open_or_create(media, two).unwrap();
+        let loud = Extra::open(loud, two).unwrap();
+        let quiet = Extra::open(quiet, one).unwrap();
+        assert!(loud.sound.is_some() && quiet.sound.is_none());
+        edit::insert(&mut project, Some(loud.clone()), 9 * one).unwrap();
+        edit::insert(&mut project, Some(quiet), 9 * one).unwrap();
+        // The same video twice, once in part.
+        edit::insert(&mut project, Some(loud), 9 * one).unwrap();
+        project.trim(3, one, two).unwrap();
+        assert_eq!(project.timeline_to_source(5 * one + 1).unwrap().1, one + 1);
+        // It is all still there after closing and opening the clip.
+        project.save().unwrap();
+        let mut saved = Project::open_or_create(project.media.clone(), two).unwrap();
+        assert_eq!(saved.version, VERSION_EXTRA);
+        saved.version = VERSION;
+        assert_eq!(saved, project);
+
+        let rendered = render_trim(&project).unwrap();
+        let seen = [1.0, 3.0, 4.5, 5.5].map(|at| pixel_at(&rendered, at));
+        for (pixel, channel) in seen.iter().zip([0, 2, 1, 2]) {
+            assert!(pixel[channel] > 150, "{seen:?}");
+        }
+        assert!(mean_volume_between(&rendered, 0.2, 1.8) < -60.0);
+        assert!(mean_volume_between(&rendered, 2.2, 3.8) > -30.0);
+        assert!(mean_volume_between(&rendered, 4.2, 4.8) < -60.0);
+        assert!(mean_volume_between(&rendered, 5.2, 5.8) > -30.0);
+        // A square video has black borders in a wide one.
+        let frame = frame_at(&rendered, 3.0);
+        assert_eq!(frame.len(), 320 * 180 * 3);
+        assert!(
+            frame[90 * 320 * 3..][..3]
+                .iter()
+                .all(|channel| *channel < 20)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn renders_repeated_ranges_in_timeline_order_with_black_gaps() {
         let root = std::env::temp_dir().join(format!(
             "lith-timeline-render-{}-{}",
@@ -1473,18 +1861,23 @@ mod tests {
                     position_ns: 0,
                     source_in_ns: 1_000_000_000,
                     source_out_ns: 2_000_000_000,
+                    extra: None,
                 },
                 TimelineClip {
                     position_ns: 2_000_000_000,
                     source_in_ns: 0,
                     source_out_ns: 1_000_000_000,
+                    extra: None,
                 },
                 TimelineClip {
                     position_ns: 3_000_000_000,
                     source_in_ns: 1_000_000_000,
                     source_out_ns: 2_000_000_000,
+                    extra: None,
                 },
             ],
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1616,7 +2009,10 @@ mod tests {
                 position_ns: 0,
                 source_in_ns: 0,
                 source_out_ns: 2_000_000_000,
+                extra: None,
             }],
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative {
@@ -1737,7 +2133,10 @@ mod tests {
                 position_ns: 0,
                 source_in_ns: 0,
                 source_out_ns: 2_000_000_000,
+                extra: None,
             }],
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative {

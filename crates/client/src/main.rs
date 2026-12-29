@@ -1,71 +1,50 @@
-#[cfg(any(windows, test))]
-mod hotkey;
-#[cfg(windows)]
-use hotkey::shortcut_task;
+mod backend;
+mod desktop;
+#[cfg(target_os = "linux")]
+mod drops;
 mod encoder;
 mod game_detection;
+mod hotkey;
 mod platform;
 mod recorder;
 mod smart_export;
+mod status;
 mod studio;
+#[cfg(target_os = "linux")]
+mod tray;
 mod ui;
 
-#[cfg(unix)]
-use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
-#[cfg(unix)]
-use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
-#[cfg(unix)]
-use ashpd::desktop::{PersistMode, Session, SessionPortal};
-#[cfg(unix)]
-use futures_util::StreamExt;
-use recorder::{FfmpegRecorder, MicrophoneMuteStatus, Settings};
+use backend::Command;
+use status::{Board, Request, Status};
 #[cfg(unix)]
 use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
+#[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 #[cfg(unix)]
 use std::time::Duration;
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
-
-#[derive(Default, Clone)]
-pub struct Status {
-    pub state: String,
-    pub notice: String,
-    pub available_seconds: f64,
-    pub buffer_bytes: u64,
-    pub target_seconds: u32,
-    pub encoder: String,
-    pub audio: String,
-    pub microphone_mute: MicrophoneMuteStatus,
-    pub shortcut: String,
-    pub shortcut_hint: String,
-    pub exporting: bool,
-    pub export_revision: u64,
-    pub last_export: Option<PathBuf>,
-}
-
-pub enum Command {
-    Start(Settings),
-    Stop,
-    SetMicrophoneMute(bool),
-    SetAutoGameDetection(bool),
-    Save(Option<oneshot::Sender<Result<PathBuf, String>>>),
-    Shutdown,
-}
+use tokio::sync::mpsc;
+#[cfg(unix)]
+use tokio::sync::oneshot;
+use ui::preferences::Preferences;
 
 fn main() -> iced::Result {
+    let background =
+        cfg!(target_os = "linux") && std::env::args().nth(1).as_deref() == Some("--background");
     #[cfg(unix)]
-    if std::env::args().nth(1).is_some() {
+    if !background && std::env::args().nth(1).is_some() {
         let result = match std::env::args().nth(1).as_deref() {
-            Some("save") => cli_save(),
+            Some("save") => ask_running(b"save\n"),
+            Some("toggle") => ask_running(b"togl\n"),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "usage: lith-client [save]",
+                "usage: lith-client [save | toggle | --background]",
             )),
         };
         match result {
@@ -82,33 +61,108 @@ fn main() -> iced::Result {
         eprintln!("Windows replay is controlled from the Lith window");
         std::process::exit(1);
     }
+    // One copy runs at a time; opening Lith again brings its window back.
+    #[cfg(unix)]
+    let Some(lock) = claim_instance() else {
+        return Ok(());
+    };
     let (sender, receiver) = mpsc::unbounded_channel();
-    let status = Arc::new(Mutex::new(Status {
+    let board = Arc::new(Board::new(Status {
         state: "Stopped".into(),
-        shortcut: shortcut_status().into(),
         ..Status::default()
     }));
-    let backend_status = status.clone();
-    let backend_sender = sender.clone();
-    let backend = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().expect("Tokio runtime");
-        if let Err(e) = runtime.block_on(run_backend(
-            receiver,
-            backend_sender,
-            backend_status.clone(),
-        )) {
-            backend_status.lock().unwrap().notice = e.to_string();
-        }
+    let preferences = ui::preferences::load().unwrap_or_else(|error| {
+        let mut status = board.lock();
+        status.warn(format!("Could not load your settings: {error}"));
+        // Defaults are in use, so do not stay hidden.
+        status.requests.push(Request::Reveal);
+        Preferences::default()
     });
-    let result = ui::run(sender.clone(), status);
-    let _ = sender.send(Command::Shutdown);
+    let backend = {
+        let (sender, board, preferences) = (sender.clone(), board.clone(), preferences.clone());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("Tokio runtime");
+            runtime.block_on(backend::run(
+                receiver,
+                sender,
+                board,
+                preferences,
+                background,
+            ));
+            // Held until every recording is finished, so a new copy cannot start before that.
+            #[cfg(unix)]
+            drop(lock);
+        })
+    };
+    // Recording must outlive a window that crashes or loses its connection to the desktop.
+    let window = std::panic::AssertUnwindSafe(|| {
+        ui::run(sender.clone(), board.clone(), preferences, background)
+    });
+    let result = std::panic::catch_unwind(window);
+    if matches!(result, Ok(Ok(()))) || board.lock().closing {
+        let _ = sender.send(Command::Shutdown);
+    } else {
+        lose_window(&board);
+    }
     drop(sender);
     let _ = backend.join();
-    result
+    result.unwrap_or(Ok(()))
+}
+
+/// Say that the window is gone, and let the recorder run until its work is done.
+fn lose_window(board: &Board) {
+    let live = {
+        let mut status = board.lock();
+        status.window_lost = true;
+        status.state != "Stopped" || status.kept_until.is_some()
+    };
+    if live && let Ok(runtime) = tokio::runtime::Runtime::new() {
+        runtime.block_on(desktop::notify(
+            "Lith's window crashed",
+            "Instant replay still runs and your shortcuts work. Turn replay off to close Lith, then open it again.",
+        ));
+    }
+}
+
+/// Take the lock that only one copy of Lith holds, or show the copy that has it.
+#[cfg(unix)]
+fn claim_instance() -> Option<Option<std::fs::File>> {
+    let open = || {
+        let path = recorder::socket_path()?.with_extension("lock");
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    };
+    // Without a runtime directory there is no lock to share, but recording can still work.
+    let Ok(lock) = open() else {
+        return Some(None);
+    };
+    // The other copy may be starting, or finishing a recording after Quit.
+    for attempt in 0..20 {
+        if lock.try_lock().is_ok() {
+            return Some(Some(lock));
+        }
+        if ask_running(b"show\n").is_ok() {
+            return None;
+        }
+        if attempt < 19 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    eprintln!("Lith is still finishing a recording. Open it again in a moment.");
+    if let Ok(runtime) = tokio::runtime::Runtime::new() {
+        runtime.block_on(desktop::notify(
+            "Lith is still closing",
+            "It is finishing a recording. Open it again in a moment.",
+        ));
+    }
+    None
 }
 
 #[cfg(unix)]
-fn cli_save() -> io::Result<String> {
+fn ask_running(request: &[u8; 5]) -> io::Result<String> {
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
         let path = recorder::socket_path()?;
@@ -119,10 +173,10 @@ fn cli_save() -> io::Result<String> {
             ));
         }
         let mut stream = tokio::net::UnixStream::connect(path).await?;
-        stream.write_all(b"save\n").await?;
+        stream.write_all(request).await?;
         let mut response = String::new();
         tokio::time::timeout(
-            std::time::Duration::from_secs(70),
+            std::time::Duration::from_secs(if request == b"save\n" { 70 } else { 3 }),
             stream.read_to_string(&mut response),
         )
         .await
@@ -136,18 +190,12 @@ fn cli_save() -> io::Result<String> {
 }
 
 #[cfg(unix)]
-async fn socket_server(
+pub async fn socket_server(
     sender: mpsc::UnboundedSender<Command>,
     mut stop: oneshot::Receiver<()>,
+    board: Arc<Board>,
 ) -> io::Result<()> {
     let path = recorder::socket_path()?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension("lock"))?;
-    lock.try_lock()
-        .map_err(|e| io::Error::other(format!("Cannot claim Lith command socket: {e}")))?;
     if path.exists() {
         match tokio::net::UnixStream::connect(&path).await {
             Ok(_) => {
@@ -186,6 +234,7 @@ async fn socket_server(
             connection = listener.accept(), if clients.len() < 8 => connection?,
         };
         let sender = sender.clone();
+        let board = board.clone();
         clients.spawn(async move {
             let mut request = [0; 5];
             let response = match tokio::time::timeout(
@@ -206,407 +255,26 @@ async fn socket_server(
                         }
                     }
                 }
+                Ok(Ok(_)) if &request == b"togl\n" => {
+                    let _ = sender.send(Command::Toggle);
+                    "OK toggled instant replay\n".into()
+                }
+                Ok(Ok(_)) if &request == b"show\n" => {
+                    let mut status = board.lock();
+                    if status.window_lost {
+                        "ERR Lith's window crashed\n".into()
+                    } else if status.closing {
+                        "ERR Lith is closing\n".into()
+                    } else {
+                        status.requests.push(Request::Show);
+                        "OK shown\n".into()
+                    }
+                }
                 _ => "ERR unknown command\n".into(),
             };
             let _ = stream.write_all(response.as_bytes()).await;
         });
     }
     while clients.join_next().await.is_some() {}
-    Ok(())
-}
-
-#[cfg(unix)]
-async fn close_session<T: SessionPortal>(session: Session<'_, T>) {
-    let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
-}
-
-#[cfg(unix)]
-async fn shortcut_task(
-    sender: mpsc::UnboundedSender<Command>,
-    trigger: String,
-    mut stop: oneshot::Receiver<()>,
-    status: Arc<Mutex<Status>>,
-) -> Result<(), String> {
-    let (shortcuts, session) = tokio::select! {
-        _ = &mut stop => return Ok(()),
-        result = async {
-            let shortcuts = GlobalShortcuts::new().await?;
-            let session = shortcuts.create_session().await?;
-            Ok::<_, ashpd::Error>((shortcuts, session))
-        } => result.map_err(|e| e.to_string())?,
-    };
-    let result = tokio::select! {
-        _ = &mut stop => Ok(()),
-        result = async {
-            let mut stream = shortcuts.receive_activated().await.map_err(|e| e.to_string())?;
-            let request = shortcuts.bind_shortcuts(
-                &session,
-                &[NewShortcut::new("save_clip", "Save Lith Replay Clip").preferred_trigger(trigger.as_str())],
-                None,
-            ).await.map_err(|e| e.to_string())?;
-            let response = request.response().map_err(|e| e.to_string())?;
-            let binding = response.shortcuts().iter().find(|shortcut| shortcut.id() == "save_clip")
-                .ok_or("The desktop did not assign a shortcut")?;
-            {
-                let mut status = status.lock().unwrap();
-                status.shortcut = "Portal shortcut assigned at start".into();
-                status.shortcut_hint = binding.trigger_description().into();
-            }
-            while let Some(event) = stream.next().await {
-                if event.shortcut_id() == "save_clip" {
-                    let _ = sender.send(Command::Save(None));
-                }
-            }
-            Err("portal stopped sending shortcut events".into())
-        } => result,
-    };
-    close_session(session).await;
-    result
-}
-
-#[cfg(windows)]
-type CaptureSession = ((), FfmpegRecorder);
-#[cfg(unix)]
-type CaptureSession = (Session<'static, Screencast<'static>>, FfmpegRecorder);
-type CaptureResult = Result<Option<CaptureSession>, String>;
-type PortalTask = (oneshot::Sender<()>, tokio::task::JoinHandle<()>);
-
-async fn stop_portal(task: Option<PortalTask>) {
-    if let Some((cancel, task)) = task {
-        drop(cancel);
-        let _ = task.await;
-    }
-}
-
-async fn cancel_start(cancel: oneshot::Sender<()>, task: tokio::task::JoinHandle<CaptureResult>) {
-    let _ = cancel.send(());
-    if let Ok(Ok(Some((_session, recorder)))) = task.await {
-        #[cfg(unix)]
-        close_session(_session).await;
-        let _ = tokio::task::spawn_blocking(move || drop(recorder)).await;
-    }
-}
-
-#[cfg(unix)]
-async fn start_capture(settings: Settings, mut stop: oneshot::Receiver<()>) -> CaptureResult {
-    settings.validate().map_err(|e| e.to_string())?;
-    let (screencast, session) = tokio::select! {
-        _ = &mut stop => return Ok(None),
-        result = async {
-            let screencast = Screencast::new().await?;
-            let session = screencast.create_session().await?;
-            Ok::<_, ashpd::Error>((screencast, session))
-        } => result.map_err(|e| e.to_string())?,
-    };
-    let result = tokio::select! {
-        _ = &mut stop => Ok(None),
-        result = async {
-            screencast.select_sources(&session, CursorMode::Embedded, SourceType::Monitor.into(), false, None, PersistMode::DoNot).await.map_err(|e| e.to_string())?.response().map_err(|e| e.to_string())?;
-            let response = screencast.start(&session, None).await.map_err(|e| e.to_string())?.response().map_err(|e| format!("Screen capture denied or cancelled: {e}"))?;
-            let node = response.streams().first().ok_or("No screen was selected")?.pipe_wire_node_id();
-            let fd = screencast.open_pipe_wire_remote(&session).await.map_err(|e| e.to_string())?;
-            FfmpegRecorder::start(fd, node, settings).map(Some).map_err(|e| e.to_string())
-        } => result,
-    };
-    match result {
-        Ok(Some(recorder)) => Ok(Some((session, recorder))),
-        result => {
-            close_session(session).await;
-            result.map(|_| None)
-        }
-    }
-}
-
-#[cfg(windows)]
-async fn start_capture(settings: Settings, mut stop: oneshot::Receiver<()>) -> CaptureResult {
-    let recorder = tokio::task::spawn_blocking(move || FfmpegRecorder::start(settings))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    if stop.try_recv().is_ok() {
-        let _ = tokio::task::spawn_blocking(move || drop(recorder)).await;
-        return Ok(None);
-    }
-    Ok(Some(((), recorder)))
-}
-
-fn shortcut_status() -> &'static str {
-    if cfg!(windows) {
-        "Global binding checked when recording starts"
-    } else {
-        "Checked when recording starts"
-    }
-}
-
-async fn run_backend(
-    mut receiver: mpsc::UnboundedReceiver<Command>,
-    sender: mpsc::UnboundedSender<Command>,
-    status: Arc<Mutex<Status>>,
-) -> io::Result<()> {
-    #[cfg(unix)]
-    let (socket_stop, socket_task) = {
-        let socket_sender = sender.clone();
-        let socket_status = status.clone();
-        let (socket_stop, socket_cancel) = oneshot::channel();
-        let socket_task = tokio::spawn(async move {
-            if let Err(e) = socket_server(socket_sender, socket_cancel).await {
-                socket_status.lock().unwrap().notice = format!("Clip command unavailable: {e}");
-            }
-        });
-        (socket_stop, socket_task)
-    };
-    let mut recorder: Option<Arc<Mutex<FfmpegRecorder>>> = None;
-    let mut auto_game_detection = false;
-    let mut failed = false;
-    #[cfg(unix)]
-    let mut screencast_session = None;
-    let mut shortcut = None;
-    let mut starting: Option<(
-        oneshot::Sender<()>,
-        tokio::task::JoinHandle<CaptureResult>,
-        String,
-    )> = None;
-    let mut export: Option<tokio::task::JoinHandle<()>> = None;
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
-    #[cfg(unix)]
-    {
-        match tokio::time::timeout(
-            Duration::from_secs(2),
-            ashpd::register_host_app("org.lith.Client".try_into().expect("valid app ID")),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("Lith: desktop portal app registration unavailable: {e}"),
-            Err(_) => eprintln!("Lith: desktop portal app registration timed out"),
-        }
-        let portal_status = status.clone();
-        tokio::spawn(async move {
-            let result = tokio::time::timeout(Duration::from_secs(2), GlobalShortcuts::new()).await;
-            let mut status = portal_status.lock().unwrap();
-            if status.state == "Stopped" && status.shortcut == "Checked when recording starts" {
-                status.shortcut = match result {
-                    Ok(Ok(_)) => "Portal available · binds when recording starts".into(),
-                    Ok(Err(_)) => "Portal unavailable · use the CLI fallback".into(),
-                    Err(_) => "Portal check timed out · use the CLI fallback".into(),
-                };
-            }
-        });
-    }
-    loop {
-        tokio::select! {
-                    command = receiver.recv() => match command {
-                        Some(Command::Start(settings)) => {
-                            if recorder.is_some() || starting.is_some() { continue; }
-                            failed = false;
-                            {
-                                let mut status = status.lock().unwrap();
-                                status.state = if cfg!(windows) { "Starting Windows capture…" } else { "Requesting screen capture permission…" }.into();
-                                status.notice.clear();
-                                status.available_seconds = 0.0;
-                                status.buffer_bytes = 0;
-                                status.target_seconds = settings.duration;
-                                status.encoder.clear();
-                                status.audio.clear();
-                                status.microphone_mute = MicrophoneMuteStatus::Unavailable;
-                            }
-                            let trigger = settings.shortcut.clone();
-                            let (cancel, stop) = oneshot::channel();
-                            starting = Some((cancel, tokio::spawn(start_capture(settings, stop)), trigger));
-                        }
-                        Some(Command::Stop) => {
-                            status.lock().unwrap().microphone_mute = MicrophoneMuteStatus::Unavailable;
-                            if let Some((cancel, task, _)) = starting.take() {
-                                cancel_start(cancel, task).await;
-                            }
-                                    stop_portal(shortcut.take()).await;
-                            #[cfg(unix)]
-        stop_portal(screencast_session.take()).await;
-                            if let Some(rec) = recorder.take() { let _ = tokio::task::spawn_blocking(move || rec.lock().unwrap().stop()).await; }
-                            failed = false;
-                            let mut status = status.lock().unwrap();
-                            status.state = "Stopped".into();
-                            status.available_seconds = 0.0;
-                            status.buffer_bytes = 0;
-                            status.target_seconds = 0;
-                            status.encoder.clear();
-                            status.audio.clear();
-                            status.microphone_mute = MicrophoneMuteStatus::Unavailable;
-                            status.shortcut = shortcut_status().into();
-                            status.shortcut_hint.clear();
-                        }
-                        Some(Command::SetMicrophoneMute(muted)) => {
-                            let result = recorder.as_ref().ok_or_else(|| "Recording has not started".to_owned())
-                                .and_then(|rec| rec.lock().unwrap().request_microphone_mute(muted));
-                            let mut state = status.lock().unwrap();
-                            match result {
-                                Ok(()) => {
-                                    state.microphone_mute = MicrophoneMuteStatus::Pending(muted);
-                                    if state.notice.starts_with("Microphone mute unavailable:") {
-                                        state.notice.clear();
-                                    }
-                                }
-                                Err(error) => {
-                                    state.microphone_mute = MicrophoneMuteStatus::Unavailable;
-                                    state.notice = format!("Microphone mute unavailable: {error}");
-                                }
-                            }
-                        }
-                        Some(Command::SetAutoGameDetection(enabled)) => {
-                            auto_game_detection = enabled;
-                        }
-                        Some(Command::Save(reply)) => {
-                            if export.as_ref().is_some_and(|job| !job.is_finished()) {
-                                status.lock().unwrap().notice = "Export already in progress".into();
-                                if let Some(reply) = reply { let _ = reply.send(Err("export already in progress".into())); }
-                            } else if let Some(rec) = recorder.as_ref().cloned() {
-                                let status = status.clone();
-                                let auto_game_detection = auto_game_detection;
-                                status.lock().unwrap().exporting = true;
-                                let snapshot = tokio::task::spawn_blocking(move || rec.lock().unwrap().snapshot())
-                                    .await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()));
-                                export = Some(tokio::spawn(async move {
-                                    let result = match snapshot {
-                                        Ok(snapshot) => tokio::task::spawn_blocking(move || {
-                                            let path = snapshot.save().map_err(|error| error.to_string())?;
-                                            let classification_error = if auto_game_detection {
-                                                let roots = game_detection::steam_library_roots();
-                                                game_detection::detect_current_user(&roots)
-                                                    .and_then(|game| game_detection::store_auto_category(&path, &game).err())
-                                            } else {
-                                                None
-                                            };
-                                            Ok::<_, String>((path, classification_error))
-                                        })
-                                            .await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string())),
-                                        Err(e) => Err(e),
-                                    };
-                                    {
-                                        let mut status = status.lock().unwrap();
-                                        status.exporting = false;
-                                        status.notice = match &result {
-                                            Ok((path, category_error)) => {
-                                                status.last_export = Some(path.clone());
-                                                status.export_revision = status.export_revision.wrapping_add(1);
-                                                category_error.as_ref().map_or_else(
-                                                    || format!("Saved {}", path.display()),
-                                                    |error| format!("Saved {}; categorization failed: {error}", path.display()),
-                                                )
-                                            }
-                                            Err(e) => format!("Export failed: {e}"),
-                                        };
-                                    }
-                                    if let Some(reply) = reply { let _ = reply.send(result.map(|(path, _)| path)); }
-                                }));
-                            } else {
-                                status.lock().unwrap().notice = "Buffer is stopped".into();
-                                if let Some(reply) = reply { let _ = reply.send(Err("buffer is stopped".into())); }
-                            }
-                        }
-                        Some(Command::Shutdown) => break,
-                        None => break,
-                    },
-                    result = async { (&mut starting.as_mut().unwrap().1).await }, if starting.is_some() => {
-                        let (_, _, _trigger) = starting.take().unwrap();
-                        match result.map_err(|e| e.to_string()).and_then(|result| result) {
-                            Ok(Some((_session, rec))) => {
-                                #[cfg(unix)]
-                                {
-                                let session = _session;
-                                let error = rec.error.clone();
-                                let (cancel, stop) = oneshot::channel();
-                                let task = tokio::spawn(async move {
-                                    tokio::select! {
-                                        _ = stop => {}
-                                        result = async {
-                                            let closed = session.receive_closed().await?;
-                                            futures_util::pin_mut!(closed);
-                                            let _ = closed.next().await;
-                                            Ok::<_, ashpd::Error>(())
-                                        } => {
-                                            let message = match result {
-                                                Ok(()) => "Screen sharing ended".into(),
-                                                Err(e) => format!("Could not monitor screen sharing: {e}"),
-                                            };
-                                            *error.lock().unwrap() = Some(message);
-                                        }
-                                    }
-                                    close_session(session).await;
-                                });
-                                screencast_session = Some((cancel, task));
-                                }
-                                recorder = Some(Arc::new(Mutex::new(rec)));
-                                {
-                                    let mut status = status.lock().unwrap();
-                                    status.state = "Starting encoder…".into();
-                                    status.shortcut = "Registering save shortcut…".into();
-                                }
-                                {
-                                let (cancel, stop) = oneshot::channel();
-                                let shortcut_sender = sender.clone();
-                                let shortcut_status = status.clone();
-                                let task = tokio::spawn(async move {
-                                    if let Err(e) = shortcut_task(shortcut_sender, _trigger, stop, shortcut_status.clone()).await {
-                                        let mut status = shortcut_status.lock().unwrap();
-                                        status.shortcut = format!("Global shortcut unavailable: {e}");
-                                        status.shortcut_hint.clear();
-                                    }
-                                });
-                                shortcut = Some((cancel, task));
-                                }
-                            }
-                            Ok(None) => status.lock().unwrap().state = "Stopped".into(),
-                            Err(e) => { let mut state = status.lock().unwrap(); state.state = "Stopped".into(); state.notice = e; }
-                        }
-                    }
-                    _ = tick.tick() => {
-                        let error = recorder.as_ref().and_then(|rec| rec.try_lock().ok()?.error.lock().unwrap().take());
-                        if let Some(error) = error {
-                                    stop_portal(shortcut.take()).await;
-                            #[cfg(unix)]
-        stop_portal(screencast_session.take()).await;
-                            if let Some(rec) = recorder.as_ref().cloned() {
-                                let _ = tokio::task::spawn_blocking(move || rec.lock().unwrap().halt()).await;
-                            }
-                            failed = true;
-                            let mut state = status.lock().unwrap();
-                            state.microphone_mute = MicrophoneMuteStatus::Unavailable;
-                            state.notice = error;
-                            state.state = "Recording failed".into();
-                            state.shortcut = "Inactive after recording failure".into();
-                            state.shortcut_hint.clear();
-                        } else if let Some(rec) = recorder.as_ref().and_then(|rec| rec.try_lock().ok()) {
-                            let report = rec.report();
-                            let mut state = status.lock().unwrap();
-                            (state.encoder, state.audio) = (report.encoder, report.audio);
-                            state.microphone_mute = report.microphone_mute;
-                            (state.available_seconds, state.buffer_bytes) = (report.available_seconds, report.bytes);
-                            if let Some(warning) = rec.warning.lock().unwrap().take() {
-                                state.notice = warning;
-                            }
-                            if !failed && rec.active.load(std::sync::atomic::Ordering::Relaxed) {
-                                state.state = "Recording".into();
-                            }
-                        }
-                    }
-                }
-    }
-    if let Some((cancel, task, _)) = starting.take() {
-        cancel_start(cancel, task).await;
-    }
-    stop_portal(shortcut).await;
-    #[cfg(unix)]
-    stop_portal(screencast_session).await;
-    if let Some(rec) = recorder.take() {
-        let _ = tokio::task::spawn_blocking(move || rec.lock().unwrap().stop()).await;
-    }
-    drop(receiver);
-    if let Some(export) = export {
-        let _ = export.await;
-    }
-    #[cfg(unix)]
-    drop(socket_stop);
-    #[cfg(unix)]
-    let _ = socket_task.await;
     Ok(())
 }

@@ -10,16 +10,28 @@ pub struct Clip {
     pub path: PathBuf,
     pub size: u64,
     pub date: u64,
-    pub created: bool,
     identity: (u64, u64),
     modified_ns: u128,
     pub category: Option<String>,
+    pub favorite: bool,
+}
+
+impl Clip {
+    pub fn same_file(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.identity == other.identity
+            && self.size == other.size
+            && self.modified_ns == other.modified_ns
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Preview {
     pub image: Handle,
     pub info: String,
+    pub seconds: Option<f64>,
+    /// Width and height of the video itself.
+    pub size: Option<(u32, u32)>,
 }
 
 pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
@@ -50,11 +62,11 @@ pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         });
+        let (category, favorite) = crate::game_detection::category(&entry.path());
         clips.push(Clip {
             path: entry.path(),
             size: metadata.len(),
             date: date.map_or(0, |d| d.as_secs()),
-            created: created.is_some(),
             identity: file_identity(&entry.path(), &metadata).map_err(|e| e.to_string())?,
             modified_ns: metadata
                 .modified()
@@ -62,7 +74,8 @@ pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|e| e.to_string())?
                 .as_nanos(),
-            category: crate::game_detection::category(&entry.path()),
+            category,
+            favorite,
         });
     }
     clips.sort_by_key(|clip| std::cmp::Reverse(clip.date));
@@ -70,7 +83,7 @@ pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
 }
 
 pub fn preview(path: &Path) -> Result<Preview, String> {
-    preview_frame(path, 0, 160, 90)
+    preview_frame(path, 0, 480, 270)
 }
 
 pub fn duration_ns(path: &Path) -> Result<u64, String> {
@@ -102,7 +115,73 @@ pub fn duration_ns(path: &Path) -> Result<u64, String> {
 }
 
 pub fn preview_at(path: &Path, time_ns: u64) -> Result<Preview, String> {
-    preview_frame(path, time_ns, 640, 360)
+    preview_frame(path, time_ns, 1280, 720)
+}
+
+/// Frames spread evenly over a clip, for its strip of film.
+pub fn filmstrip(path: &Path, duration_ns: u64) -> Result<Vec<Handle>, String> {
+    const COUNT: usize = 40;
+    const SIZE: (u32, u32) = (160, 90);
+    let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let seconds = (duration_ns as f64 / 1e9).max(0.1);
+    let (width, height) = SIZE;
+    let mut command = Command::new("ffmpeg");
+    command
+        // Decoding only key frames keeps this fast for long clips.
+        .args(["-v", "error", "-skip_frame", "nokey", "-i"])
+        .arg(&path)
+        .args(["-an", "-vf"])
+        .arg(format!(
+            "fps={}:round=up,scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}",
+            COUNT as f64 / seconds
+        ))
+        .args(["-frames:v", &COUNT.to_string(), "-pix_fmt", "rgba", "-f", "rawvideo", "-"]);
+    let output = crate::platform::media_output(&mut command, Duration::from_secs(30))
+        .map_err(|e| e.to_string())?;
+    let frames: Vec<_> = output
+        .stdout
+        .chunks_exact((width * height * 4) as usize)
+        .map(|frame| Handle::from_rgba(width, height, frame.to_vec()))
+        .collect();
+    if frames.is_empty() {
+        return Err("Could not read pictures from this clip".into());
+    }
+    Ok(frames)
+}
+
+/// A picture file that is laid over a video, no wider than 640 pixels, and its original size.
+pub fn picture(path: &Path) -> Result<(Handle, u32, u32), String> {
+    let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let mut probe = Command::new("ffprobe");
+    probe
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+        .args(["stream=width,height", "-of", "csv=p=0:s=x"])
+        .arg(&path);
+    let output = crate::platform::media_output(&mut probe, Duration::from_secs(8))
+        .map_err(|e| e.to_string())?;
+    let (width, height) = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .and_then(|line| {
+            let (width, height) = line.trim().trim_end_matches('x').split_once('x')?;
+            Some((width.parse::<u32>().ok()?, height.parse::<u32>().ok()?))
+        })
+        .filter(|(width, height)| *width > 0 && *height > 0)
+        .ok_or("This is not a picture that Lith can read")?;
+    let shown = width.min(640);
+    let tall = (u64::from(height) * u64::from(shown) / u64::from(width)).clamp(1, 4096) as u32;
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-v", "error", "-i"])
+        .arg(&path)
+        .args(["-frames:v", "1", "-vf", &format!("scale={shown}:{tall}")])
+        .args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"]);
+    let output = crate::platform::media_output(&mut command, Duration::from_secs(8))
+        .map_err(|e| e.to_string())?;
+    if output.stdout.len() != shown as usize * tall as usize * 4 {
+        return Err("Could not read this picture".into());
+    }
+    Ok((Handle::from_rgba(shown, tall, output.stdout), width, height))
 }
 
 fn preview_frame(path: &Path, time_ns: u64, width: u32, height: u32) -> Result<Preview, String> {
@@ -157,20 +236,26 @@ fn preview_frame(path: &Path, time_ns: u64, width: u32, height: u32) -> Result<P
             .map(|(_, v)| v.as_str())
             .unwrap_or("?")
     };
-    let duration = value("duration").parse::<f64>().unwrap_or(0.0);
+    let seconds = value("duration").parse::<f64>().ok();
     Ok(Preview {
         image: Handle::from_rgba(width, height, raw.stdout),
         info: format!(
-            "{duration:.1}s  ·  {}×{}  ·  {}{}",
+            "{}, {}×{}, {}{}",
+            super::style::clock(seconds.unwrap_or(0.0)),
             value("width"),
             value("height"),
-            value("codec_name"),
+            value("codec_name").to_uppercase(),
             if info.iter().any(|(k, v)| k == "codec_type" && v == "audio") {
-                " + audio"
-            } else {
                 ""
+            } else {
+                ", no sound"
             }
         ),
+        seconds,
+        size: value("width")
+            .parse()
+            .ok()
+            .zip(value("height").parse().ok()),
     })
 }
 
@@ -239,7 +324,28 @@ pub fn rename(dir: &Path, clip: &Clip, name: &str) -> Result<(), String> {
     if *path == target {
         return Ok(());
     }
-    crate::platform::rename_new(path, &target).map_err(|e| e.to_string())
+    crate::platform::rename_new(path, &target).map_err(|e| e.to_string())?;
+    move_project(path, &target)
+}
+
+/// Keep Studio edits with a renamed clip.
+fn move_project(from: &Path, to: &Path) -> Result<(), String> {
+    use crate::studio::project_path;
+    let (old, new) = (project_path(from), project_path(to));
+    let Ok(data) = fs::read_to_string(&old) else {
+        return Ok(());
+    };
+    let result = (|| {
+        let mut project: toml::Table = toml::from_str(&data).map_err(io::Error::other)?;
+        let media = to
+            .to_str()
+            .ok_or_else(|| io::Error::other("unusual file name"))?;
+        project.insert("media".into(), media.into());
+        let mut file = fs::File::create_new(&new)?;
+        io::Write::write_all(&mut file, project.to_string().as_bytes())?;
+        fs::remove_file(&old)
+    })();
+    result.map_err(|e| format!("Clip renamed, but its Studio edits stayed behind: {e}"))
 }
 
 pub fn set_manual_category(dir: &Path, clip: &Clip, category: Option<&str>) -> Result<(), String> {
@@ -247,17 +353,27 @@ pub fn set_manual_category(dir: &Path, clip: &Clip, category: Option<&str>) -> R
     crate::game_detection::set_manual_category(&clip.path, category)
 }
 
-pub fn delete(dir: &Path, clip: &Clip) -> Result<(), String> {
+pub fn set_favorite(dir: &Path, clip: &Clip, favorite: bool) -> Result<(), String> {
     check_file(dir, clip).map_err(|e| e.to_string())?;
-    fs::remove_file(&clip.path).map_err(|e| e.to_string())?;
-    crate::game_detection::remove_category_for(
-        &clip.path,
-        clip.identity.0,
-        clip.identity.1,
-        clip.size,
-        clip.modified_ns,
-    )
-    .map_err(|e| format!("Clip deleted, but its category metadata could not be removed: {e}"))
+    crate::game_detection::set_favorite(&clip.path, favorite)
+}
+
+/// Trash a clip with its Studio edits. Its game and favorite mark stay, so restoring the file
+/// brings them back.
+pub fn trash(
+    dir: &Path,
+    clip: &Clip,
+    remove: impl Fn(&Path) -> io::Result<()>,
+) -> Result<(), String> {
+    check_file(dir, clip).map_err(|e| e.to_string())?;
+    remove(&clip.path)
+        .map_err(|e| format!("The clip was kept, moving it to the trash failed: {e}"))?;
+    let project = crate::studio::project_path(&clip.path);
+    if project.exists() {
+        // Left behind, the edits would apply to a later clip with the same name.
+        remove(&project).map_err(|e| format!("Clip trashed, but not its Studio edits: {e}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -334,7 +450,7 @@ mod tests {
         fs::rename(&path, dir.join("old.mp4")).unwrap();
         fs::write(&path, b"replacement").unwrap();
         assert!(rename(&dir, &clip, "new").is_err());
-        assert!(delete(&dir, &clip).is_err());
+        assert!(trash(&dir, &clip, |path| fs::remove_file(path)).is_err());
         assert_eq!(fs::read(path).unwrap(), b"replacement");
         assert_eq!(fs::read(dir.join("taken.mp4")).unwrap(), b"keep");
         fs::remove_dir_all(dir).unwrap();
@@ -379,7 +495,15 @@ mod tests {
         let output = crate::platform::media_output(&mut command, Duration::from_secs(8)).unwrap();
         assert!(output.status.success());
         assert!(duration_ns(&path).unwrap() >= 1_900_000_000);
-        preview_at(&path, 1_000_000_000).unwrap();
+        assert_eq!(
+            preview_at(&path, 1_000_000_000).unwrap().size,
+            Some((64, 64))
+        );
+        let film = filmstrip(&path, 2_000_000_000).unwrap();
+        assert!((1..=40).contains(&film.len()));
+        let (_, width, height) = picture(&path).unwrap();
+        assert_eq!((width, height), (64, 64));
+        assert!(picture(Path::new("/nonexistent.png")).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -443,15 +567,101 @@ mod tests {
         .unwrap();
 
         let current = scan(&dir).unwrap().remove(0);
-        delete(&dir, &current).unwrap();
-        assert_eq!(
-            fs::read_dir(dir.join(".lith-categories")).unwrap().count(),
-            0
-        );
+        trash(&dir, &current, |path| fs::remove_file(path)).unwrap();
         let replacement_path = dir.join("renamed.mp4");
         fs::write(&replacement_path, b"replacement is longer").unwrap();
         assert_eq!(scan(&dir).unwrap()[0].category, None);
-        delete(&dir, &scan(&dir).unwrap().remove(0)).unwrap();
+        trash(&dir, &scan(&dir).unwrap().remove(0), |path| {
+            fs::remove_file(path)
+        })
+        .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn studio_edits_follow_a_renamed_clip_into_the_trash() {
+        let dir = std::env::temp_dir().join(format!(
+            "lith-project-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("clip.mp4"), b"clip").unwrap();
+        fs::write(
+            dir.join("clip.lithproj"),
+            "version = 1\nmedia = \"/old/clip.mp4\"\n",
+        )
+        .unwrap();
+        rename(&dir, &scan(&dir).unwrap()[0], "ace").unwrap();
+        assert!(!dir.join("clip.lithproj").exists());
+        let moved = fs::read_to_string(dir.join("ace.lithproj")).unwrap();
+        let moved: toml::Table = toml::from_str(&moved).unwrap();
+        assert_eq!(moved["media"].as_str(), dir.join("ace.mp4").to_str());
+        assert_eq!(moved["version"].as_integer(), Some(1));
+
+        // A failed trash keeps both files.
+        let clip = scan(&dir).unwrap().remove(0);
+        assert!(trash(&dir, &clip, |_| Err(io::Error::other("no trash"))).is_err());
+        assert!(dir.join("ace.mp4").exists() && dir.join("ace.lithproj").exists());
+        trash(&dir, &clip, |path| fs::remove_file(path)).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn favorites_outlive_category_changes_and_leave_no_empty_sidecar() {
+        let dir = std::env::temp_dir().join(format!(
+            "lith-favorite-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("clip.mp4"), b"clip").unwrap();
+        let clip = scan(&dir).unwrap().remove(0);
+        assert!(!clip.favorite);
+
+        set_favorite(&dir, &clip, true).unwrap();
+        set_manual_category(&dir, &clip, Some("Dota 2")).unwrap();
+        set_manual_category(&dir, &clip, None).unwrap();
+        assert!(scan(&dir).unwrap()[0].favorite);
+
+        crate::game_detection::store_auto_category(
+            &clip.path,
+            &crate::game_detection::Game {
+                app_id: "570".into(),
+                name: "Dota 2".into(),
+                install_dir: PathBuf::new(),
+            },
+        )
+        .unwrap();
+        let detected = scan(&dir).unwrap().remove(0);
+        assert!(detected.favorite);
+        set_favorite(&dir, &clip, false).unwrap();
+        assert_eq!(scan(&dir).unwrap()[0].category.as_deref(), Some("Dota 2"));
+
+        let other = dir.join("other.mp4");
+        fs::write(&other, b"other clip").unwrap();
+        let other = scan(&dir)
+            .unwrap()
+            .into_iter()
+            .find(|clip| clip.path == other)
+            .unwrap();
+        set_favorite(&dir, &other, true).unwrap();
+        assert_eq!(
+            fs::read_dir(dir.join(".lith-categories")).unwrap().count(),
+            2
+        );
+        set_favorite(&dir, &other, false).unwrap();
+        assert_eq!(
+            fs::read_dir(dir.join(".lith-categories")).unwrap().count(),
+            1
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

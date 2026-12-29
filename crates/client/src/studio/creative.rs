@@ -6,6 +6,13 @@ const MAX_OVERLAYS: usize = 16;
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_CREATIVE_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const NORMALIZED: u16 = 10_000;
+/// The window draws text in this font, so exported text looks the same everywhere.
+const FONT: &[u8] = include_bytes!("../../assets/fonts/Rubik-Regular.ttf");
+const FONT_FILE: &str = "creative-font.ttf";
+/// Where the window puts the first baseline and how far apart it puts lines, in font sizes.
+/// Rubik's own lines are 1.185 high, of which 0.935 lie above the baseline.
+const LINE: f64 = 1.3;
+const BASELINE: f64 = (LINE - 1.185) / 2.0 + 0.935;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Creative {
@@ -108,6 +115,35 @@ impl Creative {
         Ok(())
     }
 
+    /// Shorten or move whatever no longer fits a timeline of this length.
+    pub(crate) fn fit(&mut self, duration_ns: u64) {
+        for overlay in &mut self.overlays {
+            let (start, end) = match overlay {
+                Overlay::Image(image) => (&mut image.start_ns, &mut image.end_ns),
+                Overlay::Text(text) => (&mut text.start_ns, &mut text.end_ns),
+            };
+            if *end > duration_ns {
+                let length = end.saturating_sub(*start);
+                *end = duration_ns;
+                if *start >= duration_ns {
+                    *start = duration_ns.saturating_sub(length);
+                }
+            }
+        }
+        if let Some(audio) = &mut self.background_audio {
+            if audio.position_ns >= duration_ns {
+                audio.position_ns = 0;
+            }
+            let length = (audio.source_out_ns.saturating_sub(audio.source_in_ns))
+                .min(duration_ns - audio.position_ns);
+            audio.source_out_ns = audio.source_in_ns + length;
+            if audio.fade_in_ns.saturating_add(audio.fade_out_ns) > length {
+                audio.fade_in_ns = audio.fade_in_ns.min(length / 2);
+                audio.fade_out_ns = audio.fade_out_ns.min(length / 2);
+            }
+        }
+    }
+
     pub(crate) fn validate_assets(&self) -> Result<(), String> {
         for path in self.image_paths()? {
             validate_canonical_media_path(&path)?;
@@ -140,11 +176,16 @@ impl Creative {
         let mut files = Vec::new();
         for (index, overlay) in self.overlays.iter().enumerate() {
             if let Overlay::Text(text) = overlay {
-                let filename = format!("creative-text-{index}.txt");
-                fs::write(scratch.join(&filename), &text.text)
-                    .map_err(|error| error.to_string())?;
-                files.push(filename);
+                // Some FFmpeg versions draw a line break as a box, so each line is a text of its own.
+                for (line, words) in text.text.lines().enumerate() {
+                    let filename = format!("creative-text-{index}-{line}.txt");
+                    fs::write(scratch.join(&filename), words).map_err(|error| error.to_string())?;
+                    files.push(filename);
+                }
             }
+        }
+        if !files.is_empty() {
+            fs::write(scratch.join(FONT_FILE), FONT).map_err(|error| error.to_string())?;
         }
         Ok(files)
     }
@@ -181,14 +222,25 @@ impl Creative {
                     ));
                     image_input += 1;
                 }
-                Overlay::Text(text) => filters.push(format!(
-                    "[{video}]drawtext=textfile=creative-text-{index}.txt:expansion=none:x=w*{}:y=h*{}:fontsize={}:fontcolor=white:enable='between(t,{:.9},{:.9})'[{next}]",
-                    f64::from(text.x) / f64::from(NORMALIZED),
-                    f64::from(text.y) / f64::from(NORMALIZED),
-                    text.font_size,
-                    text.start_ns as f64 / 1e9,
-                    text.end_ns as f64 / 1e9,
-                )),
+                Overlay::Text(text) => {
+                    let size = f64::from(text.font_size);
+                    let lines = text.text.lines().enumerate();
+                    let drawn = lines.filter(|(_, words)| !words.trim().is_empty());
+                    let drawn: Vec<_> = drawn
+                        .map(|(line, _)| {
+                            format!(
+                                "drawtext=textfile=creative-text-{index}-{line}.txt:expansion=none:fontfile={FONT_FILE}:x=w*{}:y=h*{}+{:.3}-max_glyph_a:fontsize={}:fontcolor=white:enable='between(t,{:.9},{:.9})'",
+                                f64::from(text.x) / f64::from(NORMALIZED),
+                                f64::from(text.y) / f64::from(NORMALIZED),
+                                (BASELINE + LINE * line as f64) * size,
+                                text.font_size,
+                                text.start_ns as f64 / 1e9,
+                                text.end_ns as f64 / 1e9,
+                            )
+                        })
+                        .collect();
+                    filters.push(format!("[{video}]{}[{next}]", drawn.join(",")));
+                }
             }
             video = next;
         }
@@ -322,7 +374,7 @@ mod tests {
             background_audio: None,
         };
         let files = creative.write_text_files(&scratch).unwrap();
-        assert_eq!(files, ["creative-text-0.txt"]);
+        assert_eq!(files, ["creative-text-0-0.txt"]);
         let Overlay::Text(text) = &creative.overlays[0] else {
             unreachable!()
         };
@@ -355,7 +407,7 @@ mod tests {
         };
         let (filters, output) = creative.video_filters("vout", 3);
         assert_eq!(output, "creativev0");
-        assert!(filters[0].contains("textfile=creative-text-0.txt:expansion=none"));
+        assert!(filters[0].contains("textfile=creative-text-0-0.txt:expansion=none"));
         assert!(filters[0].contains("between(t,1.000000000,3.000000000)"));
         assert_eq!(
             creative.background_audio_filter(4).unwrap(),

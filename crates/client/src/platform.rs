@@ -128,6 +128,76 @@ pub fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     Ok(path)
 }
 
+/// Move a file to the desktop's trash, where it can be restored.
+pub fn trash(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        // The portal takes the open file itself, so a swapped path cannot redirect it.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        tokio::runtime::Handle::try_current()
+            .map_err(io::Error::other)?
+            .block_on(ashpd::desktop::trash::trash_file(&file))
+            .map_err(io::Error::other)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::{
+            FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+            FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
+        };
+        // The list of paths ends with a second null character.
+        let mut from = wide_path(path)?;
+        from.push(0);
+        let mut operation = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: from.as_ptr(),
+            fFlags: (FOF_ALLOWUNDO
+                | FOF_NOCONFIRMATION
+                | FOF_NOERRORUI
+                | FOF_SILENT
+                | FOF_WANTNUKEWARNING) as u16,
+            ..unsafe { std::mem::zeroed() }
+        };
+        let code = unsafe { SHFileOperationW(&mut operation) };
+        if code != 0 || operation.fAnyOperationsAborted != 0 {
+            return Err(io::Error::other(format!(
+                "the Recycle Bin refused it ({code})"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Free bytes for this user on the filesystem that holds `path`.
+pub fn free_space(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+        (unsafe { libc::statvfs(path.as_ptr(), &mut stats) } == 0)
+            .then(|| stats.f_bavail as u64 * stats.f_frsize as u64)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let path = wide_path(path).ok()?;
+        let mut free = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free)
+    }
+}
+
 pub fn publish(source: &Path, destination: &Path) -> io::Result<()> {
     match fs::hard_link(source, destination) {
         Ok(()) => Ok(()),
