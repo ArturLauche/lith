@@ -324,27 +324,37 @@ pub fn rename(dir: &Path, clip: &Clip, name: &str) -> Result<(), String> {
         return Ok(());
     }
     crate::platform::rename_new(path, &target).map_err(|e| e.to_string())?;
-    move_project(path, &target)
+    if let Err(error) = move_project(path, &target) {
+        return match crate::platform::rename_new(&target, path) {
+            Ok(()) => Err(format!(
+                "Clip rename canceled because its Studio edits could not move: {error}"
+            )),
+            Err(rollback) => Err(format!(
+                "Studio edits stayed at {}: {error}. The clip could not be moved back from {}: {rollback}",
+                path.display(),
+                target.display()
+            )),
+        };
+    }
+    Ok(())
 }
 
-/// Keep Studio edits with a renamed clip.
-fn move_project(from: &Path, to: &Path) -> Result<(), String> {
+/// Keep Studio edits with a renamed clip. Studio rebases their paths on open.
+fn move_project(from: &Path, to: &Path) -> io::Result<()> {
     use crate::studio::project_path;
     let (old, new) = (project_path(from), project_path(to));
-    let Ok(data) = fs::read_to_string(&old) else {
-        return Ok(());
-    };
-    let result = (|| {
-        let mut project: toml::Table = toml::from_str(&data).map_err(io::Error::other)?;
-        let media = to
-            .to_str()
-            .ok_or_else(|| io::Error::other("unusual file name"))?;
-        project.insert("media".into(), media.into());
-        let mut file = fs::File::create_new(&new)?;
-        io::Write::write_all(&mut file, project.to_string().as_bytes())?;
-        fs::remove_file(&old)
-    })();
-    result.map_err(|e| format!("Clip renamed, but its Studio edits stayed behind: {e}"))
+    match fs::symlink_metadata(&old) {
+        Ok(_) => crate::platform::rename_new(&old, &new),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(&new) {
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Studio edits already exist at the destination",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    }
 }
 
 pub fn set_manual_category(dir: &Path, clip: &Clip, category: Option<&str>) -> Result<(), String> {
@@ -590,17 +600,23 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("clip.mp4"), b"clip").unwrap();
-        fs::write(
-            dir.join("clip.lithproj"),
-            "version = 1\nmedia = \"/old/clip.mp4\"\n",
-        )
-        .unwrap();
-        rename(&dir, &scan(&dir).unwrap()[0], "ace").unwrap();
+        let edits = b"version = 1\nmedia = \"/old/clip.mp4\"\n";
+        fs::write(dir.join("clip.lithproj"), edits).unwrap();
+        fs::write(dir.join("ace.lithproj"), b"existing edits").unwrap();
+        let clip = scan(&dir).unwrap().remove(0);
+        assert!(rename(&dir, &clip, "ace").is_err());
+        assert_eq!(fs::read(dir.join("clip.mp4")).unwrap(), b"clip");
+        assert!(!dir.join("ace.mp4").exists());
+        assert_eq!(fs::read(dir.join("clip.lithproj")).unwrap(), edits);
+        assert_eq!(
+            fs::read(dir.join("ace.lithproj")).unwrap(),
+            b"existing edits"
+        );
+        fs::remove_file(dir.join("ace.lithproj")).unwrap();
+
+        rename(&dir, &clip, "ace").unwrap();
         assert!(!dir.join("clip.lithproj").exists());
-        let moved = fs::read_to_string(dir.join("ace.lithproj")).unwrap();
-        let moved: toml::Table = toml::from_str(&moved).unwrap();
-        assert_eq!(moved["media"].as_str(), dir.join("ace.mp4").to_str());
-        assert_eq!(moved["version"].as_integer(), Some(1));
+        assert_eq!(fs::read(dir.join("ace.lithproj")).unwrap(), edits);
 
         // A failed trash keeps both files.
         let clip = scan(&dir).unwrap().remove(0);
