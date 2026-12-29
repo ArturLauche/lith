@@ -3,6 +3,8 @@ The complete source of the FFmpeg that Lith brings along on Windows.
 It belongs to the build named in ffmpeg.env and was collected with collect.sh, by the builder's own
 scripts and at the revisions they pin.
 
+If you got it in parts, join them first: cat *-source.tar.* > source.tar
+
 MANIFEST.tsv        every archive and the commands that fetched it
 SHA256SUMS          checksums of all files here
 build-scripts       BtbN/FFmpeg-Builds: configuration, patches and the steps that build everything
