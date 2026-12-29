@@ -2158,6 +2158,15 @@ mod tests {
     }
 
     #[test]
+    fn overview_says_when_the_save_shortcut_works_only_inside_lith() {
+        let mut app = app();
+        app.shown.state = "Recording".into();
+        assert!(app.replay_words(30).1.starts_with("A full line"));
+        app.shown.hotkeys[crate::hotkey::SAVE].problem = Some("F9 is taken".into());
+        assert!(app.replay_words(30).1.starts_with("F9 could not"));
+    }
+
+    #[test]
     fn a_missing_video_can_be_pointed_to() {
         let mut app = app();
         let extra = |path: &str| Extra {
