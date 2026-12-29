@@ -417,6 +417,7 @@ fn tokenize_vdf(text: &str) -> Option<Vec<String>> {
             b'"' => {
                 index += 1;
                 let mut value = String::new();
+                let mut closed = false;
                 while index < bytes.len() {
                     match bytes[index] {
                         b'\\' if index + 1 < bytes.len() => {
@@ -427,6 +428,7 @@ fn tokenize_vdf(text: &str) -> Option<Vec<String>> {
                         }
                         b'"' => {
                             index += 1;
+                            closed = true;
                             break;
                         }
                         byte if byte.is_ascii() => {
@@ -440,7 +442,7 @@ fn tokenize_vdf(text: &str) -> Option<Vec<String>> {
                         }
                     }
                 }
-                if bytes.get(index.wrapping_sub(1)) != Some(&b'"') {
+                if !closed {
                     return None;
                 }
                 tokens.push(value);
@@ -629,5 +631,19 @@ mod tests {
             .is_none()
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vdf_tokenizer_rejects_unterminated_string_ending_in_escaped_quote() {
+        assert_eq!(tokenize_vdf(r#""foo\\""#), Some(vec![r"foo\".into()]));
+        assert_eq!(tokenize_vdf(r#""foo\""#), None);
+        assert_eq!(tokenize_vdf(r#""foo\\\""#), None);
+        assert!(
+            parse_manifest(
+                r#""appid" "999" "installdir" "Game" "name" "unterminated\""#,
+                "999"
+            )
+            .is_none()
+        );
     }
 }
