@@ -31,7 +31,13 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked --release -p lith-client
+      # Kept between runs. The script checks the file before every use.
+      - uses: actions/cache@v4
+        with:
+          path: target/ffmpeg-windows/*.zip
+          key: ffmpeg-windows-${{ hashFiles('packaging/package-windows.ps1') }}
       - run: ./packaging/package-windows.ps1
+      - run: ./packaging/test-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: lith-windows-x64

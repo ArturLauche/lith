@@ -18,6 +18,9 @@
 - After replay is turned off, its footage can still be saved for a minute. Turning it on again within that time continues the same footage. The time can be changed.
 - Every button and switch can be reached with Tab and used with Enter or Space.
 
+- The Windows package brings FFmpeg along, so nothing has to be installed.
+- Diagnostics counts gaps in sound, lost blocks and interruptions by the sound device, and shows how long the last save took. `lith-client --check` says which FFmpeg is used and whether it works.
+
 ### Changed
 
 - The recorder keeps running if the window crashes.
@@ -32,6 +35,9 @@
 
 ### Fixed
 
+- On Windows, recorded sound was torn into short pieces, because blocks were placed by a clock that lags behind.
+- Saving a replay could hold up the recording while files were linked, which lost picture and sound on slow or scanned disks.
+- Windows no longer opens console windows.
 - Studio edits open again after the clip folder was moved, and other videos that moved along are found.
 - A missing video no longer keeps a whole Studio project from opening. You can say where the video is now.
 - Damaged settings and Studio edits are kept as `.damaged` files instead of being lost, and valid settings still apply.

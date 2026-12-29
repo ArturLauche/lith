@@ -75,28 +75,31 @@ Some desktops do not let applications register global shortcuts. Add shortcuts i
 
 ## Windows preview
 
-The Windows version compiles, but nobody has tested its screen and sound capture on a real Windows PC yet.
+The Windows version is experimental. It starts and records on a real PC, but it has had little testing.
 
-1. Install [FFmpeg](https://ffmpeg.org/download.html) with `libx264` and add its `bin` folder to your `PATH`.
-2. Build Lith with Rust and the MSVC build tools:
+1. Extract the whole ZIP file, and keep its `ffmpeg` folder beside `lith-client.exe`. Lith uses that copy, so you do not have to install FFmpeg.
+2. Run `lith-client.exe`. Windows may warn that the publisher is unknown.
+3. For the first test, choose **Processor** under **Recording → Advanced → Record with**. Lith records the primary display.
+4. Keep the window open. The tray icon is not available on Windows yet, so closing the window quits Lith.
 
-   ```powershell
-   cargo build --locked --release -p lith-client
-   ./packaging/package-windows.ps1
-   ```
+There is no release to download yet. To build the ZIP file yourself, you need Rust and the MSVC build tools:
 
-3. Extract `target/lith-windows-x64.zip` and run `lith-client.exe`.
-4. For the first test, choose **Processor** under **Recording → Advanced → Record with**. Lith records the primary display.
-5. Keep the window open. The tray icon is not available on Windows yet, so closing the window quits Lith.
+```powershell
+cargo build --locked --release -p lith-client
+./packaging/package-windows.ps1
+```
+
+This downloads a fixed version of FFmpeg, checks its checksum and packs it into `target/lith-windows-x64.zip`. `./packaging/test-windows.ps1` checks the result.
 
 <details>
 <summary>Windows details</summary>
 
-- **Check FFmpeg:** in a new PowerShell window, run `Get-Command ffmpeg, ffprobe` and `ffmpeg -hide_banner -encoders | Select-String libx264`.
-- **Audio:** choose an output device under **Recording**. Lith records what that device plays, and reopens it if it disconnects or the default changes.
-- **Shortcut:** set it under **Settings → Shortcuts**. It works while instant replay is on. If another program uses it, choose a different one and turn instant replay off and on again.
-- **Files:** settings are in `%APPDATA%\Lith`, the replay buffer in `%LOCALAPPDATA%\Lith\Replay`, and clips in `%USERPROFILE%\Videos\Lith`.
-- **FFmpeg licensing:** the ZIP does not include FFmpeg. Before redistributing a build, check its [license terms](https://ffmpeg.org/legal.html). Builds with `libx264` include GPL components.
+- **Check FFmpeg:** `./lith-client.exe --check | Out-String` in PowerShell shows which FFmpeg Lith uses and whether it can record with it. Without the `ffmpeg` folder, Lith looks for an installed one on your `PATH`.
+- **Audio:** choose an output device under **Recording**. Lith records what that device plays, and reopens it if it disconnects or the default changes. That includes the sound Lith plays when a replay is saved; you can turn it off under **Settings → Startup and alerts**.
+- **Sound problems:** **Diagnostics** counts short gaps, lost blocks and interruptions by the device, and shows how long the last save took.
+- **Shortcuts:** set them under **Settings → Shortcuts**. If another program uses one, choose a different one.
+- **Files:** settings are in `%APPDATA%\Lith`, the replay buffer in `%LOCALAPPDATA%\Lith\Replay`, the encoder's messages in `%LOCALAPPDATA%\Lith\ffmpeg.log`, and clips in `%USERPROFILE%\Videos\Lith`.
+- **FFmpeg licensing:** FFmpeg is a separate program under the GPL, version 3. Its licence, its origin and where to find its source code are in the `ffmpeg` folder. If you pass the ZIP file on, those duties pass on to you.
 
 </details>
 
@@ -146,7 +149,7 @@ Open **Diagnostics** first. It shows the encoder in use, dropped frames and rece
 | GNOME, Sway, Hyprland | Not tested yet |
 | NVENC | Implemented, not tested on a real card |
 | Effect on game FPS | Not measured yet |
-| Windows | Compiles, capture not tested |
+| Windows | Automated tests pass. Starts on one real PC; recording there had distorted sound, whose fix is not confirmed yet |
 
 Known limits:
 
@@ -222,4 +225,4 @@ Please open an issue before you write a larger change. Outside code needs a cont
 
 Lith is free software under the [GNU General Public License](LICENSE), version 3 or later. You may use, share and change it. If you distribute it or a program based on it, you must do so under the same licence and provide the source code. It comes without any warranty.
 
-Copyright © 2026 Ari ([ariisadev](https://github.com/ariisadev)). The Rubik font has its own licence, the [SIL Open Font License](crates/client/assets/fonts/OFL.txt). FFmpeg is a separate program and not part of Lith.
+Copyright © 2026 Ari ([ariisadev](https://github.com/ariisadev)). The Rubik font has its own licence, the [SIL Open Font License](crates/client/assets/fonts/OFL.txt). FFmpeg is a separate program with its own licence. The Windows package brings a copy along.
