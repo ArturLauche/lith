@@ -401,9 +401,9 @@ enum Message {
     FilesLeft,
     FilesDropped(Vec<PathBuf>, Option<Point>),
     /// Where the parts of Studio were when files were held over them, or dropped.
-    FilesAt(bool, Vec<PathBuf>, Point, studio::Places),
+    FilesAt(u64, bool, Vec<PathBuf>, Point, studio::Places),
     /// Put another video at a time.
-    StudioVideo(u64, Result<Extra, String>),
+    StudioVideo(u64, u64, Result<Extra, String>),
     /// Say where a missing video is now.
     StudioFind(PathBuf),
     StudioFound(PathBuf, Result<Option<PathBuf>, String>),
@@ -436,9 +436,9 @@ enum Message {
     StudioChange(studio::Change),
     StudioTrackMute(u32, bool),
     StudioAdd(studio::Adding),
-    StudioPicked(studio::Adding, Result<Option<PathBuf>, String>),
+    StudioPicked(u64, studio::Adding, Result<Option<PathBuf>, String>),
     /// The length of a music file, and its path if it is to be added.
-    StudioMusic(Option<PathBuf>, Result<u64, String>),
+    StudioMusic(u64, Option<PathBuf>, Result<u64, String>),
     StudioZoom(f32),
     StudioSaved(Result<(), String>),
     StudioRender,
@@ -2062,14 +2062,25 @@ mod tests {
         let _ = app.update(Message::FilesDropped(vec!["a.png".into()], None));
         assert!(app.notice.contains("Open a clip"));
         app.tab = Tab::Studio;
-        app.studio.project = Some(project.clone());
+        let _ = app.update(Message::EditClip(project.media.clone()));
+        let _ = app.update(Message::ProjectLoaded(Ok((
+            project.clone(),
+            None,
+            None,
+            None,
+        ))));
         assert!(app.takes_files());
         let extra = Extra {
             path: "other.mp4".into(),
             duration_ns: 5 * S,
             sound: None,
         };
-        let _ = app.update(Message::StudioVideo(15 * S, Ok(extra)));
+        let _ = app.update(Message::StudioVideo(0, 15 * S, Ok(extra.clone())));
+        let _ = app.update(Message::StudioMusic(0, Some("old.mp3".into()), Ok(S)));
+        assert_eq!(app.studio.project.as_ref(), Some(&project));
+        assert_eq!(app.studio.music_ns, None);
+
+        let _ = app.update(Message::StudioVideo(1, 15 * S, Ok(extra)));
         let clips = |app: &App| app.studio.project.as_ref().unwrap().clips.clone();
         assert_eq!(clips(&app).len(), 2);
         assert_eq!(

@@ -544,6 +544,7 @@ impl App {
         place: Option<(u16, u16)>,
     ) -> Task<Message> {
         let mut tasks = Vec::new();
+        let opened = self.studio.opened;
         for path in files {
             match FileKind::of(&path) {
                 Some(FileKind::Video) => {
@@ -553,15 +554,18 @@ impl App {
                             let duration = library::duration_ns(&path)?;
                             Extra::open(path, duration)
                         },
-                        move |result| Message::StudioVideo(at, result),
+                        move |result| Message::StudioVideo(opened, at, result),
                     ));
                 }
                 Some(FileKind::Picture) => {
                     let at = time.unwrap_or(self.studio.playhead);
                     tasks.push(self.add_picture(path, at, place.unwrap_or((500, 500))));
                 }
-                Some(FileKind::Music) => tasks
-                    .push(self.update_studio(Message::StudioPicked(Adding::Music, Ok(Some(path))))),
+                Some(FileKind::Music) => tasks.push(self.update_studio(Message::StudioPicked(
+                    opened,
+                    Adding::Music,
+                    Ok(Some(path)),
+                ))),
                 None => {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     self.notice =
@@ -581,8 +585,9 @@ impl App {
     ) -> Task<Message> {
         // Without a point nothing contains it, and files go to the playhead.
         let point = point.unwrap_or(Point::new(-1.0, -1.0));
+        let opened = self.studio.opened;
         iced::advanced::widget::operate(Places::default())
-            .map(move |places| Message::FilesAt(dropped, files.clone(), point, places))
+            .map(move |places| Message::FilesAt(opened, dropped, files.clone(), point, places))
     }
 
     fn add_picture(&mut self, path: PathBuf, at: u64, (x, y): (u16, u16)) -> Task<Message> {
@@ -681,7 +686,7 @@ impl App {
                             let path = audio.path.clone();
                             tasks.push(blocking(
                                 move || library::duration_ns(&path),
-                                |result| Message::StudioMusic(None, result),
+                                move |result| Message::StudioMusic(opened, None, result),
                             ));
                         }
                         self.studio.kept = Some(project.clone());
@@ -842,7 +847,9 @@ impl App {
                 }
                 return self.find_places(true, files, point);
             }
-            Message::FilesAt(dropped, files, point, places) if self.takes_files() => {
+            Message::FilesAt(opened, dropped, files, point, places)
+                if opened == self.studio.opened && self.takes_files() =>
+            {
                 let Some(project) = &self.studio.project else {
                     return Task::none();
                 };
@@ -885,30 +892,33 @@ impl App {
                     time: time.filter(|_| first.is_some()),
                 });
             }
-            Message::StudioVideo(at, result) => match result {
-                Ok(extra) => {
-                    let same = |one: &std::path::Path, two: &std::path::Path| {
-                        std::fs::canonicalize(one)
-                            .is_ok_and(|one| std::fs::canonicalize(two).is_ok_and(|two| one == two))
-                    };
-                    let mut start = None;
-                    let shown = self.edit_project(|project| {
-                        let extra = (!same(&extra.path, &project.media)).then_some(extra);
-                        let index = crate::studio::edit::insert(project, extra, at)?;
-                        start = Some(project.clips[index].position_ns);
-                        Ok(Selected::Part(index))
-                    });
-                    if let Some(start) = start {
-                        self.studio.playhead = start;
-                        return Task::batch([
-                            shown,
-                            self.update_studio(Message::StudioSeekReleased),
-                        ]);
+            Message::StudioVideo(opened, at, result) if opened == self.studio.opened => {
+                match result {
+                    Ok(extra) => {
+                        let same = |one: &std::path::Path, two: &std::path::Path| {
+                            std::fs::canonicalize(one).is_ok_and(|one| {
+                                std::fs::canonicalize(two).is_ok_and(|two| one == two)
+                            })
+                        };
+                        let mut start = None;
+                        let shown = self.edit_project(|project| {
+                            let extra = (!same(&extra.path, &project.media)).then_some(extra);
+                            let index = crate::studio::edit::insert(project, extra, at)?;
+                            start = Some(project.clips[index].position_ns);
+                            Ok(Selected::Part(index))
+                        });
+                        if let Some(start) = start {
+                            self.studio.playhead = start;
+                            return Task::batch([
+                                shown,
+                                self.update_studio(Message::StudioSeekReleased),
+                            ]);
+                        }
+                        return shown;
                     }
-                    return shown;
+                    Err(error) => self.notice = format!("Could not add the video: {error}"),
                 }
-                Err(error) => self.notice = format!("Could not add the video: {error}"),
-            },
+            }
             Message::StudioExtra(path, result) => match result {
                 Ok(footage) => {
                     self.studio.extras.insert(path, footage);
@@ -1291,41 +1301,46 @@ impl App {
                     Adding::Picture => FileKind::Picture,
                     _ => FileKind::Music,
                 };
+                let opened = self.studio.opened;
                 return Task::perform(desktop::pick_file(kind), move |result| {
-                    Message::StudioPicked(adding, result)
+                    Message::StudioPicked(opened, adding, result)
                 });
             }
-            Message::StudioPicked(adding, result) => match result {
-                Ok(None) => {}
-                Ok(Some(path)) if adding == Adding::Music => {
-                    let file = path.clone();
-                    return blocking(
-                        move || library::duration_ns(&file),
-                        move |result| Message::StudioMusic(Some(path), result),
-                    );
-                }
-                Ok(Some(path)) => return self.add_files(vec![path], None, None),
-                Err(error) => self.notice = format!("Could not open the file: {error}"),
-            },
-            Message::StudioMusic(add, result) => match result {
-                Ok(length) => {
-                    self.studio.music_ns = Some(length);
-                    if let Some(path) = add {
-                        return self.edit_project(|project| {
-                            project.creative.background_audio = Some(BackgroundAudio {
-                                path,
-                                position_ns: 0,
-                                source_in_ns: 0,
-                                source_out_ns: length.min(project.timeline_duration_ns()),
-                                fade_in_ns: 0,
-                                fade_out_ns: 0,
-                            });
-                            Ok(Selected::Music)
-                        });
+            Message::StudioPicked(opened, adding, result) if opened == self.studio.opened => {
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(path)) if adding == Adding::Music => {
+                        let file = path.clone();
+                        return blocking(
+                            move || library::duration_ns(&file),
+                            move |result| Message::StudioMusic(opened, Some(path), result),
+                        );
                     }
+                    Ok(Some(path)) => return self.add_files(vec![path], None, None),
+                    Err(error) => self.notice = format!("Could not open the file: {error}"),
                 }
-                Err(error) => self.notice = format!("Could not read the music: {error}"),
-            },
+            }
+            Message::StudioMusic(opened, add, result) if opened == self.studio.opened => {
+                match result {
+                    Ok(length) => {
+                        self.studio.music_ns = Some(length);
+                        if let Some(path) = add {
+                            return self.edit_project(|project| {
+                                project.creative.background_audio = Some(BackgroundAudio {
+                                    path,
+                                    position_ns: 0,
+                                    source_in_ns: 0,
+                                    source_out_ns: length.min(project.timeline_duration_ns()),
+                                    fade_in_ns: 0,
+                                    fade_out_ns: 0,
+                                });
+                                Ok(Selected::Music)
+                            });
+                        }
+                    }
+                    Err(error) => self.notice = format!("Could not read the music: {error}"),
+                }
+            }
             Message::StudioZoom(zoom) => self.studio.zoom = zoom,
             Message::StudioSaved(result) => self.studio.save_error = result.err(),
             Message::StudioRender if self.studio.progress.is_none() => {
