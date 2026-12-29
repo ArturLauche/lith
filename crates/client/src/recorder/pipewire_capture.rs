@@ -105,6 +105,8 @@ pub(super) fn capture(
                     return;
                 }
                 if !queued.claim() {
+                    // A fast screen must not count one lost frame several times.
+                    pacer.advance(now);
                     return;
                 }
                 let mut sent = false;
@@ -339,7 +341,7 @@ mod tests {
             let fd = std::os::unix::net::UnixStream::connect(socket.join("pipewire-0")).unwrap();
             let (sender, frames) = mpsc::sync_channel(8);
             let error = Arc::new(Mutex::new(None));
-            let queued = Arc::new(FrameGate::default());
+            let queued = Arc::new(FrameGate::new(30));
             let (capture_stop, capture_error, capture_queued) =
                 (stop.clone(), error.clone(), queued.clone());
             let capture = std::thread::spawn(move || {

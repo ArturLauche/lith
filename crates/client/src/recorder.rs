@@ -962,7 +962,13 @@ fn indexed_segments(dir: &Path, index: &Path) -> io::Result<Vec<(PathBuf, f64)>>
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'))
     {
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid FFmpeg segment index");
+        let invalid = || {
+            let entry = line.trim_end();
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid FFmpeg segment index: {entry}"),
+            )
+        };
         let mut fields = line.trim_end().split(',');
         let name = fields.next().ok_or_else(invalid)?;
         let start = fields
@@ -1507,13 +1513,17 @@ fn record(
                 shared.report.lock().unwrap().ignored = shared.queued.dropped();
             }
         }
-        if last_cleanup.elapsed() >= Duration::from_secs(u64::from(SEGMENT_SECONDS)) {
+        // Often enough that finished footage shows up soon after FFmpeg lists it.
+        if last_cleanup.elapsed() >= Duration::from_millis(250) {
             let _lock = shared.gate.lock().unwrap();
             let bytes = prune_segments(dir, segment_count + 2, shared.byte_limit)?;
-            let (_, segments) = completed_segments(dir, segment_count)?;
+            // An index that cannot be read now is no reason to stop recording; look again soon.
+            let ready = completed_segments(dir, segment_count).ok();
             let mut report = shared.report.lock().unwrap();
             report.bytes = bytes;
-            report.available_seconds = segments.iter().map(|(_, duration)| duration).sum();
+            if let Some((_, segments)) = ready {
+                report.available_seconds = segments.iter().map(|(_, duration)| duration).sum();
+            }
             report.written += written - report.run_written;
             report.run_written = written;
             last_cleanup = Instant::now();
@@ -1753,15 +1763,14 @@ impl FfmpegRecorder {
             stop: Arc::default(),
             done: Arc::default(),
             warning: Arc::default(),
-            queued: Arc::default(),
+            queued: Arc::new(FrameGate::new(settings.fps)),
             report: Arc::new(Mutex::new(report)),
             microphone_mute: MicrophoneMute::new(settings.microphone.muted),
             // Leave room for a snapshot, which keeps pruned segments alive during an export.
             byte_limit: free.map_or(BUFFER_BYTES, |free| BUFFER_BYTES.min(free / 2)),
         };
         let error = Arc::new(Mutex::new(None));
-        // The gate admits one frame, so the rest of the queue is free for format changes.
-        let (sender, receiver) = mpsc::sync_channel(8);
+        let (sender, receiver) = shared.queued.channel();
         let writer = {
             let dir = dir.clone();
             let settings = settings.clone();
@@ -3312,6 +3321,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_unreadable_index_does_not_end_the_recording() {
+        let buffer = scratch_dir("unreadable-index");
+        let mut recorder = synthetic(&buffer.0);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !recorder.is_active() {
+            assert!(Instant::now() < deadline, "never active");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let index = recorder.dir.join("segments-000000-000009.csv");
+        fs::write(&index, "seg_000000000.ts,2.0,2.0\n").unwrap();
+        let error = completed_segments(&recorder.dir, 10).unwrap_err();
+        assert!(error.to_string().ends_with("seg_000000000.ts,2.0,2.0"));
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(recorder.is_active());
+        assert_eq!(recorder.error.lock().unwrap().clone(), None);
+        fs::remove_file(index).unwrap();
+        while recorder.report().available_seconds == 0.0 {
+            assert!(Instant::now() < deadline, "footage is never seen again");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        recorder.stop();
+    }
+
+    #[test]
     fn unexpected_capture_end_sets_recoverable_error() {
         let root = std::env::temp_dir().join(format!(
             "lith-capture-end-{}-{}",
@@ -3887,5 +3920,80 @@ pub(crate) mod tests {
             }
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a private PipeWire graph with pipewire-pulse"]
+    fn isolated_audio_does_not_cost_frames() {
+        assert_eq!(std::env::var("LITH_ISOLATED_PIPEWIRE").as_deref(), Ok("1"));
+        assert!(
+            Command::new("pactl")
+                .args(["load-module", "module-null-sink", "sink_name=lith-load"])
+                .stdout(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let run = |fps: u32| {
+            let buffer = scratch_dir(&format!("load-{fps}"));
+            let settings = Settings {
+                output: buffer.0.join("clips"),
+                duration: 30,
+                fps,
+                audio_source: "lith-load.monitor".into(),
+                ..Settings::default()
+            };
+            let mut recorder = FfmpegRecorder::start_in(
+                settings,
+                buffer.0.clone(),
+                |sender, stop, _, fps, queued| {
+                    let format = Format {
+                        width: 1920,
+                        height: 1200,
+                        pixel: "bgr0",
+                    };
+                    sender
+                        .try_send(FrameMessage::Format(format))
+                        .map_err(io::Error::other)?;
+                    let picture = vec![90; 1920 * 1200 * 4];
+                    let origin = Instant::now();
+                    for index in 0u32.. {
+                        let due =
+                            origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
+                        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if queued.claim() {
+                            sender
+                                .try_send(FrameMessage::Frame(Instant::now(), picture.clone()))
+                                .map_err(io::Error::other)?;
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while recorder.report().available_seconds < 10.0 {
+                assert_eq!(recorder.error.lock().unwrap().clone(), None);
+                assert!(Instant::now() < deadline, "no replay");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let report = recorder.report();
+            recorder.stop();
+            eprintln!(
+                "{fps} FPS: {} written, {} dropped",
+                report.written, report.dropped
+            );
+            report.dropped
+        };
+        // Each run is real time, so they share it.
+        let drops = std::thread::scope(|scope| {
+            [30, 60]
+                .map(|fps| scope.spawn(move || run(fps)))
+                .map(|thread| thread.join().unwrap())
+        });
+        assert_eq!(drops, [0, 0]);
     }
 }

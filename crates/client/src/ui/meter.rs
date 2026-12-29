@@ -28,8 +28,6 @@ pub struct Meter {
     pub fill: Fill,
     /// Seconds that a full line stands for.
     pub capacity: f32,
-    /// Behind another window the line moves less often.
-    pub focused: bool,
 }
 
 impl Meter {
@@ -72,8 +70,7 @@ impl Meter {
         let (_, speed) = self.part(now);
         (speed > 0.0).then(|| {
             let half_pixel = 0.5 / (width.max(1.0) * speed);
-            let slowest = if self.focused { 0.016 } else { 1.0 };
-            now + Duration::from_secs_f32(half_pixel.max(slowest))
+            now + Duration::from_secs_f32(half_pixel.max(0.016))
         })
     }
 }
@@ -212,7 +209,6 @@ mod tests {
         let meter = |seconds| Meter {
             fill: Fill::Growing { seconds, at },
             capacity: 30.0,
-            focused: true,
         };
         assert_eq!(meter(12.0).part(at).0, 0.4);
         assert_eq!(meter(12.0).part(later(1.5)).0, 0.45);
@@ -227,11 +223,6 @@ mod tests {
             ..meter(12.0)
         };
         assert!(slow.next(at, 800.0).unwrap() >= later(0.3));
-        let covered = Meter {
-            focused: false,
-            ..meter(12.0)
-        };
-        assert_eq!(covered.next(at, 800.0), Some(later(1.0)));
     }
 
     #[test]
@@ -241,7 +232,6 @@ mod tests {
         let meter = Meter {
             fill: Fill::Leaving { until, total: 60.0 },
             capacity: 30.0,
-            focused: true,
         };
         assert_eq!(meter.part(now).0, 1.0);
         assert_eq!(meter.part(now + Duration::from_secs(45)).0, 0.25);

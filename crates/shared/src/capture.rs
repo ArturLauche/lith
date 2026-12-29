@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -17,25 +18,43 @@ pub enum FrameMessage {
     Stop,
 }
 
-/// The single frame slot between a capture callback and the recorder.
-#[derive(Default)]
+/// The few frame slots between a capture callback and the recorder.
 pub struct FrameGate {
-    queued: AtomicBool,
+    slots: usize,
+    waiting: AtomicUsize,
     dropped: AtomicU64,
 }
 
 impl FrameGate {
-    /// Reserve the slot, or count a dropped frame when the recorder is still busy.
+    /// FFmpeg makes video wait for sound, which reaches it 120 ms later, so 200 ms of frames may
+    /// queue. Each is a whole uncompressed picture, so the number must stay small.
+    pub fn new(fps: u32) -> Self {
+        Self {
+            slots: (fps as usize / 5).max(2),
+            waiting: AtomicUsize::new(0),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// A channel for these frames that always has room for a few other messages.
+    pub fn channel(&self) -> (SyncSender<FrameMessage>, Receiver<FrameMessage>) {
+        mpsc::sync_channel(self.slots + 7)
+    }
+
+    /// Reserve a slot, or count a dropped frame when the recorder is too far behind.
     pub fn claim(&self) -> bool {
-        let free = !self.queued.swap(true, Ordering::Relaxed);
-        if !free {
+        // Only the capture callback adds, so nothing can take the slot in between.
+        let free = self.waiting.load(Ordering::Relaxed) < self.slots;
+        if free {
+            self.waiting.fetch_add(1, Ordering::Relaxed);
+        } else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         free
     }
 
     pub fn release(&self) {
-        self.queued.store(false, Ordering::Relaxed);
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
     }
 
     pub fn dropped(&self) -> u64 {
@@ -151,12 +170,15 @@ mod tests {
     }
 
     #[test]
-    fn gate_holds_one_frame_and_counts_drops() {
-        let gate = FrameGate::default();
-        assert!(gate.claim());
+    fn gate_holds_a_few_frames_and_counts_drops() {
+        let gate = FrameGate::new(30);
+        for _ in 0..6 {
+            assert!(gate.claim());
+        }
         assert!(!gate.claim());
         gate.release();
         assert!(gate.claim());
-        assert_eq!(gate.dropped(), 1);
+        assert!(!gate.claim());
+        assert_eq!(gate.dropped(), 2);
     }
 }

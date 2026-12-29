@@ -199,7 +199,6 @@ impl App {
         let line = Meter {
             fill,
             capacity: capacity as f32,
-            focused: self.focused,
         }
         .view();
 

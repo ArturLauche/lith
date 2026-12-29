@@ -510,7 +510,9 @@ impl Backend {
         let mut status = self.board.lock();
         let live = status.state == "Recording";
         if active && (!live || status.available_seconds != report.available_seconds) {
-            status.confirmed_at = Some(Instant::now());
+            let before = status.confirmed_at.filter(|_| live);
+            let grown = report.available_seconds - status.available_seconds;
+            status.confirmed_at = Some(confirmed(before, grown, Instant::now()));
         }
         status.available_seconds = report.available_seconds;
         status.encoder = report.encoder;
@@ -690,6 +692,15 @@ pub async fn run(
         drop(socket_stop);
         let _ = socket_task.await;
     }
+}
+
+/// When the footage that is ready now was complete. Each check notices that a little late, so
+/// footage that grew as fast as time passed keeps its rhythm.
+fn confirmed(before: Option<Instant>, grown: f64, now: Instant) -> Instant {
+    before
+        .map(|at| at + Duration::from_secs_f64(grown.max(0.0)))
+        .filter(|at| *at <= now && now.duration_since(*at) < Duration::from_secs(1))
+        .unwrap_or(now)
 }
 
 #[cfg(windows)]
@@ -955,6 +966,20 @@ fn watch_session(
 mod tests {
     use super::*;
     use crate::status::Status;
+
+    #[test]
+    fn footage_that_is_noticed_late_does_not_disturb_its_rhythm() {
+        let start = Instant::now();
+        let after = |seconds: f64| start + Duration::from_secs_f64(seconds);
+        assert_eq!(confirmed(None, 2.0, start), start);
+        // Two more seconds, noticed 0.3 s late, were still complete after two seconds.
+        assert_eq!(confirmed(Some(start), 2.0, after(2.3)), after(2.0));
+        // Never in the future, and a real delay is not hidden.
+        assert_eq!(confirmed(Some(start), 4.0, after(2.3)), after(2.3));
+        assert_eq!(confirmed(Some(start), 2.0, after(4.0)), after(4.0));
+        // An old segment made room for a slightly shorter one.
+        assert_eq!(confirmed(Some(start), -0.02, after(2.0)), after(2.0));
+    }
 
     #[tokio::test]
     async fn footage_outlives_turning_off_and_a_lost_window_but_not_its_time() {

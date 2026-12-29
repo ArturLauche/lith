@@ -22,8 +22,8 @@ pub struct CaptureSession {
 impl CaptureSession {
     /// Start capture of the primary display with the Windows capture indicator.
     pub fn start_primary(fps: u32) -> io::Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel(2);
-        let queued = Arc::new(FrameGate::default());
+        let queued = Arc::new(FrameGate::new(fps));
+        let (sender, receiver) = queued.channel();
         let control = start(fps, sender, queued.clone())?;
         Ok(Self {
             control: Some(control),
@@ -173,7 +173,12 @@ impl GraphicsCaptureApiHandler for Handler {
         let time = origin
             .checked_add(Duration::from_nanos(elapsed))
             .ok_or_else(|| io::Error::other("Windows capture timestamp overflow"))?;
-        if !self.pacer.accepts(time) || !self.queued.claim() {
+        if !self.pacer.accepts(time) {
+            return Ok(());
+        }
+        if !self.queued.claim() {
+            // A fast screen must not count one lost frame several times.
+            self.pacer.advance(time);
             return Ok(());
         }
 
