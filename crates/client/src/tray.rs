@@ -1,7 +1,8 @@
 //! The tray icon that keeps Lith reachable while its window is closed.
-use crate::{Command, Request, Status};
+use crate::backend::Command;
+use crate::status::{Board, Request, Status};
 use ksni::menu::{MenuItem, StandardItem};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 /// The parts of the status that the tray shows.
@@ -46,13 +47,13 @@ impl From<&Status> for View {
 
 pub struct Tray {
     pub view: View,
-    pub status: Arc<Mutex<Status>>,
+    pub board: Arc<Board>,
     pub sender: mpsc::UnboundedSender<Command>,
 }
 
 impl Tray {
     fn request(&self, request: Request) {
-        self.status.lock().unwrap().requests.push(request);
+        self.board.lock().requests.push(request);
     }
 
     fn item(
@@ -108,9 +109,7 @@ impl ksni::Tray for Tray {
             Self::item("Open Lith", true, |tray| tray.request(Request::Show)),
             Self::item("Save replay", view.can_save, send(|| Command::Save(None))),
             if view.stopped {
-                Self::item("Turn on instant replay", true, |tray| {
-                    tray.request(Request::Start)
-                })
+                Self::item("Turn on instant replay", true, send(|| Command::Start))
             } else if view.failed {
                 Self::item("Discard footage", true, send(|| Command::Stop))
             } else {
@@ -130,18 +129,24 @@ impl ksni::Tray for Tray {
                 )
             },
             MenuItem::Separator,
-            Self::item("Quit Lith", true, |tray| tray.request(Request::Quit)),
+            Self::item("Quit Lith", true, |tray| {
+                if tray.board.lock().window_lost {
+                    let _ = tray.sender.send(Command::Shutdown);
+                } else {
+                    tray.request(Request::Quit);
+                }
+            }),
         ]
     }
 
     fn watcher_online(&self) {
-        let mut status = self.status.lock().unwrap();
+        let mut status = self.board.lock();
         status.tray = true;
         status.tray_lost = None;
     }
 
     fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
-        self.status.lock().unwrap().tray_lost = Some(std::time::Instant::now());
+        self.board.lock().tray_lost = Some(std::time::Instant::now());
         true
     }
 }
@@ -187,7 +192,7 @@ mod tests {
         let (sender, _receiver) = mpsc::unbounded_channel();
         let tray = Tray {
             view: View::from(&status),
-            status: Arc::new(Mutex::new(status)),
+            board: Arc::new(Board::new(status)),
             sender,
         };
         tray.menu()

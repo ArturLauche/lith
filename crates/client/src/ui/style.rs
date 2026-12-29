@@ -1,19 +1,21 @@
 //! Shared look of every page: type scale, colors, icons and styled widgets.
 
 use super::Message;
+use super::controls::{self, Button};
+use super::motion::{Marker, Progress};
 use iced::font::{Font, Weight};
-use iced::widget::{
-    Button, PickList, Slider, Svg, TextInput, button, column, container, pick_list, progress_bar,
-    row, rule, scrollable, slider, svg, text, text_input, toggler, tooltip,
-};
 #[cfg(target_os = "linux")]
 use iced::widget::{Checkbox, checkbox};
+use iced::widget::{
+    PickList, Slider, Svg, TextInput, button, column, container, pick_list, row, rule, scrollable,
+    slider, svg, text, text_input, tooltip,
+};
 use iced::{Alignment, Border, Color, Element, Length, Theme, border, overlay::menu};
 use std::borrow::Borrow;
 use std::ops::RangeInclusive;
 
 /// The one large line on Overview.
-pub const HEADLINE: f32 = 38.0;
+pub const HEADLINE: f32 = 29.0;
 pub const TITLE: f32 = 30.0;
 pub const SECTION: f32 = 19.0;
 pub const BODY: f32 = 15.0;
@@ -303,6 +305,15 @@ pub fn on_panel_accent(theme: &Theme) -> Color {
     theme.extended_palette().primary.strong.text
 }
 
+/// Trouble on the inverted panel.
+pub fn panel_warning(theme: &Theme) -> Color {
+    if theme.extended_palette().is_dark {
+        Color::from_rgb8(0xa8, 0x62, 0x00)
+    } else {
+        Color::from_rgb8(0xff, 0xcb, 0x7d)
+    }
+}
+
 /// Coral on the inverted panel.
 pub fn panel_live(theme: &Theme) -> Color {
     if theme.extended_palette().is_dark {
@@ -401,45 +412,12 @@ pub fn switch<'a>(
         description = description.push(note(hint));
     }
     container(
-        row![description, toggle_only(on).on_toggle(toggle)]
+        row![description, controls::switch(on, Some(toggle(!on)))]
             .spacing(SECTION_GAP)
             .align_y(Alignment::Center),
     )
     .padding([14, 0])
     .into()
-}
-
-pub fn toggle_only<'a>(on: bool) -> toggler::Toggler<'a, Message> {
-    toggler(on).size(28).style(|theme: &Theme, status| {
-        let palette = theme.extended_palette();
-        let (on, hovered, alpha) = match status {
-            toggler::Status::Active { is_toggled } => (is_toggled, false, 1.0),
-            toggler::Status::Hovered { is_toggled } => (is_toggled, true, 1.0),
-            toggler::Status::Disabled { is_toggled } => (is_toggled, false, 0.4),
-        };
-        let edge = if on || hovered {
-            accent(theme)
-        } else {
-            palette.background.strongest.color
-        };
-        let (track, knob) = if on {
-            (accent(theme), palette.primary.base.text)
-        } else {
-            (palette.background.weak.color, muted(theme))
-        };
-        toggler::Style {
-            background: track.scale_alpha(alpha).into(),
-            background_border_width: 1.0,
-            background_border_color: edge.scale_alpha(alpha),
-            foreground: knob.scale_alpha(alpha).into(),
-            foreground_border_width: 0.0,
-            foreground_border_color: Color::TRANSPARENT,
-            text_color: None,
-            border_radius: None,
-            // The knob grows when it is on.
-            padding_ratio: if on { 0.14 } else { 0.24 },
-        }
-    })
 }
 
 /// Settings that belong together, on one raised surface with hairlines between them.
@@ -462,29 +440,53 @@ pub fn group<'a>(
     }
 }
 
-/// One choice out of a few, all visible at once.
+/// One choice out of a few, all visible at once. The mark slides to the one that is chosen.
 pub fn segments<'a, T: PartialEq + 'a>(
     options: impl IntoIterator<Item = (impl text::IntoFragment<'a>, T)>,
     selected: &T,
     on_select: impl Fn(T) -> Message,
 ) -> Element<'a, Message> {
-    let options = options.into_iter().map(|(label, value)| {
-        let active = value == *selected;
-        button(
-            text(label)
-                .size(SMALL)
-                .font(MEDIUM)
-                .width(Length::Fill)
-                .center()
-                .wrapping(text::Wrapping::None),
-        )
-        .padding([7, 4])
-        .width(Length::Fill)
-        .style(move |theme, status| segment(theme, status, active))
-        .on_press(on_select(value))
-        .into()
+    let mut chosen = None;
+    let options: Vec<Element<'a, Message>> = options
+        .into_iter()
+        .enumerate()
+        .map(|(index, (label, value))| {
+            let active = value == *selected;
+            if active {
+                chosen = Some(index);
+            }
+            controls::button(
+                text(label)
+                    .size(SMALL)
+                    .font(MEDIUM)
+                    .width(Length::Fill)
+                    .center()
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding([7, 4])
+            .width(Length::Fill)
+            .style(move |theme, status| segment(theme, status, active))
+            .on_press(on_select(value))
+            .into()
+        })
+        .collect();
+    let count = options.len();
+    let mark = iced::widget::responsive(move |size| match chosen {
+        Some(index) => {
+            let width = size.width / count as f32;
+            iced::widget::Canvas::new(Marker {
+                at: width * index as f32,
+                size: iced::Size::new(width, size.height),
+                vertical: false,
+                color: accent,
+            })
+            .width(size.width)
+            .height(size.height)
+            .into()
+        }
+        None => iced::widget::space().into(),
     });
-    container(row(options).spacing(3))
+    container(iced::widget::stack![row(options)].push_under(mark))
         .padding(4)
         .style(|theme| container::Style {
             background: Some(theme.extended_palette().background.neutral.color.into()),
@@ -496,11 +498,8 @@ pub fn segments<'a, T: PartialEq + 'a>(
 
 fn segment(theme: &Theme, status: button::Status, active: bool) -> button::Style {
     let palette = theme.extended_palette();
-    let background = if active {
-        Some(accent(theme).into())
-    } else {
-        pressed_or_hovered(status).then(|| palette.background.strong.color.into())
-    };
+    let background =
+        (!active && pressed_or_hovered(status)).then(|| palette.background.strong.color.into());
     button::Style {
         background,
         text_color: if active {
@@ -539,7 +538,7 @@ pub fn icon_button<'a>(
 ) -> Element<'a, Message> {
     let color = if message.is_some() { color } else { disabled };
     tip(
-        button(
+        controls::button(
             container(icon(data, ICON, color))
                 .center_x(Length::Fill)
                 .center_y(Length::Fill),
@@ -766,7 +765,7 @@ pub fn picture_button<'a>(
     message: Option<Message>,
 ) -> Element<'a, Message> {
     tip(
-        button(container(icon(data, 18.0, on_picture)).center(Length::Fill))
+        controls::button(container(icon(data, 18.0, on_picture)).center(Length::Fill))
             .padding(0)
             .width(36)
             .height(36)
@@ -830,8 +829,8 @@ pub fn scroll<'a>(content: impl Into<Element<'a, Message>>) -> scrollable::Scrol
 pub fn action<'a>(
     label: impl text::IntoFragment<'a>,
     style: fn(&Theme, button::Status) -> button::Style,
-) -> Button<'a, Message> {
-    button(
+) -> Button<'a> {
+    controls::button(
         text(label)
             .size(SMALL)
             .font(MEDIUM)
@@ -850,8 +849,8 @@ pub fn icon_action<'a>(
     label: impl text::IntoFragment<'a>,
     style: fn(&Theme, button::Status) -> button::Style,
     color: fn(&Theme) -> Color,
-) -> Button<'a, Message> {
-    button(
+) -> Button<'a> {
+    controls::button(
         row![
             icon(data, ICON, color),
             text(label)
@@ -868,13 +867,36 @@ pub fn icon_action<'a>(
     .style(style)
 }
 
+/// A button that also names the key that does the same.
+pub fn keyed_action<'a>(
+    label: impl text::IntoFragment<'a>,
+    key: impl text::IntoFragment<'a>,
+    style: fn(&Theme, button::Status) -> button::Style,
+) -> Button<'a> {
+    controls::button(
+        row![
+            text(label)
+                .size(BODY)
+                .font(MEDIUM)
+                .wrapping(text::Wrapping::None),
+            text(key).size(TINY).wrapping(text::Wrapping::None),
+        ]
+        .spacing(10)
+        .height(Length::Fill)
+        .align_y(Alignment::Center),
+    )
+    .padding([0, 20])
+    .height(44)
+    .style(style)
+}
+
 /// A button as wide as its column that shows only an icon.
 pub fn wide_icon_action<'a>(
     data: &'static [u8],
     style: fn(&Theme, button::Status) -> button::Style,
     color: fn(&Theme) -> Color,
-) -> Button<'a, Message> {
-    button(container(icon(data, ICON, color)).center(Length::Fill))
+) -> Button<'a> {
+    controls::button(container(icon(data, ICON, color)).center(Length::Fill))
         .padding(0)
         .width(Length::Fill)
         .height(CONTROL)
@@ -885,8 +907,8 @@ pub fn wide_icon_action<'a>(
 pub fn wide_action<'a>(
     label: impl text::IntoFragment<'a>,
     style: fn(&Theme, button::Status) -> button::Style,
-) -> Button<'a, Message> {
-    button(
+) -> Button<'a> {
+    controls::button(
         text(label)
             .size(SMALL)
             .font(MEDIUM)
@@ -902,8 +924,8 @@ pub fn wide_action<'a>(
 }
 
 /// A button that reads as text inside a line.
-pub fn text_link<'a>(label: impl text::IntoFragment<'a>) -> Button<'a, Message> {
-    button(text(label).size(SMALL).font(MEDIUM))
+pub fn text_link<'a>(label: impl text::IntoFragment<'a>) -> Button<'a> {
+    controls::button(text(label).size(SMALL).font(MEDIUM))
         .padding(0)
         .style(link)
 }
@@ -1005,6 +1027,11 @@ pub fn on_hero(theme: &Theme, status: button::Status) -> button::Style {
         },
         status,
     )
+}
+
+/// The main action on the inverted panel.
+pub fn panel_primary(theme: &Theme, status: button::Status) -> button::Style {
+    filled(theme, status, panel_accent(theme), on_panel_accent(theme))
 }
 
 /// Button that starts or stops writing to disk.
@@ -1241,13 +1268,10 @@ where
 }
 
 pub fn progress<'a>(range: RangeInclusive<f32>, value: f32) -> Element<'a, Message> {
-    iced::widget::progress_bar(range, value)
-        .girth(8)
-        .style(|theme: &Theme| progress_bar::Style {
-            background: theme.extended_palette().background.stronger.color.into(),
-            bar: accent(theme).into(),
-            border: border::rounded(PILL),
-        })
+    let part = (value - range.start()) / (range.end() - range.start()).max(f32::EPSILON);
+    iced::widget::Canvas::new(Progress { part })
+        .width(Length::Fill)
+        .height(6)
         .into()
 }
 
@@ -1275,9 +1299,18 @@ pub fn span(seconds: u64) -> String {
     match (seconds / 60, seconds % 60) {
         (0, 1) => "1 second".into(),
         (0, seconds) => format!("{seconds} seconds"),
-        (1, 0) => "minute".into(),
+        (1, 0) => "1 minute".into(),
         (minutes, 0) => format!("{minutes} minutes"),
         (minutes, seconds) => format!("{minutes} min {seconds} s"),
+    }
+}
+
+/// The end of a sentence about the replay: "last minute" or "last 30 seconds".
+pub fn last(seconds: u64) -> String {
+    if seconds == 60 {
+        "last minute".into()
+    } else {
+        format!("last {}", span(seconds))
     }
 }
 

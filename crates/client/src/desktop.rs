@@ -12,6 +12,8 @@ pub struct Behavior {
     pub start_buffer: bool,
     pub notify: bool,
     pub sound: bool,
+    /// How long footage can still be saved after replay is turned off. Zero deletes it at once.
+    pub keep_seconds: u16,
 }
 
 impl Default for Behavior {
@@ -21,6 +23,7 @@ impl Default for Behavior {
             start_buffer: false,
             notify: true,
             sound: true,
+            keep_seconds: 60,
         }
     }
 }

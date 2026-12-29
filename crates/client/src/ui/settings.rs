@@ -1,5 +1,6 @@
-use super::{App, Field, Message, style};
+use super::{App, Bar, Field, Message, style};
 use crate::desktop::Behavior;
+use crate::hotkey;
 use crate::recorder::{AudioTrackMode, BUFFER_BYTES};
 use iced::widget::{column, container, row, text};
 use iced::{Alignment, Element, Length};
@@ -147,56 +148,57 @@ impl App {
         field
     }
 
-    /// A bar that appears while a page holds changes that are not saved yet.
-    pub(super) fn unsaved_bar(&self) -> Option<Element<'_, Message>> {
-        if !self.ready || self.form == super::Form::from(&self.prefs) {
-            return None;
-        }
-        let problem = self.form.preferences().err();
-        let words = text(match &problem {
-            Some(problem) => problem.clone(),
-            None if self.engine() != super::overview::Engine::Stopped
-                && self
-                    .form
-                    .preferences()
-                    .is_ok_and(|prefs| prefs.settings != self.prefs.settings) =>
-            {
-                "Recording changes start the next time you turn on instant replay.".into()
-            }
-            None => "You have unsaved changes.".into(),
-        })
-        .size(style::SMALL)
-        .width(Length::Fill)
-        .style(move |theme| text::Style {
-            color: Some(if problem.is_some() {
-                style::panel_live(theme)
-            } else {
-                style::on_container(theme)
-            }),
-        });
-        let valid = self.form.preferences().is_ok();
-        Some(
-            container(
+    /// Shown while a page holds changes that are not saved yet, and shortly after they are.
+    pub(super) fn unsaved_bar(&self) -> Element<'_, Message> {
+        let says = |words: String, color: fn(&iced::Theme) -> iced::Color| {
+            text(words)
+                .size(style::SMALL)
+                .font(style::MEDIUM)
+                .style(move |theme| text::Style {
+                    color: Some(color(theme)),
+                })
+        };
+        if matches!(self.bar, Bar::Saved(_) | Bar::Leaving(_, true)) {
+            return container(
                 row![
-                    words,
-                    style::action("Discard", style::on_hero).on_press(Message::DiscardChanges),
-                    style::action(
-                        if self.saving {
-                            "Saving…"
-                        } else {
-                            "Save changes"
-                        },
-                        style::primary
-                    )
-                    .on_press_maybe((valid && !self.saving).then_some(Message::Apply)),
+                    style::icon(style::CHECK, style::ICON, style::on_container),
+                    says("Saved".into(), style::on_container)
                 ]
-                .spacing(style::NEAR)
+                .spacing(10)
+                .height(style::CONTROL)
                 .align_y(Alignment::Center),
             )
-            .padding(iced::Padding::from([8, 8]).left(22))
+            .padding([8, 24])
             .style(style::floating)
-            .into(),
+            .into();
+        }
+        let form = self.form.preferences();
+        let words = match &form {
+            Err(problem) => says(problem.clone(), style::panel_live),
+            Ok(prefs)
+                if self.engine() != super::overview::Engine::Stopped
+                    && prefs.settings.recording_changed(&self.prefs.settings) =>
+            {
+                says(
+                    "This applies the next time you turn on instant replay.".into(),
+                    style::on_container,
+                )
+            }
+            Ok(_) => says("You have unsaved changes.".into(), style::on_container),
+        };
+        container(
+            row![
+                words.width(Length::Fill),
+                style::action("Discard", style::on_hero).on_press(Message::DiscardChanges),
+                style::action("Save changes", style::panel_primary)
+                    .on_press_maybe((form.is_ok() && !self.saving).then_some(Message::Apply)),
+            ]
+            .spacing(style::NEAR)
+            .align_y(Alignment::Center),
         )
+        .padding(iced::Padding::from([8, 8]).left(22))
+        .style(style::floating)
+        .into()
     }
 
     /// The screen being recorded, with a way to pick another where the desktop remembers one.
@@ -339,7 +341,7 @@ impl App {
         ]
         .spacing(28);
         page = page.push(
-            iced::widget::button(
+            super::controls::button(
                 row![
                     style::section("Advanced").width(Length::Fill),
                     style::icon(
@@ -604,34 +606,59 @@ impl App {
             ),
         ];
 
+        let assigned = |index: usize, wanted: &str| {
+            let hotkey = &self.shown.hotkeys[index];
+            match (&hotkey.assigned, &hotkey.problem) {
+                (_, Some(problem)) => problem.clone(),
+                // Desktops write the same shortcut in their own way.
+                (Some(key), _)
+                    if key
+                        .replace(' ', "")
+                        .eq_ignore_ascii_case(&wanted.replace(' ', "")) =>
+                {
+                    "Works everywhere, also in games.".into()
+                }
+                (Some(key), _) => format!("Your desktop uses {key}. It decides, not Lith."),
+                (None, None) => "Waiting for your desktop…".into(),
+            }
+        };
         let mut shortcuts = vec![
             style::setting(
-                "Save a replay from anywhere",
-                if cfg!(windows) || self.shown.shortcut_hint.is_empty() {
-                    if cfg!(windows) {
-                        "Works while instant replay is on.".into()
-                    } else {
-                        "Your desktop may ask you to confirm it when instant replay turns on."
-                            .to_owned()
-                    }
-                } else {
-                    format!("Your desktop assigned {}.", self.shown.shortcut_hint)
-                },
-                self.field("Ctrl+Shift+F9", &form.shortcut, Field::Shortcut),
+                "Save a replay",
+                assigned(hotkey::SAVE, &self.prefs.settings.shortcut),
+                self.field("F9", &form.shortcut, Field::Shortcut),
                 wide,
             ),
-            style::fact(
-                "Inside Lith",
-                "Ctrl+1 to Ctrl+6 change pages. Ctrl+R turns instant replay on or off on Overview. Ctrl+S saves a replay, or your changes on this page.",
+            style::setting(
+                "Turn instant replay on or off",
+                assigned(hotkey::TOGGLE, &self.prefs.settings.toggle_shortcut),
+                self.field("Alt+F9", &form.toggle_shortcut, Field::ToggleShortcut),
+                wide,
             ),
         ];
-        if cfg!(unix) {
+        #[cfg(unix)]
+        shortcuts.push(style::setting(
+            "Change them in your desktop",
+            "Once your desktop has assigned a shortcut, only it can change it.",
+            style::action("Open shortcut settings", style::secondary)
+                .on_press(Message::ConfigureHotkeys),
+            wide,
+        ));
+        shortcuts.push(style::fact(
+            "Inside Lith",
+            "Ctrl+1 to Ctrl+6 change pages and Tab reaches every button. Ctrl+R turns instant replay on or off on Overview. Ctrl+S saves a replay, or your changes on this page.",
+        ));
+        #[cfg(unix)]
+        for (label, command) in [
+            ("Command that saves a replay", "lith-client save"),
+            ("Command that turns replay on or off", "lith-client toggle"),
+        ] {
             shortcuts.push(style::setting(
-                "Shortcut does not work?",
-                "Add one in your desktop's keyboard settings that runs this command.",
+                label,
+                "For desktops that give apps no shortcuts, such as Sway.",
                 row![
-                    text("lith-client save").size(style::SMALL),
-                    style::action("Copy", style::secondary).on_press(Message::CopyCommand),
+                    text(command).size(style::SMALL),
+                    style::action("Copy", style::secondary).on_press(Message::CopyCommand(command)),
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center),
@@ -676,6 +703,23 @@ impl App {
                 with(|behavior, on| behavior.notify = on),
             ));
         }
+
+        let keep = |seconds| {
+            Message::Behavior(Behavior {
+                keep_seconds: seconds,
+                ..behavior
+            })
+        };
+        startup.push(style::setting(
+            "Keep footage after turning replay off",
+            "In case it was a slip. You can still save it, or turn replay on again to continue it.",
+            style::segments(
+                [("No", 0), ("30 s", 30), ("1 min", 60), ("5 min", 300)],
+                &behavior.keep_seconds,
+                keep,
+            ),
+            wide,
+        ));
 
         let appearance = [
             style::setting(

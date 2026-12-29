@@ -1,5 +1,7 @@
 //! The clip editor: a stage, a transport bar, a timeline and an inspector for what is selected.
 
+use super::controls::button;
+use super::motion::slide;
 use super::timeline::{self, LAST_FRAME, LaneKind, Placement, Selected, Timeline, precise};
 use super::{App, Message, Tab, blocking, clips, library, style};
 use crate::desktop::{self, FileKind};
@@ -9,7 +11,7 @@ use crate::studio::{Project, WAVEFORM_HEIGHT, WAVEFORM_WIDTH};
 use iced::widget::image::Handle;
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::tooltip::Position;
-use iced::widget::{button, column, container, image, row, space, stack, text};
+use iced::widget::{column, container, image, row, space, stack, text};
 use iced::{Alignment, Element, Length, Task};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -144,6 +146,11 @@ impl Studio {
             player.stop();
         }
         self.player_status = None;
+    }
+
+    /// Whether edits or an export need another look soon.
+    pub fn waiting(&self) -> bool {
+        self.progress.is_some() || (self.project.is_some() && self.kept != self.project)
     }
 
     pub fn unsaved(&self) -> Option<Project> {
@@ -788,7 +795,19 @@ impl App {
             .height(height)
             .clip(true)
             .style(style::stage);
-        let inspector = self.inspector(project);
+        // What it shows slides in whenever something else is selected.
+        let kind = match self.studio.selected {
+            Selected::Part(_) => 0,
+            Selected::Sound(_) => 1,
+            Selected::Overlay(index) => 8 + index as u64,
+            Selected::Music => 2,
+        };
+        let inspector = slide(
+            self.inspector(project),
+            iced::Vector::new(26.0, 0.0),
+            kind,
+            true,
+        );
         let middle: Element<'_, Message> = if beside {
             row![
                 stage,

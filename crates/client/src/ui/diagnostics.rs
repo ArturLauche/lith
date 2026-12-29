@@ -46,6 +46,14 @@ impl App {
         let microphone = &self.prefs.settings.microphone;
         // Counters are meaningless until a capture has delivered something.
         let captured = shown.frames_written + shown.frames_dropped + shown.frames_skipped > 0;
+        let hotkey = |index: usize| {
+            let hotkey = &shown.hotkeys[index];
+            hotkey
+                .assigned
+                .clone()
+                .or(hotkey.problem.clone())
+                .unwrap_or_else(|| "—".into())
+        };
         let frames = |count: u64| {
             if captured {
                 count.to_string()
@@ -131,8 +139,8 @@ impl App {
                         }
                         .into(),
                     ),
-                    ("Save shortcut", or_dash(&shown.shortcut_hint)),
-                    ("Shortcut status", or_dash(&shown.shortcut)),
+                    ("Save shortcut", hotkey(crate::hotkey::SAVE)),
+                    ("On and off shortcut", hotkey(crate::hotkey::TOGGLE)),
                 ],
             ),
         ]

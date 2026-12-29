@@ -1,24 +1,29 @@
 mod clips;
+mod controls;
 mod diagnostics;
 mod library;
+mod meter;
+mod motion;
 mod overview;
-mod preferences;
-mod ring;
+pub mod preferences;
 mod settings;
 mod studio;
 mod style;
+pub use style::{last, span};
 mod timeline;
 
+use crate::backend::Command;
 use crate::desktop::Behavior;
 use crate::recorder::{AudioTrackMode, Settings};
-use crate::{Command, Request, Status, smart_export, studio::Project};
+use crate::status::{Board, Request, Status};
+use crate::{smart_export, studio::Project};
 use clips::GameFilter;
-use iced::animation::{Animation, Easing};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
 use iced::widget::{column, container, row, space, stack, text};
 use iced::{Alignment, Element, Length, Size, Subscription, Task, theme, window};
 use library::{Clip, Preview};
+use motion::slide;
 use preferences::Preferences;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -30,23 +35,25 @@ use tokio::sync::mpsc;
 
 pub fn run(
     sender: mpsc::UnboundedSender<Command>,
-    status: Arc<Mutex<Status>>,
+    board: Arc<Board>,
+    preferences: Preferences,
     background: bool,
 ) -> iced::Result {
     // A daemon keeps running while its window is closed.
     iced::daemon(
         move || {
-            let mut app = App::new(sender.clone(), status.clone());
+            let mut app = App::new(sender.clone(), board.clone(), preferences.clone());
             let window = if background {
                 Task::none()
             } else {
                 app.open_window()
             };
+            let scan = app.scan();
             (
                 app,
                 Task::batch([
                     window,
-                    blocking(preferences::load, Message::Loaded),
+                    scan,
                     iced::system::theme().map(Message::SystemTheme),
                 ]),
             )
@@ -129,6 +136,7 @@ enum Field {
     MicrophoneVolume,
     Prefix,
     ExportPresets,
+    ToggleShortcut,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +148,7 @@ struct Form {
     output: String,
     encoder: String,
     shortcut: String,
+    toggle_shortcut: String,
     audio: bool,
     audio_source: String,
     #[cfg(target_os = "linux")]
@@ -172,6 +181,7 @@ impl From<&Preferences> for Form {
             output: s.output.display().to_string(),
             encoder: s.encoder.clone(),
             shortcut: s.shortcut.clone(),
+            toggle_shortcut: s.toggle_shortcut.clone(),
             audio: s.audio,
             audio_source: s.audio_source.clone(),
             #[cfg(target_os = "linux")]
@@ -210,6 +220,10 @@ impl Form {
                 Some(h.parse().map_err(|_| "Invalid height")?),
             )
         };
+        let key = |text: &str| text.replace(' ', "").to_ascii_lowercase();
+        if key(&self.shortcut) == key(&self.toggle_shortcut) {
+            return Err("Saving and turning replay on or off need different shortcuts".into());
+        }
         if !std::path::Path::new(&self.output).is_absolute() {
             return Err("Choose a clip folder, or type its whole path".into());
         }
@@ -225,7 +239,8 @@ impl Form {
                 width,
                 height,
                 encoder: self.encoder.clone(),
-                shortcut: self.shortcut.clone(),
+                shortcut: self.shortcut.trim().to_owned(),
+                toggle_shortcut: self.toggle_shortcut.trim().to_owned(),
                 audio: self.audio,
                 audio_source: self.audio_source.clone(),
                 #[cfg(target_os = "linux")]
@@ -261,7 +276,6 @@ enum Message {
     Resized(Size),
     CloseRequested(window::Id),
     Focused(bool),
-    Frame(Instant),
     Hover(PathBuf),
     Unhover(PathBuf),
     #[cfg(target_os = "linux")]
@@ -272,10 +286,13 @@ enum Message {
     DiscardChanges,
     Advanced(bool),
     ReduceMotion(bool),
-    CopyCommand,
+    #[cfg(unix)]
+    CopyCommand(&'static str),
+    #[cfg(unix)]
+    ConfigureHotkeys,
     HideExplained,
     Key(keyboard::Event),
-    Loaded(Result<Preferences, String>),
+    Status(Box<Status>),
     SystemTheme(theme::Mode),
     Navigate(Tab),
     Start,
@@ -398,58 +415,32 @@ struct Toast {
     text: String,
     /// Problems stay until they are dismissed.
     until: Option<Instant>,
+    leaving: Option<Instant>,
+    /// Tells one message from the next.
+    number: u64,
 }
 
-/// What is moving on screen. Nothing here runs unless something just changed.
-struct Motion {
-    now: Instant,
-    /// The page that was just opened rises into place.
-    page: Animation<bool>,
-    /// The pill behind the current page slides to the next one.
-    nav: Animation<f32>,
-    hover: Animation<bool>,
-    toast: Animation<bool>,
+/// The bar for unsaved settings, from appearing to saying goodbye.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Bar {
+    Hidden,
+    Open,
+    /// Everything was saved, which it shows for a moment.
+    Saved(Instant),
+    /// On its way out, after saving or after discarding.
+    Leaving(Instant, bool),
 }
 
-impl Motion {
-    fn new() -> Self {
-        Self {
-            now: Instant::now(),
-            page: Animation::new(true),
-            nav: Animation::new(0.0)
-                .duration(Duration::from_millis(320))
-                .easing(Easing::EaseOutBack),
-            hover: Animation::new(true),
-            toast: Animation::new(true),
-        }
-    }
-
-    fn active(&self) -> bool {
-        self.page.is_animating(self.now)
-            || self.nav.is_animating(self.now)
-            || self.hover.is_animating(self.now)
-            || self.toast.is_animating(self.now)
-    }
-
-    /// Run an animation from its beginning, or show its end at once.
-    fn restart(animation: &mut Animation<bool>, still: bool, duration: u64) {
-        *animation = Animation::new(still)
-            .duration(Duration::from_millis(duration))
-            .easing(Easing::EaseOutCubic);
-        if !still {
-            animation.go_mut(true, Instant::now());
-        }
-    }
-}
+/// How long things that leave are still drawn.
+const LEAVE: Duration = Duration::from_millis(260);
 
 struct App {
     sender: mpsc::UnboundedSender<Command>,
-    status: Arc<Mutex<Status>>,
+    board: Arc<Board>,
     shown: Status,
     prefs: Preferences,
     form: Form,
     system_dark: bool,
-    ready: bool,
     saving: bool,
     /// The save in progress came from a settings page.
     applying: bool,
@@ -495,10 +486,10 @@ struct App {
     export_encoder: &'static str,
     compression_notice: String,
     studio: Studio,
-    motion: Motion,
     hovered: Option<PathBuf>,
-    /// Since when footage has been written, for the ring on Overview.
-    turning: Option<Instant>,
+    /// Counts opened pages, so that each one moves into place.
+    pages: u64,
+    bar: Bar,
     #[cfg(windows)]
     audio_devices: Option<Result<Vec<crate::recorder::windows_audio::Device>, String>>,
     #[cfg(windows)]
@@ -510,17 +501,16 @@ struct App {
 }
 
 impl App {
-    fn new(sender: mpsc::UnboundedSender<Command>, status: Arc<Mutex<Status>>) -> Self {
-        let prefs = Preferences::default();
-        let shown = status.lock().unwrap().clone();
+    fn new(sender: mpsc::UnboundedSender<Command>, board: Arc<Board>, prefs: Preferences) -> Self {
+        let shown = board.view(false);
+        motion::set_still(prefs.reduce_motion);
         Self {
             sender,
-            status,
+            board,
             shown,
             form: Form::from(&prefs),
             prefs,
             system_dark: true,
-            ready: false,
             saving: false,
             applying: false,
             acting: false,
@@ -560,9 +550,9 @@ impl App {
             export_encoder: "Auto",
             compression_notice: String::new(),
             studio: Studio::default(),
-            motion: Motion::new(),
             hovered: None,
-            turning: None,
+            pages: 0,
+            bar: Bar::Hidden,
             #[cfg(windows)]
             audio_devices: None,
             #[cfg(windows)]
@@ -602,6 +592,13 @@ impl App {
 
     /// Turn new notices into a toast. The recorder's warnings already have a place on Overview.
     fn notice_changes(&mut self) {
+        let edited = matches!(self.tab, Tab::Recording | Tab::Settings)
+            && self.form != Form::from(&self.prefs);
+        self.bar = match self.bar {
+            _ if edited => Bar::Open,
+            Bar::Open => Bar::Leaving(Instant::now(), false),
+            other => other,
+        };
         let now = (self.notice.clone(), self.shown.notice.clone());
         if now == self.noticed {
             return;
@@ -621,26 +618,20 @@ impl App {
                         _ => text.clone(),
                     },
                     until: (!lasting).then(|| Instant::now() + Duration::from_secs(8)),
+                    leaving: None,
+                    number: self.toast.as_ref().map_or(0, |toast| toast.number + 1),
                 })
             };
-        Motion::restart(&mut self.motion.toast, self.form.reduce_motion, 260);
         self.noticed = now;
     }
 
-    /// Change pages with the motion that belongs to it.
     fn show_tab(&mut self, tab: Tab) {
         if self.tab == tab {
             return;
         }
         self.tab = tab;
         self.hovered = None;
-        let still = self.form.reduce_motion;
-        Motion::restart(&mut self.motion.page, still, 240);
-        if still {
-            self.motion.nav = Animation::new(nav_top(tab));
-        } else {
-            self.motion.nav.go_mut(nav_top(tab), Instant::now());
-        }
+        self.pages += 1;
     }
 
     /// Clips that an action applies to: the marked ones, or the one that is open.
@@ -705,7 +696,6 @@ impl App {
                     window::close(id)
                 }
             },
-            Request::Start => self.update(Message::Start),
             Request::Quit => self.quit(),
         }
     }
@@ -750,10 +740,8 @@ impl App {
     }
 
     fn send_preferences(&self, prefs: &Preferences) {
-        let _ = self.sender.send(Command::SetPreferences {
-            auto_game_detection: prefs.auto_game_detection,
-            behavior: prefs.behavior,
-        });
+        let preferences = Box::new(prefs.clone());
+        let _ = self.sender.send(Command::SetPreferences(preferences));
     }
 
     fn save_preferences(&mut self, prefs: Preferences) -> Task<Message> {
@@ -805,10 +793,7 @@ impl App {
                         "s" if self.shown.available_seconds > 0.0 && !self.shown.exporting => {
                             Some(Message::Save)
                         }
-                        "r" if self.tab == Tab::Overview
-                            && self.ready
-                            && self.shown.state == "Stopped" =>
-                        {
+                        "r" if self.tab == Tab::Overview && self.shown.state == "Stopped" => {
                             Some(Message::Start)
                         }
                         "r" if self.tab == Tab::Overview && self.shown.state == "Recording" => {
@@ -900,12 +885,12 @@ impl App {
             }
             Message::Resized(size) => self.window = size,
             Message::Focused(focused) => self.focused = focused,
-            Message::Dismiss => self.toast = None,
-            Message::Frame(now) => self.motion.now = now,
-            Message::Hover(path) => {
-                self.hovered = Some(path);
-                Motion::restart(&mut self.motion.hover, self.form.reduce_motion, 160);
+            Message::Dismiss => {
+                if let Some(toast) = &mut self.toast {
+                    toast.leaving = Some(Instant::now());
+                }
             }
+            Message::Hover(path) => self.hovered = Some(path),
             Message::Unhover(path) => {
                 if self.hovered.as_ref() == Some(&path) {
                     self.hovered = None;
@@ -921,79 +906,66 @@ impl App {
                 Ok(None) => {}
                 Err(error) => self.notice = format!("Could not open a folder window: {error}"),
             },
-            Message::Tick => {
-                let (shown, requests) = {
-                    let mut status = self.status.lock().unwrap();
-                    let requests = std::mem::take(&mut status.requests);
-                    (status.clone(), requests)
-                };
+            Message::Status(shown) => {
                 if shown.notice != self.shown.notice {
                     self.notice.clear();
                 }
-                self.shown = shown;
-                if self.engine() == overview::Engine::Recording {
-                    self.turning.get_or_insert_with(Instant::now);
+                self.shown = *shown;
+                let mut requests = if self.shown.requests.is_empty() {
+                    Vec::new()
                 } else {
-                    self.turning = None;
-                }
-                if self
-                    .toast
-                    .as_ref()
-                    .is_some_and(|toast| toast.until.is_some_and(|until| until < Instant::now()))
-                {
-                    self.toast = None;
-                }
-                let mut requests = requests;
+                    std::mem::take(&mut self.board.lock().requests)
+                };
                 requests.dedup();
-                let reopen = std::mem::take(&mut self.reopen);
                 let mut tasks: Vec<_> = requests
                     .into_iter()
                     .map(|request| self.handle_request(request))
                     .collect();
-                if reopen && self.window_id.is_none() {
-                    tasks.push(self.open_window());
-                }
                 if self.shown.export_revision != self.revision {
                     self.revision = self.shown.export_revision;
                     tasks.push(self.scan());
                 }
-                if self.tab == Tab::Studio && self.studio.kept_at.elapsed() > Duration::from_secs(2)
-                {
+                return Task::batch(tasks);
+            }
+            Message::Tick => {
+                let now = Instant::now();
+                if let Some(toast) = &mut self.toast {
+                    if toast.leaving.is_none() && toast.until.is_some_and(|until| until < now) {
+                        toast.leaving = Some(now);
+                    }
+                    if toast.leaving.is_some_and(|since| now - since > LEAVE) {
+                        self.toast = None;
+                    }
+                }
+                self.bar = match self.bar {
+                    Bar::Saved(since) if now - since > Duration::from_millis(1100) => {
+                        Bar::Leaving(now, true)
+                    }
+                    Bar::Leaving(since, _) if now - since > LEAVE => Bar::Hidden,
+                    other => other,
+                };
+                let mut tasks = Vec::new();
+                if std::mem::take(&mut self.reopen) && self.window_id.is_none() {
+                    tasks.push(self.open_window());
+                }
+                if self.studio.kept_at.elapsed() > Duration::from_secs(2) {
                     tasks.push(self.keep_project());
                 }
                 return Task::batch(tasks);
             }
             // A window that was already replaced by a newer one.
             Message::CloseRequested(id) if self.window_id != Some(id) => return window::close(id),
-            Message::CloseRequested(id) if self.status.lock().unwrap().tray => {
+            Message::CloseRequested(id) if self.board.lock().tray => {
                 self.window_id = None;
                 self.studio.stop();
                 return Task::batch([
                     window::close(id),
-                    Task::perform(crate::explain_hiding(), |()| Message::HideExplained),
+                    Task::perform(crate::backend::explain_hiding(), |()| {
+                        Message::HideExplained
+                    }),
                 ]);
             }
             Message::CloseRequested(_) => return self.quit(),
-            Message::Loaded(result) => {
-                self.ready = true;
-                match result {
-                    Ok(prefs) => {
-                        self.form = Form::from(&prefs);
-                        self.send_preferences(&prefs);
-                        self.prefs = prefs;
-                        if self.prefs.behavior.start_buffer {
-                            let _ = self.update(Message::Start);
-                        }
-                    }
-                    Err(e) => {
-                        self.notice = format!("Could not load preferences: {e}");
-                        // Nothing starts without preferences, so do not stay hidden.
-                        let window = self.handle_request(Request::Reveal);
-                        return Task::batch([window, self.scan()]);
-                    }
-                }
-                return self.scan();
-            }
             Message::SystemTheme(mode) => self.system_dark = mode != theme::Mode::Light,
             Message::Navigate(tab) => {
                 let keep = if self.tab == Tab::Studio {
@@ -1039,7 +1011,7 @@ impl App {
                         ),
                     ]);
                 }
-                if matches!(tab, Tab::Clips | Tab::Games) && self.ready {
+                if matches!(tab, Tab::Clips | Tab::Games) {
                     return Task::batch([keep, self.scan()]);
                 }
                 return keep;
@@ -1052,9 +1024,7 @@ impl App {
                 let _ = self.sender.send(Command::ForgetScreen);
             }
             Message::Start => {
-                let _ = self
-                    .sender
-                    .send(Command::Start(self.prefs.settings.clone()));
+                let _ = self.sender.send(Command::Start);
             }
             Message::Stop => {
                 let _ = self.sender.send(Command::Stop);
@@ -1070,6 +1040,7 @@ impl App {
                 Field::Output => self.form.output = value,
                 Field::Encoder => self.form.encoder = value,
                 Field::Shortcut => self.form.shortcut = value,
+                Field::ToggleShortcut => self.form.toggle_shortcut = value,
                 Field::AudioSource => self.form.audio_source = value,
                 Field::MicrophoneSource => self.form.microphone.source = value,
                 Field::MicrophoneVolume => self.form.microphone_volume = value,
@@ -1078,11 +1049,22 @@ impl App {
             },
             Message::Behavior(v) => self.form.behavior = v,
             Message::Advanced(open) => self.advanced = open,
-            Message::ReduceMotion(on) => self.form.reduce_motion = on,
-            Message::DiscardChanges => self.form = Form::from(&self.prefs),
-            Message::CopyCommand => {
+            Message::ReduceMotion(on) => {
+                self.form.reduce_motion = on;
+                motion::set_still(on);
+            }
+            Message::DiscardChanges => {
+                self.form = Form::from(&self.prefs);
+                motion::set_still(self.form.reduce_motion);
+            }
+            #[cfg(unix)]
+            Message::CopyCommand(command) => {
                 self.notice = "Command copied.".into();
-                return iced::clipboard::write("lith-client save".into());
+                return iced::clipboard::write(command.into());
+            }
+            #[cfg(unix)]
+            Message::ConfigureHotkeys => {
+                let _ = self.sender.send(Command::ConfigureHotkeys);
             }
             Message::Audio(v) => self.form.audio = v,
             Message::Microphone(v) => self.form.microphone.enabled = v,
@@ -1091,7 +1073,7 @@ impl App {
                     let _ = self.sender.send(Command::SetMicrophoneMute(v));
                 } else {
                     self.form.microphone.muted = v;
-                    if self.tab == Tab::Overview && self.ready && !self.saving {
+                    if self.tab == Tab::Overview && !self.saving {
                         let mut prefs = self.prefs.clone();
                         prefs.settings.microphone.muted = v;
                         return self.save_preferences(prefs);
@@ -1165,12 +1147,12 @@ impl App {
             }
             Message::Mode(v) => self.form.mode = v,
             Message::Accent(v) => self.form.accent = v,
-            Message::AutoGameDetection(enabled) if self.ready && !self.saving => {
+            Message::AutoGameDetection(enabled) if !self.saving => {
                 let mut prefs = self.prefs.clone();
                 prefs.auto_game_detection = enabled;
                 return self.save_preferences(prefs);
             }
-            Message::Apply if self.ready => match self.form.preferences() {
+            Message::Apply => match self.form.preferences() {
                 Ok(prefs) if !self.saving => {
                     self.applying = true;
                     return self.save_preferences(prefs);
@@ -1196,7 +1178,7 @@ impl App {
                             self.form = Form::from(&self.prefs);
                         }
                         if self.applying {
-                            self.notice = "Changes saved.".into();
+                            self.bar = Bar::Saved(Instant::now());
                         }
                         if changed {
                             self.applying = false;
@@ -1494,15 +1476,13 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
-            // Each tick redraws an open window, so one behind a game updates less often.
-            iced::time::every(Duration::from_millis(
-                if self.focused || self.window_id.is_none() {
-                    250
-                } else {
-                    1000
+            Subscription::run_with(
+                Updates {
+                    board: self.board.clone(),
+                    counters: self.tab == Tab::Diagnostics,
                 },
-            ))
-            .map(|_| Message::Tick),
+                updates,
+            ),
             iced::system::theme_changes().map(Message::SystemTheme),
             keyboard::listen().map(Message::Key),
             window::close_requests().map(Message::CloseRequested),
@@ -1515,8 +1495,18 @@ impl App {
                 _ => None,
             }),
         ];
-        if self.motion.active() && self.window_id.is_some() {
-            subscriptions.push(window::frames().map(Message::Frame));
+        // Only while something waits for time to pass; an idle window draws nothing.
+        if self.reopen
+            || matches!(self.bar, Bar::Saved(_) | Bar::Leaving(..))
+            || self
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.until.is_some() || toast.leaving.is_some())
+            || self.compression.is_some()
+            || self.studio.waiting()
+        {
+            let tick = iced::time::every(Duration::from_millis(250));
+            subscriptions.push(tick.map(|_| Message::Tick));
         }
         if self.studio.player.is_some() {
             subscriptions.push(
@@ -1558,7 +1548,6 @@ impl App {
             Tab::Overview => self.overview(),
             Tab::Clips => self.clips_view(),
             Tab::Games => self.games_view(),
-            Tab::Recording | Tab::Settings if !self.ready => text("Loading settings…").into(),
             Tab::Recording => self.recording_view(),
             Tab::Settings => self.settings_view(),
             Tab::Diagnostics => self.diagnostics_view(),
@@ -1571,7 +1560,6 @@ impl App {
         } else {
             self.content_width()
         };
-        let rise = self.motion.page.interpolate(18.0, 0.0, self.motion.now);
         let (top, bottom) = match self.tab {
             Tab::Studio => (18.0, 18.0),
             // The library scrolls under the sheet's lower edge.
@@ -1579,9 +1567,10 @@ impl App {
             // Room to scroll the last setting out from under a bar.
             _ => (24.0, if form { 88.0 } else { 28.0 }),
         };
+        let page = slide(page, iced::Vector::new(0.0, 22.0), self.pages, true);
         let page = container(page).width(width + 2.0 * self.margin()).padding(
             iced::Padding::from([0.0, self.margin()])
-                .top(top + rise)
+                .top(top)
                 .bottom(bottom),
         );
         // The library keeps its toolbar in place and scrolls its own panes.
@@ -1608,45 +1597,48 @@ impl App {
     /// Bars that float over the bottom of the page.
     fn messages(&self) -> Element<'_, Message> {
         let mut bars = column![].spacing(style::NEAR).max_width(660);
+        // Behind the sheet's lower edge.
+        let below = iced::Vector::new(0.0, 96.0);
         if let Some(toast) = &self.toast {
             let lasting = toast.until.is_none();
             let mut bar = row![].spacing(12).align_y(Alignment::Center);
             if lasting {
-                bar = bar.push(style::icon(style::WARNING, style::ICON, style::panel_live));
+                bar = bar.push(style::icon(
+                    style::WARNING,
+                    style::ICON,
+                    style::panel_warning,
+                ));
             }
-            bars = bars.push(
-                container(
-                    bar.push(
-                        text(toast.text.as_str())
-                            .size(style::SMALL)
-                            .font(style::MEDIUM)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                    )
-                    .push(
-                        iced::widget::button(
-                            container(style::icon(style::CLOSE, 18.0, style::on_container))
-                                .center(Length::Fill),
-                        )
-                        .padding(0)
-                        .width(34)
-                        .height(34)
-                        .style(style::on_hero)
-                        .on_press(Message::Dismiss),
-                    ),
+            let bar = container(
+                bar.push(
+                    text(toast.text.as_str())
+                        .size(style::SMALL)
+                        .font(style::MEDIUM)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                 )
-                .padding(iced::Padding::from([5, 6]).left(20))
-                .style(style::floating),
-            );
+                .push(
+                    controls::button(
+                        container(style::icon(style::CLOSE, 18.0, style::on_container))
+                            .center(Length::Fill),
+                    )
+                    .padding(0)
+                    .width(34)
+                    .height(34)
+                    .style(style::on_hero)
+                    .on_press(Message::Dismiss),
+                ),
+            )
+            .padding(iced::Padding::from([5, 6]).left(20))
+            .style(style::floating);
+            let shown = toast.leaving.is_none();
+            bars = bars.push(slide(bar, below, toast.number, shown));
         }
-        if matches!(self.tab, Tab::Recording | Tab::Settings)
-            && let Some(bar) = self.unsaved_bar()
-        {
-            bars = bars.push(bar);
+        if self.bar != Bar::Hidden {
+            let shown = !matches!(self.bar, Bar::Leaving(..));
+            bars = bars.push(slide(self.unsaved_bar(), below, 0, shown));
         }
-        // It rises from behind the sheet's lower edge.
-        let lift = self.motion.toast.interpolate(0.0, 20.0, self.motion.now);
         container(bars.align_x(Alignment::Center))
-            .padding(iced::Padding::from([0.0, self.margin()]).bottom(lift))
+            .padding(iced::Padding::from([0.0, self.margin()]).bottom(20))
             .align_bottom(Length::Fill)
             .center_x(Length::Fill)
             .into()
@@ -1671,25 +1663,18 @@ impl App {
             self.nav_item("Diagnostics", style::DIAGNOSTICS, Tab::Diagnostics, "6"),
         ]
         .spacing(NAV_GAP);
-        let top = self
-            .motion
-            .nav
-            .interpolate_with(|top| top, self.motion.now)
-            .max(0.0);
-        let pill = column![
-            space().height(top),
-            container(space())
-                .width(Length::Fill)
-                .height(NAV_ITEM)
-                .style(|theme| style::filled_shape(style::container_color(theme), style::PILL)),
-        ];
+        let width = if narrow { RAIL } else { SIDEBAR } - 30.0;
+        let pill = iced::widget::Canvas::new(motion::Marker {
+            at: nav_top(self.tab),
+            size: Size::new(width, NAV_ITEM),
+            vertical: true,
+            color: style::container_color,
+        })
+        .width(width);
         container(column![
             container(logo).padding(iced::Padding::ZERO.bottom(26)),
             // A stack is as large as its first layer.
-            stack![
-                container(pill).height(nav_top(Tab::Diagnostics) + NAV_ITEM),
-                items
-            ],
+            stack![pill.height(nav_top(Tab::Diagnostics) + NAV_ITEM), items],
             space().height(Length::Fill),
             self.recorder_card(),
         ])
@@ -1706,23 +1691,18 @@ impl App {
         let engine = self.engine();
         let ready = shown.available_seconds > 0.0;
         let (name, detail) = match engine {
+            Engine::Stopped if ready => ("Replay is off", "You can still save".into()),
             Engine::Stopped => ("Replay is off", "Nothing is kept".into()),
             Engine::Starting => ("Turning on", "One moment".into()),
             Engine::Failed => ("Stopped", "See Overview".into()),
             Engine::Recording => match shown.recording_seconds {
                 Some(seconds) => ("Recording", style::clock(seconds as f64)),
-                None => (
-                    "Replay is on",
-                    format!("{} ready", style::clock(shown.available_seconds)),
-                ),
+                None if ready => ("Replay is on", "Ready to save".into()),
+                None => ("Replay is on", "Just started".into()),
             },
         };
         let (icon, hint, message) = match engine {
-            Engine::Stopped => (
-                style::POWER,
-                "Turn on instant replay",
-                self.ready.then_some(Message::Start),
-            ),
+            Engine::Stopped => (style::POWER, "Turn on instant replay", Some(Message::Start)),
             _ => (
                 style::SAVE,
                 "Save replay",
@@ -1731,7 +1711,7 @@ impl App {
         };
         let enabled = message.is_some();
         let action = style::tip(
-            iced::widget::button(
+            controls::button(
                 container(style::icon(
                     icon,
                     style::ICON,
@@ -1766,7 +1746,7 @@ impl App {
             .style(raised)
             .into();
         }
-        let words = iced::widget::button(
+        let words = controls::button(
             column![
                 row![
                     style::dot(self.engine_color()),
@@ -1813,7 +1793,7 @@ impl App {
             content = content.push(text(label).font(style::MEDIUM));
         }
         let content = container(content).center_y(Length::Fill);
-        let button = iced::widget::button(if narrow {
+        let button = controls::button(if narrow {
             content.center_x(Length::Fill)
         } else {
             content
@@ -1848,6 +1828,44 @@ impl App {
             });
         clips.get(index).map(|clip| (index, clip.path.clone()))
     }
+}
+
+/// The recorder's status as a stream of changes.
+struct Updates {
+    board: Arc<Board>,
+    /// Include counters that change all the time.
+    counters: bool,
+}
+
+impl std::hash::Hash for Updates {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.counters.hash(state);
+    }
+}
+
+fn updates(source: &Updates) -> impl iced::futures::Stream<Item = Message> + use<> {
+    use iced::futures::SinkExt;
+    let (board, counters) = (source.board.clone(), source.counters);
+    iced::stream::channel(
+        1,
+        async move |mut output: iced::futures::channel::mpsc::Sender<_>| {
+            let mut sent = None;
+            loop {
+                let status = board.view(counters);
+                if sent.as_ref() != Some(&status) {
+                    if output
+                        .send(Message::Status(Box::new(status.clone())))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    sent = Some(status);
+                }
+                board.changed().await;
+            }
+        },
+    )
 }
 
 /// Where a page's item lies in the sidebar. Studio is reached from a clip.
@@ -1885,8 +1903,7 @@ mod tests {
 
     fn app() -> App {
         let (sender, _) = mpsc::unbounded_channel();
-        let mut app = App::new(sender, Arc::default());
-        app.ready = true;
+        let mut app = App::new(sender, Arc::default(), Preferences::default());
         app.loading = false;
         app
     }

@@ -1,7 +1,9 @@
-use super::ring::{Ring, RingState};
+use super::controls::button;
+use super::meter::{Fill, Light, Meter};
 use super::{App, Message, Tab, style};
+use crate::hotkey;
 use crate::recorder::MicrophoneMuteStatus;
-use iced::widget::{button, column, container, row, text};
+use iced::widget::{column, container, row, text};
 use iced::{Alignment, Color, Element, Length, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,9 +13,6 @@ pub(super) enum Engine {
     Recording,
     Failed,
 }
-
-/// Share of captured frames that may be lost before it is worth mentioning.
-const DROP_LIMIT: f64 = 0.02;
 
 impl App {
     pub(super) fn engine(&self) -> Engine {
@@ -34,8 +33,7 @@ impl App {
         if shown.warning && !shown.notice.is_empty() {
             return Some(shown.notice.clone());
         }
-        let captured = shown.frames_written + shown.frames_dropped;
-        (captured > 600 && shown.frames_dropped as f64 / captured as f64 > DROP_LIMIT).then(|| {
+        shown.struggling.then(|| {
             "Your PC cannot keep up, so clips may stutter. Lower the frame rate or resolution under Recording.".into()
         })
     }
@@ -45,7 +43,8 @@ impl App {
             Engine::Stopped => style::muted,
             Engine::Failed => style::failure,
             _ if self.problem().is_some() => style::warning,
-            _ => style::accent,
+            Engine::Starting => style::accent,
+            Engine::Recording => style::live,
         }
     }
 
@@ -109,34 +108,46 @@ impl App {
             // Two rows of small pictures are exactly as tall as the large one.
             let large = (width - GAP * 2.0 / 9.0) / 2.0;
             let small = (width - large - 2.0 * GAP) / 2.0;
-            return row![
-                cards(0, 1, large),
-                column![cards(1, 2, small), cards(3, 2, small)].spacing(GAP)
+            let mut gallery = column![
+                row![
+                    cards(0, 1, large),
+                    column![cards(1, 2, small), cards(3, 2, small)].spacing(GAP)
+                ]
+                .spacing(GAP)
             ]
-            .spacing(GAP)
-            .into();
+            .spacing(GAP);
+            // One more row where the window has room for it: below the panel, heading and mosaic.
+            let quarter = super::clips::card_width(width, 4);
+            let taken = 340.0 + (large + quarter) * 9.0 / 16.0 + GAP;
+            if self.clips.len() >= 9 && self.window.height > taken {
+                gallery = gallery.push(cards(5, 4, quarter));
+            }
+            return gallery.into();
         }
         let columns = ((width / 300.0) as usize).clamp(2, 4);
         cards(0, columns, super::clips::card_width(width, columns)).into()
     }
 
     /// Headline and explanation for the current state.
-    fn replay_words(&self, target: u64) -> (&'static str, String) {
+    fn replay_words(&self, capacity: u64) -> (&'static str, String) {
         let shown = &self.shown;
-        let span = style::span(target);
-        let available = shown.available_seconds as u64;
+        let last = style::last(capacity);
         match self.engine() {
             Engine::Stopped if shown.warning && !shown.notice.is_empty() => {
                 ("Instant replay is off", shown.notice.clone())
             }
+            Engine::Stopped if shown.kept_until.is_some() => (
+                "Instant replay is off",
+                "You can still save what you just played, until the line runs out.".into(),
+            ),
             Engine::Stopped => (
                 "Instant replay is off",
-                format!("Turn it on and keep playing. Lith always has the last {span} ready."),
+                format!("Turn it on and keep playing. Lith always has the {last} ready."),
             ),
             Engine::Starting => (
                 "Turning on instant replay",
                 if shown.state.starts_with("Requesting screen") {
-                    "Choose what to record in the window your desktop opened.".into()
+                    "Choose what to record if your desktop asks.".into()
                 } else {
                     "Preparing to record. This takes a moment.".into()
                 },
@@ -147,20 +158,13 @@ impl App {
             ),
             Engine::Recording => (
                 "Instant replay is on",
-                self.problem().unwrap_or_else(|| {
-                    if available + 2 >= target {
-                        format!("Ready to save the last {span}.")
-                    } else if available > 0 {
-                        format!("{} ready so far, up to {span}.", capitalized(available))
-                    } else {
-                        "Recording the first seconds.".into()
-                    }
-                }),
+                self.problem()
+                    .unwrap_or_else(|| format!("A full line is the {last}.")),
             ),
-            Engine::Failed if available > 0 => (
+            Engine::Failed if shown.available_seconds > 0.0 => (
                 "Recording stopped",
                 format!(
-                    "{}. You can still save the footage in the ring.",
+                    "{}. You can still save what was recorded.",
                     shown.notice.trim_end_matches('.')
                 ),
             ),
@@ -173,119 +177,139 @@ impl App {
         let shown = &self.shown;
         let wide = width >= 680.0;
         let ready = shown.available_seconds > 0.0;
-        let target = u64::from(if engine != Engine::Stopped && shown.target_seconds > 0 {
-            shown.target_seconds
+        let capacity = if engine != Engine::Stopped && shown.capacity_seconds > 0 {
+            shown.capacity_seconds
         } else {
             self.prefs.settings.duration
-        });
-        let shortcut = if shown.shortcut_hint.is_empty() {
-            "Ctrl+S"
-        } else {
-            &shown.shortcut_hint
         };
-        let (label, hint, on_press) = match engine {
-            Engine::Stopped => ("Turn on", "Ctrl+R", self.ready.then_some(Message::Start)),
-            Engine::Starting => ("Starting", "", None),
-            _ if shown.exporting => ("Saving", "", None),
-            _ => ("Save", shortcut, ready.then_some(Message::Save)),
-        };
-        let ring = Ring {
-            available: shown.available_seconds as f32,
-            target: target as f32,
-            state: match engine {
-                Engine::Stopped => RingState::Off,
-                Engine::Starting => RingState::Starting,
-                Engine::Recording => RingState::Live,
-                Engine::Failed => RingState::Failed,
+        let seconds = shown.available_seconds as f32;
+        let fill = match engine {
+            Engine::Recording => Fill::Growing {
+                seconds,
+                at: shown.confirmed_at.unwrap_or_else(std::time::Instant::now),
             },
-            // It holds still behind a game, and for people who prefer that.
-            turning_since: self
-                .turning
-                .filter(|_| self.focused && !self.form.reduce_motion),
-            label: label.into(),
-            hint: hint.into(),
-            on_press,
+            Engine::Failed => Fill::Still { seconds },
+            Engine::Starting if ready => Fill::Still { seconds },
+            Engine::Stopped if shown.kept_until.is_some() => Fill::Leaving {
+                until: shown.kept_until.unwrap_or_else(std::time::Instant::now),
+                total: f32::from(self.prefs.behavior.keep_seconds),
+            },
+            _ => Fill::Empty,
+        };
+        let line = Meter {
+            fill,
+            capacity: capacity as f32,
+            focused: self.focused,
         }
-        .view(236.0);
+        .view();
 
-        let (headline, detail) = self.replay_words(target);
         let trouble = engine == Engine::Failed
             || self.problem().is_some()
             || (engine == Engine::Stopped && shown.warning);
-        let mut explanation = row![].spacing(10);
-        if trouble {
-            explanation = explanation.push(style::icon(style::WARNING, 22.0, style::panel_live));
+        let light = Light {
+            color: match engine {
+                Engine::Recording if !trouble => style::panel_live,
+                Engine::Starting => style::panel_accent,
+                _ => style::panel_warning,
+            },
+            lit: engine != Engine::Stopped || shown.warning,
         }
-        let explanation = explanation.push(
+        .view(16.0);
+        let (headline, detail) = self.replay_words(capacity.into());
+        let words = column![
+            row![
+                light,
+                text(headline)
+                    .size(if wide { style::HEADLINE } else { 24.0 })
+                    .font(style::STRONG)
+                    .line_height(1.15),
+            ]
+            .spacing(14)
+            .align_y(Alignment::Center),
             text(detail)
-                .size(17)
+                .size(style::BODY)
                 .style(|theme| text::Style {
                     color: Some(style::on_container_muted(theme)),
                 })
                 .wrapping(text::Wrapping::WordOrGlyph),
-        );
-
-        let mut controls = row![].spacing(style::NEAR);
-        if engine == Engine::Recording {
-            let recording = shown.recording_seconds;
-            controls = controls.push(style::tip(
-                match recording {
-                    Some(seconds) => style::action(
-                        format!("Stop recording {}", style::clock(seconds as f64)),
-                        style::on_air,
-                    ),
-                    None => style::action("Record everything", style::on_hero),
-                }
-                .on_press(Message::ContinuousRecording(recording.is_none())),
-                if recording.is_some() {
-                    "Finish this recording and save it as a clip"
-                } else {
-                    "Keep recording to one long clip until you stop it"
-                },
-                iced::widget::tooltip::Position::Bottom,
-            ));
-        }
-        if engine != Engine::Stopped {
-            controls = controls.push(
-                style::action(
-                    match engine {
-                        Engine::Failed => "Discard footage",
-                        Engine::Starting => "Cancel",
-                        _ => "Turn off",
-                    },
-                    style::on_hero,
-                )
-                .on_press(Message::Stop),
-            );
-        }
-        let words = column![
-            text(headline)
-                .size(if wide { style::HEADLINE } else { 30.0 })
-                .font(style::STRONG)
-                .line_height(1.1),
-            explanation,
-            self.inputs(),
-            // Keeps its place while there is nothing to control.
-            container(controls).height(style::CONTROL),
         ]
-        .spacing(16)
+        .spacing(6)
         .width(Length::Fill);
-        let body: Element<'_, Message> = if wide {
-            row![ring, words]
-                .spacing(38)
+
+        let hint = |index: usize, fallback: &str| {
+            shown.hotkeys[index]
+                .assigned
+                .clone()
+                .unwrap_or_else(|| fallback.to_owned())
+        };
+        let save = || {
+            style::keyed_action(
+                "Save replay",
+                hint(hotkey::SAVE, "Ctrl+S"),
+                style::panel_primary,
+            )
+            .on_press_maybe((ready && !shown.exporting).then_some(Message::Save))
+        };
+        let mut actions = row![].spacing(style::NEAR).align_y(Alignment::Center);
+        match engine {
+            Engine::Stopped => {
+                if ready {
+                    actions = actions.push(save());
+                }
+                let key = hint(hotkey::TOGGLE, "Ctrl+R");
+                let look = if ready {
+                    style::on_hero
+                } else {
+                    style::panel_primary
+                };
+                let label = if ready { "Continue" } else { "Turn on" };
+                actions =
+                    actions.push(style::keyed_action(label, key, look).on_press(Message::Start));
+            }
+            Engine::Starting => {
+                actions =
+                    actions.push(style::action("Cancel", style::on_hero).on_press(Message::Stop));
+            }
+            Engine::Recording => {
+                let recording = shown.recording_seconds;
+                actions = actions.push(style::tip(
+                    match recording {
+                        Some(seconds) => style::action(
+                            format!("Stop recording {}", style::clock(seconds as f64)),
+                            style::on_air,
+                        ),
+                        None => style::action("Record everything", style::on_hero),
+                    }
+                    .on_press(Message::ContinuousRecording(recording.is_none())),
+                    if recording.is_some() {
+                        "Finish this recording and save it as a clip"
+                    } else {
+                        "Keep recording to one long clip until you stop it"
+                    },
+                    iced::widget::tooltip::Position::Bottom,
+                ));
+                actions = actions
+                    .push(style::action("Turn off", style::on_hero).on_press(Message::Stop))
+                    .push(save());
+            }
+            Engine::Failed => {
+                actions = actions
+                    .push(style::action("Discard", style::on_hero).on_press(Message::Stop))
+                    .push(save());
+            }
+        }
+        let top: Element<'_, Message> = if wide {
+            row![words, actions]
+                .spacing(24)
                 .align_y(Alignment::Center)
                 .into()
         } else {
-            column![container(ring).center_x(Length::Fill), words]
-                .spacing(20)
+            column![words, actions.wrap().vertical_spacing(style::NEAR)]
+                .spacing(style::GROUP)
                 .into()
         };
-        container(body)
-            .padding(if wide {
-                iced::Padding::from([24, 34]).left(28)
-            } else {
-                iced::Padding::new(20.0)
-            })
+        container(column![top, line, self.inputs()].spacing(18))
+            .padding(if wide { [22, 28] } else { [18, 20] })
             .width(Length::Fill)
             .style(style::hero)
             .into()
@@ -356,7 +380,7 @@ impl App {
             } else {
                 "Microphone on"
             };
-            (microphone.muted, label, self.ready && !self.saving)
+            (microphone.muted, label, !self.saving)
         } else {
             match self.shown.microphone_mute {
                 MicrophoneMuteStatus::Confirmed(true) => (true, "Microphone muted", true),
@@ -388,15 +412,5 @@ impl App {
             if muted { "Unmute" } else { "Mute" },
             iced::widget::tooltip::Position::Bottom,
         )
-    }
-}
-
-/// A length of time that starts a sentence.
-fn capitalized(seconds: u64) -> String {
-    let span = style::span(seconds);
-    if span == "minute" {
-        "1 minute".into()
-    } else {
-        span
     }
 }

@@ -1,0 +1,1015 @@
+//! The recorder's owner. It keeps the settings, turns replay on and off and saves, whether or not
+//! there is a window.
+use crate::desktop::{self, Behavior};
+use crate::game_detection;
+use crate::hotkey;
+use crate::recorder::session::Recording;
+use crate::recorder::{self, FfmpegRecorder, MicrophoneMuteStatus, Settings};
+use crate::status::Board;
+#[cfg(target_os = "linux")]
+use crate::status::Request;
+#[cfg(target_os = "linux")]
+use crate::tray;
+use crate::ui::preferences::Preferences;
+use crate::ui::{last, span};
+#[cfg(unix)]
+use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
+#[cfg(unix)]
+use ashpd::desktop::{PersistMode, Session, SessionPortal};
+#[cfg(unix)]
+use futures_util::StreamExt;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+pub enum Command {
+    Start,
+    Stop,
+    /// The shortcut, the tray or the command line, where no window shows what happened.
+    Toggle,
+    SetMicrophoneMute(bool),
+    SetPreferences(Box<Preferences>),
+    /// Start or finish a continuous recording of the running buffer.
+    SetRecording(bool),
+    /// Ask which screen to capture on the next start.
+    #[cfg(unix)]
+    ForgetScreen,
+    /// Open the desktop's own editor for Lith's shortcuts.
+    #[cfg(unix)]
+    ConfigureHotkeys,
+    Save(Option<oneshot::Sender<Result<PathBuf, String>>>),
+    Shutdown,
+}
+
+type SharedRecorder = Arc<Mutex<FfmpegRecorder>>;
+
+/// Footage of a replay that was turned off, until it is saved, continued or too old.
+struct Kept {
+    recorder: SharedRecorder,
+    until: Instant,
+}
+
+struct Starting {
+    cancel: oneshot::Sender<()>,
+    task: JoinHandle<CaptureResult>,
+}
+
+struct Backend {
+    board: Arc<Board>,
+    sender: mpsc::UnboundedSender<Command>,
+    settings: Settings,
+    auto_game_detection: bool,
+    behavior: Behavior,
+    recorder: Option<SharedRecorder>,
+    /// The recorder stopped by itself; its footage can still be saved.
+    failed: bool,
+    kept: Option<Kept>,
+    starting: Option<Starting>,
+    recording: Option<Recording>,
+    finishing: Option<JoinHandle<()>>,
+    export: Option<JoinHandle<()>>,
+    #[cfg(unix)]
+    screencast: Option<PortalTask>,
+    /// Tell the desktop once recording really runs.
+    announce: bool,
+    hotkeys: Option<PortalTask>,
+    configure: Option<mpsc::UnboundedSender<()>>,
+}
+
+impl Backend {
+    fn new(
+        board: Arc<Board>,
+        sender: mpsc::UnboundedSender<Command>,
+        preferences: &Preferences,
+    ) -> Self {
+        Self {
+            board,
+            sender,
+            settings: preferences.settings.clone(),
+            auto_game_detection: preferences.auto_game_detection,
+            behavior: preferences.behavior,
+            recorder: None,
+            failed: false,
+            kept: None,
+            starting: None,
+            recording: None,
+            finishing: None,
+            export: None,
+            #[cfg(unix)]
+            screencast: None,
+            announce: false,
+            hotkeys: None,
+            configure: None,
+        }
+    }
+
+    fn alert(&self, title: &'static str, body: String) {
+        if self.behavior.notify {
+            tokio::spawn(async move { desktop::notify(title, &body).await });
+        }
+    }
+
+    /// The key that saves, for messages.
+    fn save_key(&self) -> String {
+        let status = self.board.lock();
+        status.hotkeys[hotkey::SAVE]
+            .assigned
+            .clone()
+            .unwrap_or_else(|| "Save".into())
+    }
+
+    async fn apply(&mut self, preferences: Preferences) {
+        let keys =
+            |settings: &Settings| (settings.shortcut.clone(), settings.toggle_shortcut.clone());
+        let changed = self.hotkeys.is_none() || keys(&self.settings) != keys(&preferences.settings);
+        self.settings = preferences.settings;
+        self.auto_game_detection = preferences.auto_game_detection;
+        self.behavior = preferences.behavior;
+        if changed {
+            stop_portal(self.hotkeys.take()).await;
+            let (configure, asked) = mpsc::unbounded_channel();
+            let (cancel, stop) = oneshot::channel();
+            let (save, toggle) = keys(&self.settings);
+            let task = tokio::spawn(hotkey::run(
+                self.sender.clone(),
+                [save, toggle],
+                asked,
+                stop,
+                self.board.clone(),
+            ));
+            self.configure = Some(configure);
+            self.hotkeys = Some((cancel, task));
+        }
+    }
+
+    fn start(&mut self) {
+        if self.starting.is_some() || (self.recorder.is_some() && !self.failed) {
+            return;
+        }
+        if let Some(recorder) = self.recorder.take() {
+            // A failed recorder's footage goes on in the new one.
+            self.failed = false;
+            self.kept = Some(Kept {
+                recorder,
+                until: Instant::now() + Duration::from_secs(60),
+            });
+        }
+        {
+            let mut status = self.board.lock();
+            status.state = if cfg!(windows) {
+                "Starting Windows capture…"
+            } else {
+                "Requesting screen capture permission…"
+            }
+            .into();
+            status.notice.clear();
+            status.warning = false;
+            status.target_seconds = self.settings.duration;
+            status.target_fps = self.settings.fps;
+            status.source.clear();
+            status.frames_written = 0;
+            status.frames_dropped = 0;
+            status.frames_skipped = 0;
+            status.struggling = false;
+            status.encoder.clear();
+            status.audio.clear();
+            status.microphone_mute = MicrophoneMuteStatus::Unavailable;
+        }
+        recover_recordings(&self.settings, self.board.clone());
+        let (cancel, stop) = oneshot::channel();
+        let kept = self.kept.as_ref().map(|kept| kept.recorder.clone());
+        let task = tokio::spawn(start_capture(self.settings.clone(), kept, stop));
+        self.starting = Some(Starting { cancel, task });
+    }
+
+    /// Stop capturing at once. The footage stays for a while, in case this was a slip.
+    async fn stop(&mut self) {
+        self.board.lock().microphone_mute = MicrophoneMuteStatus::Unavailable;
+        if let Some(starting) = self.starting.take() {
+            cancel_start(starting).await;
+        }
+        #[cfg(unix)]
+        stop_portal(self.screencast.take()).await;
+        if let Some(recorder) = self.recorder.take() {
+            // Turning a failed replay off is how its footage is discarded.
+            let keep = if self.failed {
+                0
+            } else {
+                self.behavior.keep_seconds
+            };
+            let halted = recorder.clone();
+            let _ = tokio::task::spawn_blocking(move || halted.lock().unwrap().halt()).await;
+            let footage = recorder.lock().unwrap().report().available_seconds > 0.0;
+            if let Some(recording) = self.recording.take() {
+                self.finish(recording, Some(recorder.clone()));
+            }
+            if keep > 0 && footage {
+                self.kept = Some(Kept {
+                    recorder,
+                    until: Instant::now() + Duration::from_secs(u64::from(keep)),
+                });
+            } else {
+                self.discard(recorder);
+            }
+        }
+        self.failed = false;
+        self.announce = false;
+        self.show_stopped();
+    }
+
+    fn show_stopped(&self) {
+        let seconds = self.kept.as_ref().map_or(0.0, |kept| {
+            kept.recorder.lock().unwrap().report().available_seconds
+        });
+        let mut status = self.board.lock();
+        status.state = "Stopped".into();
+        status.available_seconds = seconds;
+        status.confirmed_at = None;
+        status.kept_until = self.kept.as_ref().map(|kept| kept.until);
+        status.recording_seconds = None;
+        status.buffer_bytes = 0;
+        status.encoder.clear();
+        status.audio.clear();
+    }
+
+    /// Delete a replay's files without holding up anything else. An export that still reads them
+    /// has its own copies.
+    fn discard(&self, recorder: SharedRecorder) {
+        tokio::task::spawn_blocking(move || drop(recorder));
+    }
+
+    async fn toggle(&mut self) {
+        if self.starting.is_none() && (self.recorder.is_none() || self.failed) {
+            self.announce = true;
+            self.start();
+            return;
+        }
+        self.stop().await;
+        let (seconds, keep) = (
+            self.board.lock().available_seconds as u64,
+            u64::from(self.behavior.keep_seconds),
+        );
+        let body = if self.kept.is_some() {
+            format!(
+                "{} still saves the {} for {}.",
+                self.save_key(),
+                last(seconds),
+                span(keep),
+            )
+        } else {
+            "Nothing is being recorded.".into()
+        };
+        self.alert("Instant replay is off", body);
+    }
+
+    fn set_recording(&mut self, on: bool) {
+        if !on {
+            if let Some(recording) = self.recording.take() {
+                self.finish(recording, None);
+            }
+            return;
+        }
+        if self.recording.is_some() {
+            return;
+        }
+        let active = self.recorder.as_ref().filter(|_| !self.failed);
+        match active.map(|recorder| recorder.lock().unwrap().start_recording()) {
+            Some(Ok(started)) => self.recording = Some(started),
+            Some(Err(error)) => self
+                .board
+                .lock()
+                .warn(format!("Could not start recording: {error}")),
+            None => self
+                .board
+                .lock()
+                .note("Turn on instant replay before recording"),
+        }
+    }
+
+    fn mute(&self, muted: bool) {
+        let result = self
+            .recorder
+            .as_ref()
+            .ok_or_else(|| "Recording has not started".to_owned())
+            .and_then(|recorder| recorder.lock().unwrap().request_microphone_mute(muted));
+        let mut status = self.board.lock();
+        match result {
+            Ok(()) => {
+                status.microphone_mute = MicrophoneMuteStatus::Pending(muted);
+                if status.notice.starts_with("Microphone mute unavailable:") {
+                    status.notice.clear();
+                }
+            }
+            Err(error) => {
+                status.microphone_mute = MicrophoneMuteStatus::Unavailable;
+                status.warn(format!("Microphone mute unavailable: {error}"));
+            }
+        }
+    }
+
+    fn save(&mut self, reply: Option<oneshot::Sender<Result<PathBuf, String>>>) {
+        let refuse = |shown: &str, error: &str| {
+            self.board.lock().note(shown);
+            tokio::spawn(self.behavior.report_save(Err(error.into())));
+        };
+        if self.export.as_ref().is_some_and(|job| !job.is_finished()) {
+            let error = "Another replay is still being saved.";
+            refuse(error, error);
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(error.into()));
+            }
+            return;
+        }
+        let source = self
+            .recorder
+            .as_ref()
+            .or(self.kept.as_ref().map(|kept| &kept.recorder))
+            .cloned();
+        let Some(recorder) = source else {
+            refuse(
+                "Instant replay is off, so nothing was saved",
+                "Instant replay is off.",
+            );
+            if let Some(reply) = reply {
+                let _ = reply.send(Err("instant replay is off".into()));
+            }
+            return;
+        };
+        self.board.lock().exporting = true;
+        let (board, behavior, detect) =
+            (self.board.clone(), self.behavior, self.auto_game_detection);
+        let pressed = Instant::now();
+        self.export = Some(tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let snapshot = FfmpegRecorder::snapshot_at(&recorder, pressed)
+                    .map_err(|error| error.to_string())?;
+                drop(recorder);
+                let path = snapshot.save().map_err(|error| error.to_string())?;
+                let classification_error = detect
+                    .then(|| {
+                        let roots = game_detection::steam_library_roots();
+                        game_detection::detect_current_user(&roots).and_then(|game| {
+                            game_detection::store_auto_category(&path, &game).err()
+                        })
+                    })
+                    .flatten();
+                Ok::<_, String>((path, classification_error))
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            {
+                let mut status = board.lock();
+                status.exporting = false;
+                match &result {
+                    Ok((path, category_error)) => {
+                        status.last_export = Some(path.clone());
+                        status.export_revision = status.export_revision.wrapping_add(1);
+                        match category_error {
+                            None => status.note(format!("Saved {}", path.display())),
+                            Some(error) => status.warn(format!(
+                                "Saved {}; categorization failed: {error}",
+                                path.display()
+                            )),
+                        }
+                    }
+                    Err(error) => status.warn(format!("Export failed: {error}")),
+                }
+            }
+            let result = result.map(|(path, _)| path);
+            let report = result.clone().map(|path| {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            if let Some(reply) = reply {
+                let _ = reply.send(result);
+            }
+            // A slow notification must not delay the next save.
+            tokio::spawn(behavior.report_save(report));
+        }));
+    }
+
+    /// Capture is running, or could not start.
+    fn started(&mut self, result: CaptureResult) {
+        match result {
+            Ok(Some((session, recorder))) => {
+                #[cfg(unix)]
+                {
+                    self.screencast = Some(watch_session(session, recorder.error.clone()));
+                }
+                #[cfg(windows)]
+                let () = session;
+                let capacity = recorder.capacity();
+                self.recorder = Some(Arc::new(Mutex::new(recorder)));
+                if let Some(kept) = self.kept.take() {
+                    self.discard(kept.recorder);
+                }
+                let mut status = self.board.lock();
+                status.state = "Starting encoder…".into();
+                status.capacity_seconds = capacity;
+                status.kept_until = None;
+            }
+            Ok(None) => self.show_stopped(),
+            Err(error) => {
+                self.announce = false;
+                self.alert("Instant replay did not start", error.clone());
+                self.show_stopped();
+                self.board.lock().warn(error);
+            }
+        }
+    }
+
+    fn finish(&mut self, recording: Recording, recorder: Option<SharedRecorder>) {
+        let earlier = self.finishing.take();
+        self.finishing = Some(finish_recording(
+            recording,
+            recorder,
+            earlier,
+            self.board.clone(),
+        ));
+    }
+
+    /// Notice what happened without being asked for. Returns whether there is still something to do.
+    async fn tick(&mut self) -> bool {
+        // A full disk or a failed recorder ends the recording by itself.
+        if let Some(ended) = self.recording.take_if(|recording| recording.is_finished()) {
+            self.finish(ended, None);
+        }
+        let recording_seconds = self
+            .recording
+            .as_ref()
+            .map(|recording| recording.started.elapsed().as_secs());
+        if self.board.lock().recording_seconds != recording_seconds {
+            self.board.lock().recording_seconds = recording_seconds;
+        }
+        // Footage that is about to be continued is not too old yet.
+        if self.starting.is_none()
+            && let Some(kept) = self.kept.take_if(|kept| kept.until <= Instant::now())
+        {
+            self.discard(kept.recorder);
+            self.show_stopped();
+        }
+        let error = self
+            .recorder
+            .as_ref()
+            .and_then(|recorder| recorder.try_lock().ok()?.error.lock().unwrap().take());
+        if let Some(error) = error {
+            self.fail(error).await;
+        } else if !self.failed {
+            self.report();
+        }
+        let status = self.board.lock();
+        let idle = self.recorder.is_none()
+            && self.kept.is_none()
+            && self.starting.is_none()
+            && self.export.as_ref().is_none_or(JoinHandle::is_finished)
+            && self.finishing.as_ref().is_none_or(JoinHandle::is_finished);
+        !(status.window_lost && idle)
+    }
+
+    async fn fail(&mut self, error: String) {
+        #[cfg(unix)]
+        stop_portal(self.screencast.take()).await;
+        if let Some(recorder) = self.recorder.clone() {
+            let _ = tokio::task::spawn_blocking(move || recorder.lock().unwrap().halt()).await;
+        }
+        self.failed = true;
+        self.announce = false;
+        self.alert("Recording stopped", error.clone());
+        let available = self.recorder.as_ref().map_or(0.0, |recorder| {
+            recorder.lock().unwrap().report().available_seconds
+        });
+        let mut status = self.board.lock();
+        status.available_seconds = available;
+        status.confirmed_at = None;
+        status.microphone_mute = MicrophoneMuteStatus::Unavailable;
+        status.warn(error);
+        status.state = "Recording failed".into();
+    }
+
+    /// Pass on what the recorder reports.
+    fn report(&mut self) {
+        let Some(recorder) = self
+            .recorder
+            .as_ref()
+            .and_then(|recorder| recorder.try_lock().ok())
+        else {
+            return;
+        };
+        let report = recorder.report();
+        let (active, warning) = (recorder.is_active(), recorder.take_warning());
+        drop(recorder);
+        let mut status = self.board.lock();
+        let live = status.state == "Recording";
+        if active && (!live || status.available_seconds != report.available_seconds) {
+            status.confirmed_at = Some(Instant::now());
+        }
+        status.available_seconds = report.available_seconds;
+        status.encoder = report.encoder;
+        status.audio = report.audio;
+        status.microphone_mute = report.microphone_mute;
+        status.buffer_bytes = report.bytes;
+        status.source = report.source;
+        status.frames_written = report.written;
+        status.frames_dropped = report.dropped;
+        status.frames_skipped = report.skipped;
+        status.storage_free = report.storage_free;
+        let captured = report.written + report.dropped;
+        // More than one frame in fifty, once there are enough to judge.
+        status.struggling = captured > 600 && report.dropped * 50 > captured;
+        if let Some(warning) = warning {
+            status.warn(warning);
+        }
+        if active && !live {
+            status.state = "Recording".into();
+            drop(status);
+            if std::mem::take(&mut self.announce) {
+                let last = last(u64::from(self.settings.duration));
+                let body = format!("{} saves the {last}.", self.save_key());
+                self.alert("Instant replay is on", body);
+            }
+        }
+    }
+
+    async fn shut_down(mut self) {
+        self.board.lock().closing = true;
+        if let Some(starting) = self.starting.take() {
+            cancel_start(starting).await;
+        }
+        stop_portal(self.hotkeys.take()).await;
+        #[cfg(unix)]
+        stop_portal(self.screencast.take()).await;
+        if let Some(recorder) = self.recorder.take() {
+            let halted = recorder.clone();
+            let _ = tokio::task::spawn_blocking(move || halted.lock().unwrap().halt()).await;
+            if let Some(recording) = self.recording.take() {
+                self.finish(recording, Some(recorder));
+            } else {
+                let _ = tokio::task::spawn_blocking(move || drop(recorder)).await;
+            }
+        }
+        if let Some(finishing) = self.finishing.take() {
+            let _ = finishing.await;
+        }
+        if let Some(export) = self.export.take() {
+            let _ = export.await;
+        }
+        if let Some(kept) = self.kept.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(kept)).await;
+        }
+    }
+}
+
+pub async fn run(
+    mut receiver: mpsc::UnboundedReceiver<Command>,
+    sender: mpsc::UnboundedSender<Command>,
+    board: Arc<Board>,
+    preferences: Preferences,
+    background: bool,
+) {
+    #[cfg(unix)]
+    let (socket_stop, socket_task) = {
+        let (sender, board) = (sender.clone(), board.clone());
+        let (socket_stop, socket_cancel) = oneshot::channel();
+        let socket_task = tokio::spawn(async move {
+            if let Err(error) = crate::socket_server(sender, socket_cancel, board.clone()).await {
+                board
+                    .lock()
+                    .warn(format!("Clip command unavailable: {error}"));
+            }
+        });
+        (socket_stop, socket_task)
+    };
+    #[cfg(unix)]
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        ashpd::register_host_app("org.lith.Client".try_into().expect("valid app ID")),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("Lith: desktop portal app registration unavailable: {e}"),
+        Err(_) => eprintln!("Lith: desktop portal app registration timed out"),
+    }
+    // A crash can leave footage behind, which nobody could save any more.
+    tokio::task::spawn_blocking(recorder::remove_stale_buffers);
+    #[cfg(target_os = "linux")]
+    let mut tray_task = Some(tokio::spawn(start_tray(
+        sender.clone(),
+        board.clone(),
+        background,
+    )));
+    #[cfg(not(target_os = "linux"))]
+    let _ = background;
+    #[cfg(target_os = "linux")]
+    let mut tray: Option<ksni::Handle<tray::Tray>> = None;
+    #[cfg(target_os = "linux")]
+    let mut tray_view = tray::View::default();
+
+    let start = preferences.behavior.start_buffer;
+    let mut backend = Backend::new(board.clone(), sender, &preferences);
+    backend.apply(preferences).await;
+    if start {
+        backend.start();
+    }
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            command = receiver.recv() => match command {
+                Some(Command::Start) => backend.start(),
+                Some(Command::Stop) => backend.stop().await,
+                Some(Command::Toggle) => backend.toggle().await,
+                Some(Command::SetMicrophoneMute(muted)) => backend.mute(muted),
+                Some(Command::SetRecording(on)) => backend.set_recording(on),
+                Some(Command::SetPreferences(preferences)) => backend.apply(*preferences).await,
+                #[cfg(unix)]
+                Some(Command::ForgetScreen) => {
+                    let result = screen_token_path().map_or(Ok(()), std::fs::remove_file);
+                    board.lock().note(match result {
+                        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                            format!("Could not forget the saved screen: {error}")
+                        }
+                        _ => "Lith will ask for a screen on the next start".into(),
+                    });
+                }
+                #[cfg(unix)]
+                Some(Command::ConfigureHotkeys) => {
+                    if let Some(configure) = &backend.configure {
+                        let _ = configure.send(());
+                    }
+                }
+                Some(Command::Save(reply)) => backend.save(reply),
+                Some(Command::Shutdown) | None => break,
+            },
+            result = async { (&mut backend.starting.as_mut().unwrap().task).await },
+                if backend.starting.is_some() =>
+            {
+                backend.starting = None;
+                backend.started(result.map_err(|e| e.to_string()).and_then(|result| result));
+            }
+            _ = tick.tick() => {
+                if !backend.tick().await {
+                    break;
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(task) = tray_task.take_if(|task| task.is_finished()) {
+                tray = task.await.ok().flatten();
+            }
+            let lost = board.lock().tray_lost;
+            if lost.is_some_and(|lost| lost.elapsed() > Duration::from_secs(10)) {
+                let mut status = board.lock();
+                status.tray_lost = None;
+                status.tray = false;
+                status.requests.push(Request::Reveal);
+            }
+            let view = tray::View::from(&*board.lock());
+            if let Some(tray) = &tray
+                && view != tray_view
+            {
+                tray_view = view.clone();
+                tray.update(|tray| tray.view = view).await;
+            }
+        }
+    }
+    drop(receiver);
+    backend.shut_down().await;
+    #[cfg(unix)]
+    {
+        drop(socket_stop);
+        let _ = socket_task.await;
+    }
+}
+
+#[cfg(windows)]
+type CaptureSession = ((), FfmpegRecorder);
+#[cfg(unix)]
+type CaptureSession = (Session<'static, Screencast<'static>>, FfmpegRecorder);
+type CaptureResult = Result<Option<CaptureSession>, String>;
+type PortalTask = (oneshot::Sender<()>, tokio::task::JoinHandle<()>);
+
+#[cfg(unix)]
+async fn close_session<T: SessionPortal>(session: Session<'_, T>) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+}
+
+async fn stop_portal(task: Option<PortalTask>) {
+    if let Some((cancel, task)) = task {
+        drop(cancel);
+        let _ = task.await;
+    }
+}
+
+async fn cancel_start(starting: Starting) {
+    let _ = starting.cancel.send(());
+    if let Ok(Ok(Some((_session, recorder)))) = starting.task.await {
+        #[cfg(unix)]
+        close_session(_session).await;
+        let _ = tokio::task::spawn_blocking(move || drop(recorder)).await;
+    }
+}
+
+/// The portal's token for the last approved screen, so later starts need no prompt.
+#[cfg(unix)]
+fn screen_token_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .map(|state| state.join("lith").join("screen-token"))
+}
+
+#[cfg(unix)]
+fn store_screen_token(token: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = screen_token_path().ok_or_else(|| io::Error::other("no state directory"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("no state directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(".screen-token-{}", std::process::id()));
+    let _ = std::fs::remove_file(&temporary);
+    let result = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(token.as_bytes()))
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
+}
+
+/// Join a continuous recording in the background. The recorder's segments stay until then.
+fn finish_recording(
+    recording: Recording,
+    recorder: Option<Arc<Mutex<FfmpegRecorder>>>,
+    earlier: Option<tokio::task::JoinHandle<()>>,
+    board: Arc<Board>,
+) -> tokio::task::JoinHandle<()> {
+    recording.request_stop();
+    {
+        let mut status = board.lock();
+        status.recording_seconds = None;
+        status.note("Finishing recording…");
+    }
+    let finish = move || {
+        let result = recording.finish();
+        drop(recorder);
+        let mut status = board.lock();
+        match result {
+            Ok(clips) => {
+                let names = clips
+                    .iter()
+                    .map(|clip| clip.display().to_string())
+                    .collect::<Vec<_>>();
+                status.note(format!("Saved {}", names.join(", ")));
+                status.last_export = clips.last().cloned();
+                status.export_revision = status.export_revision.wrapping_add(1);
+            }
+            Err(error) => status.warn(format!("Recording failed: {error}")),
+        }
+    };
+    tokio::spawn(async move {
+        if let Some(earlier) = earlier {
+            let _ = earlier.await;
+        }
+        let _ = tokio::task::spawn_blocking(finish).await;
+    })
+}
+
+/// Join recordings that a crashed Lith left in the clip folder.
+fn recover_recordings(settings: &Settings, board: Arc<Board>) {
+    let (output, prefix) = (settings.output.clone(), settings.filename_prefix.clone());
+    tokio::task::spawn_blocking(move || {
+        for result in recorder::session::recover(&output, &prefix) {
+            let mut status = board.lock();
+            match result {
+                Ok((clip, damaged)) => {
+                    match damaged {
+                        None => status.note(format!("Recovered {}", clip.display())),
+                        Some(folder) => status.warn(format!(
+                            "Recovered {} up to a damaged part. The remaining footage is in {}",
+                            clip.display(),
+                            folder.display()
+                        )),
+                    }
+                    status.export_revision = status.export_revision.wrapping_add(1);
+                }
+                Err(error) => status.warn(format!("Could not recover a recording: {error}")),
+            }
+        }
+    });
+}
+
+/// Say once where Lith went when its window first closes.
+pub async fn explain_hiding() {
+    #[cfg(unix)]
+    if let Some(marker) = screen_token_path().map(|path| path.with_file_name("tray-explained")) {
+        let _ = marker.parent().map(std::fs::create_dir_all);
+        if OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(marker)
+            .is_ok()
+        {
+            desktop::notify(
+                "Lith is still running",
+                "Click its tray icon to open it, or right-click to quit.",
+            )
+            .await;
+        }
+    }
+}
+
+/// Show the tray icon, waiting for a desktop that is still starting.
+#[cfg(target_os = "linux")]
+async fn start_tray(
+    sender: mpsc::UnboundedSender<Command>,
+    board: Arc<Board>,
+    background: bool,
+) -> Option<ksni::Handle<tray::Tray>> {
+    use ksni::TrayMethods;
+    for _ in 0..15 {
+        let tray = tray::Tray {
+            view: tray::View::from(&*board.lock()),
+            board: board.clone(),
+            sender: sender.clone(),
+        };
+        if let Ok(handle) = tray.spawn().await {
+            board.lock().tray = true;
+            return Some(handle);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    if background {
+        // Without a tray icon the window is the only way to reach Lith.
+        board.lock().requests.push(Request::Reveal);
+    }
+    None
+}
+
+#[cfg(unix)]
+async fn start_capture(
+    settings: Settings,
+    kept: Option<SharedRecorder>,
+    mut stop: oneshot::Receiver<()>,
+) -> CaptureResult {
+    settings.validate().map_err(|e| e.to_string())?;
+    let (screencast, session) = tokio::select! {
+        _ = &mut stop => return Ok(None),
+        result = async {
+            let screencast = Screencast::new().await?;
+            let session = screencast.create_session().await?;
+            Ok::<_, ashpd::Error>((screencast, session))
+        } => result.map_err(|e| e.to_string())?,
+    };
+    let result = tokio::select! {
+        _ = &mut stop => Ok(None),
+        result = async {
+            let token = screen_token_path().and_then(|path| std::fs::read_to_string(path).ok());
+            screencast.select_sources(&session, CursorMode::Embedded, SourceType::Monitor.into(), false, token.as_deref(), PersistMode::ExplicitlyRevoked).await.map_err(|e| e.to_string())?.response().map_err(|e| e.to_string())?;
+            let response = screencast.start(&session, None).await.map_err(|e| e.to_string())?.response().map_err(|e| format!("Screen capture denied or cancelled: {e}"))?;
+            if let Some(Err(error)) = response.restore_token().map(store_screen_token) {
+                eprintln!("Lith: screen choice was not saved: {error}");
+            }
+            let node = response.streams().first().ok_or("No screen was selected")?.pipe_wire_node_id();
+            let fd = screencast.open_pipe_wire_remote(&session).await.map_err(|e| e.to_string())?;
+            // Taken only now, so footage survives a start that is refused or cancelled.
+            let buffer = kept.and_then(|kept| kept.lock().unwrap().hand_over());
+            FfmpegRecorder::start(fd, node, settings, buffer).map(Some).map_err(|e| e.to_string())
+        } => result,
+    };
+    match result {
+        Ok(Some(recorder)) => Ok(Some((session, recorder))),
+        result => {
+            close_session(session).await;
+            result.map(|_| None)
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn start_capture(
+    settings: Settings,
+    kept: Option<SharedRecorder>,
+    mut stop: oneshot::Receiver<()>,
+) -> CaptureResult {
+    let recorder = tokio::task::spawn_blocking(move || {
+        let buffer = kept.and_then(|kept| kept.lock().unwrap().hand_over());
+        FfmpegRecorder::start(settings, buffer)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if stop.try_recv().is_ok() {
+        let _ = tokio::task::spawn_blocking(move || drop(recorder)).await;
+        return Ok(None);
+    }
+    Ok(Some(((), recorder)))
+}
+
+/// Notice when screen sharing is ended from outside, such as in the desktop's panel.
+#[cfg(unix)]
+fn watch_session(
+    session: Session<'static, Screencast<'static>>,
+    error: Arc<Mutex<Option<String>>>,
+) -> PortalTask {
+    let (cancel, stop) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            _ = stop => {}
+            result = async {
+                let closed = session.receive_closed().await?;
+                futures_util::pin_mut!(closed);
+                let _ = closed.next().await;
+                Ok::<_, ashpd::Error>(())
+            } => {
+                let message = match result {
+                    Ok(()) => "Screen sharing ended".into(),
+                    Err(e) => format!("Could not monitor screen sharing: {e}"),
+                };
+                *error.lock().unwrap() = Some(message);
+            }
+        }
+        close_session(session).await;
+    });
+    (cancel, task)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status::Status;
+
+    #[tokio::test]
+    async fn footage_outlives_turning_off_and_a_lost_window_but_not_its_time() {
+        let dir = std::env::temp_dir().join(format!("lith-backend-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let replay = dir.join("replay");
+        let board = Arc::new(Board::new(Status {
+            state: "Recording".into(),
+            ..Status::default()
+        }));
+        let mut preferences = Preferences::default();
+        // No messages on the desktop that runs the tests.
+        (preferences.behavior.notify, preferences.behavior.sound) = (false, false);
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let mut backend = Backend::new(board.clone(), sender, &preferences);
+        backend.recorder = Some(Arc::new(Mutex::new(recorder::tests::synthetic(&dir))));
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while board.lock().available_seconds == 0.0 {
+            assert!(backend.tick().await && Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(board.lock().confirmed_at.is_some());
+
+        // The window crashes: recording goes on.
+        board.lock().window_lost = true;
+        assert!(backend.tick().await);
+
+        backend.stop().await;
+        {
+            let status = board.lock();
+            assert_eq!(status.state, "Stopped");
+            assert!(status.available_seconds > 0.0);
+            let left = status.kept_until.unwrap() - Instant::now();
+            assert!(left > Duration::from_secs(55) && left <= Duration::from_secs(60));
+        }
+        assert!(backend.tick().await, "footage can still be saved");
+        let (reply, saved) = oneshot::channel();
+        std::fs::create_dir(dir.join("clips")).unwrap();
+        backend.save(Some(reply));
+        assert!(saved.await.unwrap().unwrap().exists());
+
+        // A start that is refused leaves the footage where it was.
+        backend.started(Err("denied".into()));
+        assert!(board.lock().kept_until.is_some() && replay.exists());
+
+        backend.kept.as_mut().unwrap().until = Instant::now();
+        backend.export.take().unwrap().await.unwrap();
+        assert!(!backend.tick().await, "nothing is left to do");
+        assert_eq!(board.lock().kept_until, None);
+        assert_eq!(board.lock().available_seconds, 0.0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while replay.exists() {
+            assert!(Instant::now() < deadline, "expired footage stays on disk");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

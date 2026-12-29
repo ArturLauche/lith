@@ -1,3 +1,4 @@
+use super::motion::slide;
 use super::{App, Message, clip_name, library, library::Clip, style};
 use iced::widget::{column, container, image, row, sensor, space, stack, text};
 use iced::{Alignment, Element, Length};
@@ -272,12 +273,11 @@ impl App {
                 }),
         ];
         if hovered && !selecting {
-            // The play button grows out of the middle.
-            let grown = self.motion.hover.interpolate(0.7, 1.0, self.motion.now);
-            let size: f32 = (if large { 76.0 } else { 54.0 }) * grown;
-            layers = layers.push(
+            let size: f32 = if large { 76.0 } else { 54.0 };
+            // It rises to meet the pointer.
+            layers = layers.push(slide(
                 container(
-                    iced::widget::button(
+                    super::controls::button(
                         container(style::icon(style::PLAY, size * 0.44, style::on_accent))
                             .center(Length::Fill),
                     )
@@ -289,7 +289,10 @@ impl App {
                 )
                 .center_x(width)
                 .center_y(height),
-            );
+                iced::Vector::new(0.0, 14.0),
+                0,
+                true,
+            ));
         }
         if marked || open {
             layers = layers.push(
@@ -392,7 +395,7 @@ impl App {
             let detail =
                 style::scroll(container(self.details(clip, DETAILS - 36.0)).padding([18, 18]))
                     .height(Length::Fill);
-            panes = panes.push(
+            panes = panes.push(slide(
                 container(
                     container(detail)
                         .width(DETAILS)
@@ -400,7 +403,10 @@ impl App {
                         .style(style::surface),
                 )
                 .padding(iced::Padding::ZERO.bottom(20)),
-            );
+                iced::Vector::new(40.0, 0.0),
+                0,
+                true,
+            ));
         }
         let toolbar = if self.selecting {
             self.selection_bar(split)
@@ -875,8 +881,11 @@ impl App {
                     ]
                     .spacing(2)
                     .width(Length::Fill),
-                    style::toggle_only(self.prefs.auto_game_detection).on_toggle_maybe(
-                        (self.ready && !self.saving).then_some(Message::AutoGameDetection)
+                    super::controls::switch(
+                        self.prefs.auto_game_detection,
+                        (!self.saving).then_some(Message::AutoGameDetection(
+                            !self.prefs.auto_game_detection
+                        ))
                     ),
                 ]
                 .spacing(style::SECTION_GAP)
@@ -908,7 +917,7 @@ fn chip<'a>(
             .font(style::MEDIUM)
             .wrapping(text::Wrapping::None),
     );
-    iced::widget::button(container(content).center_y(Length::Fill))
+    super::controls::button(container(content).center_y(Length::Fill))
         .padding([0, 14])
         .height(36)
         .style(if active {

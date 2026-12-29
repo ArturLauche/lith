@@ -44,6 +44,7 @@ pub struct Settings {
     pub height: Option<u32>,
     pub encoder: String,
     pub shortcut: String,
+    pub toggle_shortcut: String,
     pub audio: bool,
     pub audio_source: String,
     #[cfg(target_os = "linux")]
@@ -188,6 +189,7 @@ impl Default for Settings {
             height: None,
             encoder: "Auto".into(),
             shortcut: "F9".into(),
+            toggle_shortcut: "Alt+F9".into(),
             audio: true,
             audio_source: "@DEFAULT_MONITOR@".into(),
             #[cfg(target_os = "linux")]
@@ -202,6 +204,18 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Whether a running recorder would have to start again to use other settings.
+    pub fn recording_changed(&self, other: &Self) -> bool {
+        let other = Self {
+            output: self.output.clone(),
+            shortcut: self.shortcut.clone(),
+            toggle_shortcut: self.toggle_shortcut.clone(),
+            filename_prefix: self.filename_prefix.clone(),
+            ..other.clone()
+        };
+        *self != other
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         if self.filename_prefix.is_empty()
             || self.filename_prefix.len() > 64
@@ -338,9 +352,9 @@ fn expected_bytes(settings: &Settings) -> u64 {
     (bits / 8 * 6 / 5).min(BUFFER_BYTES)
 }
 
-fn unique_buffer_dir(expected: u64) -> io::Result<PathBuf> {
-    let roots = buffer_roots();
-    for entry in roots
+/// Delete footage that a Lith process left behind when it died.
+pub fn remove_stale_buffers() {
+    for entry in buffer_roots()
         .iter()
         .filter_map(|root| fs::read_dir(root).ok())
         .flatten()
@@ -353,11 +367,16 @@ fn unique_buffer_dir(expected: u64) -> io::Result<PathBuf> {
             .and_then(|s| s.split('-').next())
             .and_then(|s| s.parse::<u32>().ok())
             && !process_may_be_alive(pid)
-            && entry.file_type()?.is_dir()
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
         {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
+}
+
+fn unique_buffer_dir(expected: u64) -> io::Result<PathBuf> {
+    remove_stale_buffers();
+    let roots = buffer_roots();
     // Runtime storage is RAM shared with session sockets, so leave at least half of it free.
     let roomy =
         |root: &PathBuf| crate::platform::free_space(root).is_none_or(|free| free / 2 >= expected);
@@ -448,6 +467,10 @@ fn spawn_encoder(
         .args([
             "-b:v",
             &format!("{}k", settings.bitrate),
+            // Reordered frames would give each run's first segment a wrong length, which leaves a
+            // gap of two frames when segments are joined.
+            "-bf",
+            "0",
             "-g",
             &(settings.fps * SEGMENT_SECONDS).to_string(),
             "-keyint_min",
@@ -1181,6 +1204,31 @@ struct Shared {
     byte_limit: u64,
 }
 
+/// Where footage that was turned off continues.
+struct Resumed {
+    series: u32,
+    run: u32,
+    format: Option<Format>,
+    titles: Option<Vec<String>>,
+}
+
+/// A stopped replay's files on their way to the recorder that continues them. They are deleted
+/// if none does.
+pub struct Buffer {
+    dir: PathBuf,
+    settings: Settings,
+    report: BufferReport,
+    gate: Arc<Mutex<()>>,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if !self.dir.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
 /// Video state that outlives one encoder run.
 #[derive(Default)]
 struct Video {
@@ -1208,6 +1256,7 @@ fn writer(
     dir: PathBuf,
     settings: Settings,
     shared: &Shared,
+    resumed: Option<Resumed>,
 ) -> io::Result<()> {
     let size = settings.width.zip(settings.height);
     let (mut selected, args) = crate::encoder::detect(&settings.encoder)?;
@@ -1215,8 +1264,16 @@ fn writer(
     let mut video = Video::default();
     let mut restarts = std::collections::VecDeque::new();
     let mut series = 0;
+    let mut first_run = 0;
     let mut titles: Option<Vec<String>> = None;
-    for run in 0.. {
+    if let Some(resumed) = resumed {
+        // The same steps as after an encoder failure: a new run that continues the old files.
+        series = resumed.series;
+        first_run = resumed.run;
+        video.format = resumed.format;
+        titles = resumed.titles;
+    }
+    for run in first_run.. {
         let inputs = AudioInputs::open(&dir, &settings, shared);
         let current = inputs.titles(settings.audio_tracks);
         if titles.as_ref().is_some_and(|previous| *previous != current) {
@@ -1352,8 +1409,11 @@ fn record(
                 }
                 let changed = video.format.replace(next).is_some();
                 video.last_frame = None;
-                shared.report.lock().unwrap().source =
-                    format!("{}×{} {}", next.width, next.height, next.pixel);
+                {
+                    let mut report = shared.report.lock().unwrap();
+                    report.source = format!("{}×{} {}", next.width, next.height, next.pixel);
+                    report.format = Some(next);
+                }
                 if changed {
                     break End::FormatChanged;
                 }
@@ -1527,6 +1587,7 @@ pub struct BufferReport {
     pub available_seconds: f64,
     /// Negotiated capture size and pixel format.
     pub source: String,
+    format: Option<Format>,
     pub written: u64,
     run_written: u64,
     pub dropped: u64,
@@ -1545,25 +1606,33 @@ pub struct FfmpegRecorder {
     writer: Option<JoinHandle<()>>,
     pub error: Arc<Mutex<Option<String>>>,
     shared: Shared,
+    /// Another recorder continues these files, so they are not deleted here.
+    handed_over: bool,
 }
 
 impl FfmpegRecorder {
     #[cfg(unix)]
-    pub fn start(fd: OwnedFd, node_id: u32, settings: Settings) -> io::Result<Self> {
-        Self::start_with(settings, move |sender, stop, error, fps, queued| {
+    pub fn start(
+        fd: OwnedFd,
+        node_id: u32,
+        settings: Settings,
+        buffer: Option<Buffer>,
+    ) -> io::Result<Self> {
+        Self::start_with(settings, buffer, move |sender, stop, error, fps, queued| {
             pipewire_capture::capture(fd, node_id, sender, stop, error, fps, queued)
         })
     }
 
     #[cfg(windows)]
-    pub fn start(settings: Settings) -> io::Result<Self> {
-        Self::start_with(settings, |sender, stop, _, fps, queued| {
+    pub fn start(settings: Settings, buffer: Option<Buffer>) -> io::Result<Self> {
+        Self::start_with(settings, buffer, |sender, stop, _, fps, queued| {
             shared::capture::windows::capture_primary(fps, sender, queued, stop)
         })
     }
 
     fn start_with(
         settings: Settings,
+        buffer: Option<Buffer>,
         capture: impl FnOnce(
             mpsc::SyncSender<FrameMessage>,
             Arc<AtomicBool>,
@@ -1576,8 +1645,72 @@ impl FfmpegRecorder {
     ) -> io::Result<Self> {
         settings.validate()?;
         fs::create_dir_all(&settings.output)?;
+        if let Some(buffer) = buffer {
+            return Ok(Self::resume(settings, buffer, capture));
+        }
         let dir = unique_buffer_dir(expected_bytes(&settings))?;
         Ok(Self::start_in(settings, dir, capture))
+    }
+
+    /// Continue the files of a stopped replay. Where nothing about the video changed, a clip can
+    /// hold footage from before and after the pause.
+    fn resume(
+        settings: Settings,
+        mut buffer: Buffer,
+        capture: impl FnOnce(
+            mpsc::SyncSender<FrameMessage>,
+            Arc<AtomicBool>,
+            Arc<Mutex<Option<String>>>,
+            u32,
+            Arc<FrameGate>,
+        ) -> io::Result<()>
+        + Send
+        + 'static,
+    ) -> Self {
+        let dir = std::mem::take(&mut buffer.dir);
+        let last = segment_indexes(&dir)
+            .ok()
+            .and_then(|indexes| indexes.last().cloned());
+        let (series, run) = last.map_or((0, 0), |(series, path)| {
+            let run = path
+                .file_stem()
+                .and_then(|name| name.to_str()?.rsplit('-').next()?.parse::<u32>().ok());
+            (series, run.map_or(0, |run| run + 1))
+        });
+        let same = |settings: &Settings| {
+            (
+                settings.fps,
+                settings.width,
+                settings.height,
+                settings.encoder.clone(),
+            )
+        };
+        let old = buffer.report.clone();
+        let resumed = if same(&settings) == same(&buffer.settings) {
+            Resumed {
+                series,
+                run,
+                format: old.format,
+                titles: old.audio_tracks.get(&series).cloned(),
+            }
+        } else {
+            Resumed {
+                series: series + 1,
+                run,
+                format: None,
+                titles: None,
+            }
+        };
+        let report = BufferReport {
+            audio_tracks: old.audio_tracks,
+            available_seconds: old.available_seconds,
+            bytes: old.bytes,
+            source: old.source,
+            format: old.format,
+            ..BufferReport::default()
+        };
+        let gate = buffer.gate.clone();
+        Self::launch(settings, dir, capture, Some(resumed), report, gate)
     }
 
     fn start_in(
@@ -1593,15 +1726,35 @@ impl FfmpegRecorder {
         + Send
         + 'static,
     ) -> Self {
+        let report = BufferReport::default();
+        Self::launch(settings, dir, capture, None, report, Arc::default())
+    }
+
+    fn launch(
+        settings: Settings,
+        dir: PathBuf,
+        capture: impl FnOnce(
+            mpsc::SyncSender<FrameMessage>,
+            Arc<AtomicBool>,
+            Arc<Mutex<Option<String>>>,
+            u32,
+            Arc<FrameGate>,
+        ) -> io::Result<()>
+        + Send
+        + 'static,
+        resumed: Option<Resumed>,
+        report: BufferReport,
+        gate: Arc<Mutex<()>>,
+    ) -> Self {
         let free = crate::platform::free_space(&dir);
         let shared = Shared {
-            gate: Arc::default(),
+            gate,
             active: Arc::default(),
             stop: Arc::default(),
             done: Arc::default(),
             warning: Arc::default(),
             queued: Arc::default(),
-            report: Arc::default(),
+            report: Arc::new(Mutex::new(report)),
             microphone_mute: MicrophoneMute::new(settings.microphone.muted),
             // Leave room for a snapshot, which keeps pruned segments alive during an export.
             byte_limit: free.map_or(BUFFER_BYTES, |free| BUFFER_BYTES.min(free / 2)),
@@ -1615,7 +1768,7 @@ impl FfmpegRecorder {
             let error = error.clone();
             let shared = shared.clone();
             std::thread::spawn(move || {
-                if let Err(e) = writer(receiver, dir, settings, &shared) {
+                if let Err(e) = writer(receiver, dir, settings, &shared, resumed) {
                     shared.microphone_mute.set_available(false);
                     if !shared.stop.load(Ordering::Relaxed) {
                         error.lock().unwrap().get_or_insert_with(|| e.to_string());
@@ -1651,6 +1804,7 @@ impl FfmpegRecorder {
             writer: Some(writer),
             error,
             shared,
+            handed_over: false,
         }
     }
 
@@ -1795,7 +1949,31 @@ impl FfmpegRecorder {
 
     pub fn stop(&mut self) {
         self.halt();
-        let _ = fs::remove_dir_all(&self.dir);
+        if !self.handed_over {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Hand the files of a halted replay to the recorder that continues them.
+    pub fn hand_over(&mut self) -> Option<Buffer> {
+        self.halt();
+        if std::mem::replace(&mut self.handed_over, true) {
+            return None;
+        }
+        Some(Buffer {
+            dir: self.dir.clone(),
+            settings: self.settings.clone(),
+            report: self.shared.report.lock().unwrap().clone(),
+            gate: self.shared.gate.clone(),
+        })
+    }
+
+    /// Seconds of the replay that fit the storage at this quality.
+    pub fn capacity(&self) -> u32 {
+        let fits = self.shared.byte_limit / (u64::from(self.settings.bitrate) * 125).max(1);
+        self.settings
+            .duration
+            .min(fits.min(u64::from(u32::MAX)) as u32)
     }
 }
 
@@ -2065,7 +2243,7 @@ fn export_segments(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct Cleanup(PathBuf);
@@ -2624,6 +2802,185 @@ mod tests {
         assert_eq!(fs::read(orphan.join("concat.txt")).unwrap(), b"keep");
     }
 
+    #[allow(clippy::type_complexity)]
+    /// Frames whose shade counts up, so that repeated, missing and black ones can be told apart.
+    fn counting_capture(
+        from: u32,
+    ) -> impl FnOnce(
+        mpsc::SyncSender<FrameMessage>,
+        Arc<AtomicBool>,
+        Arc<Mutex<Option<String>>>,
+        u32,
+        Arc<FrameGate>,
+    ) -> io::Result<()>
+    + Send
+    + 'static {
+        move |sender, stop, _, fps, queued| {
+            sender
+                .try_send(FrameMessage::Format(Format {
+                    width: 320,
+                    height: 180,
+                    pixel: "bgr0",
+                }))
+                .map_err(io::Error::other)?;
+            let origin = Instant::now();
+            for frame in 0.. {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let time = origin + Duration::from_secs_f64(f64::from(frame) / f64::from(fps));
+                std::thread::sleep(time.saturating_duration_since(Instant::now()));
+                if queued.claim() {
+                    let shade = 40 + ((from + frame) * 9 % 180) as u8;
+                    sender
+                        .try_send(FrameMessage::Frame(time, vec![shade; 320 * 180 * 4]))
+                        .map_err(io::Error::other)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// A recorder of made-up pictures that keeps its footage in `dir/replay`.
+    pub(crate) fn synthetic(dir: &Path) -> FfmpegRecorder {
+        let replay = dir.join("replay");
+        fs::create_dir(&replay).unwrap();
+        let settings = Settings {
+            output: dir.join("clips"),
+            encoder: "Software".into(),
+            audio: false,
+            ..Settings::default()
+        };
+        FfmpegRecorder::start_in(settings, replay, counting_capture(0))
+    }
+
+    #[test]
+    fn turning_replay_back_on_continues_the_same_footage() {
+        let buffer = scratch_dir("resume");
+        let output = buffer.0.join("clips");
+        let dir = buffer.0.join("replay");
+        fs::create_dir(&output).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let settings = Settings {
+            output,
+            duration: 30,
+            fps: 30,
+            encoder: "Software".into(),
+            audio: false,
+            ..Settings::default()
+        };
+        let wait = |recorder: &FfmpegRecorder, seconds: f64| {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while recorder.report().available_seconds < seconds {
+                assert_eq!(recorder.error.lock().unwrap().clone(), None);
+                assert!(Instant::now() < deadline, "no footage");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let mut first =
+            FfmpegRecorder::start_in(settings.clone(), dir.clone(), counting_capture(0));
+        wait(&first, 2.0);
+        first.halt();
+        let before = first.report().available_seconds;
+        // Off: the footage can still be saved.
+        assert!(first.snapshot().unwrap().save().unwrap().exists());
+
+        // Other settings than those of the picture may change in between.
+        let mut again = settings.clone();
+        again.shortcut = "F8".into();
+        let kept = first.hand_over().unwrap();
+        assert!(first.hand_over().is_none());
+        let mut second = FfmpegRecorder::resume(again, kept, counting_capture(5000));
+        // The first recorder no longer owns the files.
+        drop(first);
+        assert!(dir.exists());
+        assert_eq!(second.report().available_seconds, before);
+        wait(&second, before + 2.0);
+        second.halt();
+        let total = second.report().available_seconds;
+        let clip = second.snapshot().unwrap().save().unwrap();
+
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v", "-show_entries"])
+            .args(["frame=pts_time", "-of", "csv=p=0"])
+            .arg(&clip)
+            .output()
+            .unwrap();
+        let times: Vec<f64> = String::from_utf8_lossy(&probe.stdout)
+            .lines()
+            .filter_map(|line| line.trim_end_matches(',').parse().ok())
+            .collect();
+        assert!(
+            (times.len() as f64 / 30.0 - total).abs() < 0.1,
+            "{} frames",
+            times.len()
+        );
+        for pair in times.windows(2) {
+            let step = pair[1] - pair[0];
+            assert!(
+                (step - 1.0 / 30.0).abs() < 0.002,
+                "a step of {step} s at {}",
+                pair[0]
+            );
+        }
+        let pixels = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&clip)
+            .args([
+                "-vf",
+                "scale=1:1",
+                "-pix_fmt",
+                "gray",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .output()
+            .unwrap()
+            .stdout;
+        assert_eq!(pixels.len(), times.len());
+        assert!(pixels.iter().all(|shade| *shade > 25), "a black frame");
+        let mut frozen = 1;
+        for pair in pixels.windows(2) {
+            frozen = if pair[0].abs_diff(pair[1]) < 4 {
+                frozen + 1
+            } else {
+                1
+            };
+            // One repeat can happen when the machine is busy.
+            assert!(frozen <= 3, "the picture froze");
+        }
+
+        // A different frame rate cannot be joined, so it starts again next to the old footage.
+        let kept = second.hand_over().unwrap();
+        let other = Settings {
+            fps: 15,
+            ..settings
+        };
+        let mut third = FfmpegRecorder::resume(other, kept, counting_capture(0));
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(50));
+            if third.is_active() && third.report().available_seconds < before {
+                break;
+            }
+        }
+        assert!(third.snapshot().unwrap().save().is_ok());
+        third.stop();
+        assert!(!dir.exists(), "expired footage stays behind");
+
+        // Footage that nobody continues is deleted.
+        fs::create_dir(&dir).unwrap();
+        drop(Buffer {
+            dir: dir.clone(),
+            settings: Settings::default(),
+            report: BufferReport::default(),
+            gate: Arc::default(),
+        });
+        assert!(!dir.exists());
+    }
+
     #[test]
     fn capture_size_change_continues_in_a_separate_series() {
         let buffer = scratch_dir("resize");
@@ -2747,10 +3104,12 @@ mod tests {
         fs::create_dir(&settings.output).unwrap();
         let white = Arc::new(AtomicBool::new(false));
         let flash = white.clone();
-        let mut recorder = FfmpegRecorder::start_in(
-            settings,
-            buffer.0.clone(),
-            move |sender, stop, _, fps, queued| {
+        let capture = |flash: Arc<AtomicBool>| {
+            move |sender: mpsc::SyncSender<FrameMessage>,
+                  stop: Arc<AtomicBool>,
+                  _: Arc<Mutex<Option<String>>>,
+                  fps: u32,
+                  queued: Arc<FrameGate>| {
                 sender
                     .try_send(FrameMessage::Format(Format {
                         width: 320,
@@ -2771,9 +3130,11 @@ mod tests {
                     std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(fps)));
                 }
                 Ok(())
-            },
-        );
-        let wait = |seconds: f64| {
+            }
+        };
+        let mut recorder =
+            FfmpegRecorder::start_in(settings.clone(), buffer.0.clone(), capture(flash.clone()));
+        let wait = |recorder: &FfmpegRecorder, seconds: f64| {
             let deadline = Instant::now() + Duration::from_secs(20);
             while recorder.report().available_seconds < seconds {
                 assert_eq!(recorder.error.lock().unwrap().clone(), None);
@@ -2781,11 +3142,18 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
         };
-        wait(3.8);
+        wait(&recorder, 3.8);
+        // Turned off for a moment while the sound goes on, then on again.
+        recorder.halt();
+        let before = recorder.report().available_seconds;
+        std::thread::sleep(Duration::from_millis(1300));
+        let kept = recorder.hand_over().unwrap();
+        let mut recorder = FfmpegRecorder::resume(settings, kept, capture(flash));
+        wait(&recorder, before + 3.8);
         // Stop the tone and turn the screen white at the same moment.
         player.0.kill().unwrap();
         white.store(true, Ordering::Relaxed);
-        wait(9.8);
+        wait(&recorder, before + 9.8);
         assert_eq!(recorder.take_warning(), None);
         let clip = recorder.snapshot().unwrap().save().unwrap();
         let detect = Command::new("ffmpeg")

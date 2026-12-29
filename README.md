@@ -59,17 +59,19 @@ Then save your first clip:
 
 1. Open Lith from your application menu, or run `lith-client`.
 2. On **Overview**, press **Turn on** and approve the screen when your desktop asks.
-3. Wait for the ring to fill a little, then press **F9** or **Save**. Your desktop may ask you to confirm the shortcut or give it a different key.
+3. Wait for the line to fill a little, then press **F9** or **Save replay**. Your desktop may ask you to confirm the shortcut or give it a different key.
 4. Find the video under **Clips**, or in `~/Videos/Lith`.
 
 You can close the window while you play. Lith keeps running in the tray; right-click its icon and choose **Quit Lith** to stop it. On desktops without a tray, such as standard GNOME, closing the window quits Lith and turns instant replay off.
 
 ### If the shortcut does not work
 
-Some desktops do not let applications register global shortcuts. Add a shortcut in your desktop's keyboard settings that runs `lith-client save`. For example:
+Some desktops do not let applications register global shortcuts. Add shortcuts in your desktop's keyboard settings that run `lith-client save` and `lith-client toggle`. For example:
 
 - **Sway:** `bindsym F9 exec lith-client save`
 - **Hyprland:** `bind = , F9, exec, lith-client save`
+
+**Alt+F9** turns instant replay on or off, also inside a game. If that was a slip, you have a minute: **F9** still saves the footage, and Alt+F9 again continues it.
 
 ## Windows preview
 

@@ -4,7 +4,7 @@
 
 ### Added
 
-- New interface: a ring that shows the replay buffer, large clip pictures with actions on hover, game filters, favorites, selecting several clips, and dark and light themes in ivory and grey.
+- New interface: one panel for the recorder with a line that fills as footage is ready, large clip pictures with actions on hover, game filters, favorites, selecting several clips, and dark and light themes in ivory and grey.
 - Studio is a timeline with film, a waveform for each sound track, text, pictures and music. Everything is edited by dragging, saved automatically and can be undone, and exports show their progress.
 - Continuous recording beside the replay buffer, recovered on the next start after a crash.
 - Diagnostics for capture size, encoder, frame counts, buffer use, free storage and recent notices.
@@ -13,8 +13,14 @@
 - Options to open Lith at login and start the buffer when it opens.
 - RGBx and RGBA screen capture, and a remembered screen choice on Linux.
 
+- Alt+F9 turns instant replay on or off from anywhere, and `lith-client toggle` does the same. Both shortcuts work as long as Lith runs, and Settings shows what the desktop really assigned.
+- After replay is turned off, its footage can still be saved for a minute. Turning it on again within that time continues the same footage. The time can be changed.
+- Every button and switch can be reached with Tab and used with Enter or Space.
+
 ### Changed
 
+- The recorder keeps running if the window crashes.
+- Lith redraws its window only when something changes.
 - Deleted clips go to the desktop's trash instead of being erased.
 - Renaming a clip keeps its Studio edits.
 - Saving a replay waits for the moment you pressed save instead of dropping the last seconds.
@@ -25,6 +31,7 @@
 
 ### Fixed
 
+- Software-encoded recordings had a gap of two frames, two seconds after they started.
 - Games running through Proton were not detected.
 - Recording lost nearly all audio with FFmpeg 9, and microphones failed to open.
 - Desktop audio played ahead of video by the encoder's startup time.
