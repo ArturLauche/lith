@@ -371,16 +371,14 @@ fn read_source(
                 mute.capture(&mut block, &mut quiet_until);
                 connected.store(true, Ordering::Relaxed);
                 let time = clock.stamp(Instant::now() - Duration::from_millis(20), FRAMES);
-                if packets
-                    .try_send(Packet {
+                // Dropping a late packet leaves a timestamped gap for Timeline to pad.
+                health.hand_on(
+                    packets,
+                    Packet {
                         time,
                         data: block.clone(),
-                    })
-                    .is_err()
-                {
-                    // Dropping a late packet leaves a timestamped gap for Timeline to pad.
-                    health.lose_block();
-                }
+                    },
+                );
             }
             Err(_error) if stop.load(Ordering::Relaxed) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
 use super::MicrophoneMuteStatus;
@@ -124,6 +125,14 @@ pub struct SoundReport {
 }
 
 impl SoundHealth {
+    /// Hand a block on without ever waiting. It is lost if the queue is full. Once recording has
+    /// ended nobody takes blocks any more, which is no fault.
+    pub fn hand_on(&self, packets: &SyncSender<Packet>, packet: Packet) {
+        if let Err(TrySendError::Full(_)) = packets.try_send(packet) {
+            self.lose_block();
+        }
+    }
+
     pub fn lose_block(&self) {
         self.lost.fetch_add(1, Ordering::Relaxed);
     }
@@ -521,6 +530,23 @@ mod tests {
         let first = whole.iter().position(|sample| *sample == 1).unwrap();
         assert!(whole[first..].iter().all(|sample| *sample == 1));
         assert_eq!(report.gaps, 0);
+    }
+
+    #[test]
+    fn only_a_full_queue_loses_blocks() {
+        let health = SoundHealth::default();
+        let (sender, input) = std::sync::mpsc::sync_channel(1);
+        let packet = || Packet {
+            time: Instant::now(),
+            data: Vec::new(),
+        };
+        for _ in 0..3 {
+            health.hand_on(&sender, packet());
+        }
+        assert_eq!(health.report().lost, 2);
+        drop(input);
+        health.hand_on(&sender, packet());
+        assert_eq!(health.report().lost, 2, "recording had ended");
     }
 
     #[test]

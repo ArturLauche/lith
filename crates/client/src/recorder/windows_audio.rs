@@ -211,9 +211,7 @@ impl AudioInput {
                             time,
                             data: data_bytes,
                         };
-                        if packets.try_send(packet).is_err() {
-                            capture_health.lose_block();
-                        }
+                        capture_health.hand_on(&packets, packet);
                     }
                 },
                 move |error| {
@@ -561,9 +559,7 @@ mod tests {
                     let time = clock.instant(clock.device + played, arrival);
                     let data = vec![42; BLOCK * 2];
                     let time = samples.stamp(time, BLOCK);
-                    if sender.try_send(Packet { time, data }).is_err() {
-                        health.lose_block();
-                    }
+                    health.hand_on(&sender, Packet { time, data });
                 }
             });
             let worker = scope.spawn(move || {

@@ -34,7 +34,8 @@ $result = Invoke-Check $program
 $result.Text
 if ($result.Code -ne 0) { throw "Lith cannot use its FFmpeg ($($result.Code))" }
 foreach ($tool in 'ffmpeg.exe', 'ffprobe.exe') {
-    if (-not $result.Text.Contains((Join-Path $folder "ffmpeg\$tool"))) {
+    # Only the end, because Windows can shorten the names of the folders before it.
+    if (-not $result.Text.Contains("$(Split-Path -Leaf $place)\Lith\ffmpeg\$tool")) {
         throw "Lith used another $tool than its own"
     }
 }
