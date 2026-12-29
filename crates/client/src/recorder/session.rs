@@ -1,6 +1,6 @@
 //! Continuous recording: finished replay segments are copied beside the clips and joined on stop.
 
-use super::{Shared, all_segments, export_segments};
+use super::{Shared, all_segments, export_segments, segment_number};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ const DONE: &str = "done.csv";
 const TRACKS: &str = "tracks.txt";
 /// Held while a Lith process owns the folder; the system releases it if the process dies.
 const LOCK: &str = "lock";
-/// Copy often enough that pruning, which keeps at least two spare segments, never wins.
+/// Poll before the spare segments are usually needed by the replay buffer.
 const POLL: Duration = Duration::from_millis(500);
 /// Space left free in the clip folder beyond what joining the recording needs.
 const MIN_FREE: u64 = 512 * 1024 * 1024;
@@ -81,32 +81,81 @@ fn collect(
     shared: &Shared,
     stop: &AtomicBool,
 ) -> io::Result<Vec<PathBuf>> {
-    // Segments finished before the start are replay, not recording.
-    let mut last = {
-        let _lock = shared.gate.lock().unwrap();
-        all_segments(buffer)?.pop().map(|(_, path, _)| path)
-    };
+    let mut last = None;
+    let mut started = false;
     let mut folders: Vec<Folder> = Vec::new();
     let mut staged = 0;
     let mut deadline = None;
     'recording: loop {
         // Read before copying, so the final segments of a stopped recorder are still collected.
-        let ended = shared.done.load(Ordering::Relaxed);
+        let ended = shared.done.load(Ordering::Acquire);
+        let stopping = stop.load(Ordering::Relaxed);
+        let waiting_for_final = deadline.is_some();
+        let now = Instant::now();
+        if stopping || ended {
+            deadline.get_or_insert(now + Duration::from_secs(5));
+        }
+        let expired = deadline.is_some_and(|deadline| now >= deadline);
         let segments = {
             let _lock = shared.gate.lock().unwrap();
-            // Keep what was copied if the buffer disappears.
-            let Ok(segments) = all_segments(buffer) else {
-                break;
-            };
-            // Open files stay readable after pruning.
-            segments
-                .into_iter()
-                .filter(|(_, path, _)| Some(path) > last.as_ref())
-                .map(|(series, path, duration)| Ok((File::open(&path)?, series, path, duration)))
-                .collect::<io::Result<Vec<_>>>()?
+            all_segments(buffer).and_then(|mut segments| {
+                if !started {
+                    // Segments already finished when the collector starts belong to replay.
+                    last = segments
+                        .pop()
+                        .and_then(|(_, run, name, _)| Some((run, segment_number(&name)?)));
+                    started = true;
+                    return Ok(Vec::new());
+                }
+                // Open files stay readable after pruning.
+                segments
+                    .into_iter()
+                    .filter_map(|(series, run, name, duration)| {
+                        let number = segment_number(&name)?;
+                        if last.as_ref().is_some_and(|(_, last)| number <= *last) {
+                            return None;
+                        }
+                        Some(match File::open(buffer.join(&name)) {
+                            Ok(file) => Ok((Some(file), series, run, name, number, duration)),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                                Ok((None, series, run, name, number, duration))
+                            }
+                            Err(error) => Err(error),
+                        })
+                    })
+                    .collect::<io::Result<Vec<_>>>()
+            })
         };
-        let copied = !segments.is_empty();
-        for (mut source, series, path, duration) in segments {
+        let segments = match segments {
+            Ok(segments) => segments,
+            // Keep the staged footage if the buffer disappears.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => {
+                if expired {
+                    *shared.warning.lock().unwrap() = Some(format!(
+                        "Recording may be incomplete: could not read the replay buffer: {error}"
+                    ));
+                    break;
+                }
+                thread::sleep(POLL);
+                continue;
+            }
+        };
+        let mut copied = false;
+        for (source, series, run, name, number, duration) in segments {
+            if source.is_none()
+                || last.as_ref().is_some_and(|(previous_run, previous)| {
+                    *previous_run == run && number > previous.saturating_add(1)
+                })
+            {
+                *shared.warning.lock().unwrap() = Some(
+                    "Part of the recording is missing: the replay buffer pruned footage before it could be copied.".into(),
+                );
+            }
+            last = Some((run, number));
+            let Some(mut source) = source else {
+                continue;
+            };
             // Joining writes a second copy while the first still exists.
             let size = source.metadata()?.len();
             let needed = staged + size * 2 + MIN_FREE;
@@ -125,8 +174,8 @@ fn collect(
                     .cloned();
                 folders.push(create_folder(output, series, &tracks.unwrap_or_default())?);
             }
-            if let (Some(folder), Some(name)) = (folders.last(), path.file_name()) {
-                let mut target = File::create_new(folder.path.join(name))?;
+            if let Some(folder) = folders.last() {
+                let mut target = File::create_new(folder.path.join(&name))?;
                 io::copy(&mut source, &mut target)?;
                 staged += size;
                 // Listed only once complete, so recovery never sees a partial segment.
@@ -135,23 +184,14 @@ fn collect(
                         .append(true)
                         .create(true)
                         .open(folder.path.join(INDEX))?,
-                    "{},{duration:.6}",
-                    name.to_string_lossy()
+                    "{name},{duration:.6}"
                 )?;
+                copied = true;
             }
-            last = Some(path);
         }
-        if ended {
+        // The first segment to finish after the request is the one that covers it.
+        if ended || expired || (waiting_for_final && copied) {
             break;
-        }
-        if stop.load(Ordering::Relaxed) {
-            // The first segment to finish after the request is the one that covers it.
-            let now = Instant::now();
-            match deadline {
-                None => deadline = Some(now + Duration::from_secs(5)),
-                Some(deadline) if copied || now >= deadline => break,
-                Some(_) => {}
-            }
         }
         thread::sleep(POLL);
     }

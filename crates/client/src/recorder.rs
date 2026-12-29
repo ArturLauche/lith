@@ -952,14 +952,14 @@ fn completed_segments(dir: &Path, count: usize) -> io::Result<(u32, Vec<(PathBuf
     Ok((0, Vec::new()))
 }
 
-/// Every finished segment with its series, in recording order.
-fn all_segments(dir: &Path) -> io::Result<Vec<(u32, PathBuf, f64)>> {
+/// Every listed segment with its series and run, including files that were already pruned.
+fn all_segments(dir: &Path) -> io::Result<Vec<(u32, PathBuf, String, f64)>> {
     let mut segments = Vec::new();
     for (series, index) in segment_indexes(dir)? {
         segments.extend(
-            indexed_segments(dir, &index)?
+            index_rows(&index)?
                 .into_iter()
-                .map(|(path, duration)| (series, path, duration)),
+                .map(|(name, duration)| (series, index.clone(), name, duration)),
         );
     }
     Ok(segments)
@@ -2539,24 +2539,24 @@ pub(crate) mod tests {
         assert_eq!(data, frame);
     }
 
+    fn wait_until(label: &str, recorder: &FfmpegRecorder, test: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !test() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {label}: active={}, available={:.3}s, encoder_pid={:?}, error={:?}",
+                recorder.is_active(),
+                recorder.report().available_seconds,
+                recorder.report().encoder_pid,
+                recorder.error.lock().unwrap().clone(),
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     #[test]
     fn saves_live_replays_and_recovers_after_encoder_exit() {
         use std::sync::atomic::AtomicU32;
-
-        fn wait_until(label: &str, recorder: &FfmpegRecorder, test: impl Fn() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(12);
-            while !test() {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for {label}: active={}, available={:.3}s, encoder_pid={:?}, error={:?}",
-                    recorder.is_active(),
-                    recorder.report().available_seconds,
-                    recorder.report().encoder_pid,
-                    recorder.error.lock().unwrap().clone(),
-                );
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        }
 
         fn kill_encoder(pid: u32) {
             #[cfg(unix)]
@@ -2842,7 +2842,45 @@ pub(crate) mod tests {
                 Ok(())
             });
         let recording = recorder.start_recording().unwrap();
-        std::thread::sleep(Duration::from_secs(9));
+        let staged_index = || {
+            let folder = fs::read_dir(&output.0).ok()?.next()?.ok()?.path();
+            fs::read_to_string(folder.join("index.csv")).ok()
+        };
+        wait_until("first staged segment", &recorder, || {
+            staged_index().is_some_and(|index| !index.is_empty())
+        });
+        let bad_index = buffer.0.join(segment_index(0, 99));
+        fs::write(&bad_index, "temporarily unreadable\n").unwrap();
+        std::thread::sleep(Duration::from_millis(750));
+        assert!(!recording.is_finished());
+
+        let gate = recorder.shared.gate.clone();
+        let lock = gate.lock().unwrap();
+        let staged = staged_index().unwrap();
+        let encoder_index = buffer.0.join(segment_index(0, 0));
+        wait_until(
+            "a finished segment the collector has not seen",
+            &recorder,
+            || {
+                let Some((name, _)) = index_rows(&encoder_index).unwrap().pop() else {
+                    return false;
+                };
+                !staged.contains(&name) && fs::remove_file(buffer.0.join(name)).is_ok()
+            },
+        );
+        fs::remove_file(bad_index).unwrap();
+        drop(lock);
+        wait_until("warning about the pruned segment", &recorder, || {
+            recorder
+                .take_warning()
+                .is_some_and(|warning| warning.contains("missing"))
+        });
+        wait_until(
+            "collection after a transient index error and a gap",
+            &recorder,
+            || staged_index().is_some_and(|index| index.lines().count() >= 3),
+        );
+
         // Copied segments of a process that died are joined on the next start.
         let live = fs::read_dir(&output.0).unwrap().next().unwrap().unwrap();
         assert!(
