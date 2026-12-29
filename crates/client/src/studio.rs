@@ -399,7 +399,7 @@ impl Project {
             // Where the source begins on the timeline, which may be before zero.
             let first = clip.position_ns as i64 - clip.source_in_ns as i64;
             start_ns = start_ns.max((before - first).max(0) as u64);
-            end_ns = end_ns.min((after - first).max(0) as u64);
+            end_ns = end_ns.min(after.saturating_sub(first).max(0) as u64);
             position_ns = (first + start_ns as i64) as u64;
         }
         // Overlays are fitted to the new length before they are checked again.
@@ -1143,6 +1143,19 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
         }
+    }
+
+    #[test]
+    fn typed_trim_of_last_part_with_magnet_off_has_no_right_bound() {
+        let mut project = model_project(vec![TimelineClip {
+            position_ns: 0,
+            source_in_ns: 4,
+            source_out_ns: 12,
+            extra: None,
+        }]);
+        project.magnet = false;
+        project.trim(0, 4, 18).unwrap();
+        assert_eq!(project.clips[0].source_out_ns, 18);
     }
 
     #[test]
