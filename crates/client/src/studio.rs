@@ -327,6 +327,9 @@ impl Project {
         if source_in_ns >= source_out_ns || length_ns.is_some_and(|length| source_out_ns > length) {
             return Err("Trim bounds must be inside the source clip".into());
         }
+        if source_out_ns - source_in_ns < edit::SHORTEST {
+            return Err("A video part must be at least 0.1 seconds long".into());
+        }
         let clip = self.clips.get_mut(index).ok_or("Select a timeline clip")?;
         clip.source_in_ns = source_in_ns;
         clip.source_out_ns = source_out_ns;
@@ -346,7 +349,10 @@ impl Project {
         if timeline_ns <= clip.position_ns || timeline_ns >= end {
             return Err("Split point must be inside the selected clip".into());
         }
-        let source_split = clip.source_in_ns + timeline_ns - clip.position_ns;
+        if (timeline_ns - clip.position_ns).min(end - timeline_ns) < edit::SHORTEST {
+            return Err("Both parts of a split must be at least 0.1 seconds long".into());
+        }
+        let source_split = clip.source_in_ns + (timeline_ns - clip.position_ns);
         self.clips[index].source_out_ns = source_split;
         self.clips.insert(
             index + 1,
@@ -673,8 +679,18 @@ fn render_project(
     progress: &dyn Fn(u32),
 ) -> Result<PathBuf, String> {
     let preview = preview_dir.is_some();
-    let project = project.clone().with_audio_tracks()?;
     project.validate()?;
+    if !preview
+        && project
+            .clips
+            .iter()
+            .any(|clip| clip.length_ns() < edit::SHORTEST)
+    {
+        return Err(
+            "Extend or remove video parts shorter than 0.1 seconds before exporting".into(),
+        );
+    }
+    let project = project.clone().with_audio_tracks()?;
     let clips = project.ordered_clips();
     let source = fs::canonicalize(&project.media).map_err(|e| e.to_string())?;
     let folder = match preview_dir {
@@ -1143,39 +1159,81 @@ mod tests {
         }
     }
 
+    const UNIT: u64 = edit::SHORTEST;
+
     #[test]
     fn typed_trim_of_last_part_with_magnet_off_has_no_right_bound() {
         let mut project = model_project(vec![TimelineClip {
             position_ns: 0,
-            source_in_ns: 4,
-            source_out_ns: 12,
+            source_in_ns: 4 * UNIT,
+            source_out_ns: 12 * UNIT,
             extra: None,
         }]);
+        project.duration_ns *= UNIT;
         project.magnet = false;
-        project.trim(0, 4, 18).unwrap();
-        assert_eq!(project.clips[0].source_out_ns, 18);
+        project.trim(0, 4 * UNIT, 18 * UNIT).unwrap();
+        assert_eq!(project.clips[0].source_out_ns, 18 * UNIT);
     }
 
     #[test]
     fn split_trim_remove_reorder_and_seek_preserve_timeline_mapping() {
         let mut project = model_project(vec![TimelineClip {
-            position_ns: 2,
-            source_in_ns: 4,
-            source_out_ns: 12,
+            position_ns: 2 * UNIT,
+            source_in_ns: 4 * UNIT,
+            source_out_ns: 12 * UNIT,
             extra: None,
         }]);
-        assert_eq!(project.timeline_to_source(3).map(|at| at.1), Some(5));
-        assert_eq!(project.timeline_to_source(1), None);
-        let right = project.split(0, 5).unwrap();
+        project.duration_ns *= UNIT;
+        assert_eq!(
+            project.timeline_to_source(3 * UNIT).map(|at| at.1),
+            Some(5 * UNIT)
+        );
+        assert_eq!(project.timeline_to_source(UNIT), None);
+        let right = project.split(0, 5 * UNIT).unwrap();
         assert_eq!(right, 1);
-        assert_eq!(project.clips[0].source_out_ns, 7);
-        assert_eq!(project.clips[1].source_in_ns, 7);
-        assert_eq!(project.timeline_to_source(6).map(|at| at.1), Some(8));
-        project.set_trim(1, 8, 11).unwrap();
-        assert_eq!(project.timeline_duration_ns(), 8);
+        assert_eq!(project.clips[0].source_out_ns, 7 * UNIT);
+        assert_eq!(project.clips[1].source_in_ns, 7 * UNIT);
+        assert_eq!(
+            project.timeline_to_source(6 * UNIT).map(|at| at.1),
+            Some(8 * UNIT)
+        );
+        project.set_trim(1, 8 * UNIT, 11 * UNIT).unwrap();
+        assert_eq!(project.timeline_duration_ns(), 8 * UNIT);
         project.remove(0).unwrap();
         assert_eq!(project.clips.len(), 1);
-        assert_eq!(project.timeline_to_source(5).map(|at| at.1), Some(8));
+        assert_eq!(
+            project.timeline_to_source(5 * UNIT).map(|at| at.1),
+            Some(8 * UNIT)
+        );
+    }
+
+    #[test]
+    fn short_parts_can_be_opened_but_not_created_or_exported() {
+        let mut project = model_project(vec![TimelineClip {
+            position_ns: 0,
+            source_in_ns: 0,
+            source_out_ns: 3 * UNIT,
+            extra: None,
+        }]);
+        project.duration_ns = 3 * UNIT;
+        let original = project.clone();
+        assert!(project.split(0, UNIT - 1).is_err());
+        assert!(project.split(0, 2 * UNIT + 1).is_err());
+        assert!(project.trim(0, 0, UNIT - 1).is_err());
+        assert_eq!(project, original);
+        let short = Extra {
+            path: "short.mp4".into(),
+            duration_ns: UNIT - 1,
+            sound: None,
+        };
+        assert!(edit::insert(&mut project, Some(short), 0).is_err());
+        assert_eq!(project, original);
+        project.split(0, UNIT).unwrap();
+
+        // A legacy cut is still valid for opening, and export can flag it before probing.
+        project.clips[0].source_out_ns = UNIT - 1;
+        project.validate().unwrap();
+        assert!(render_trim(&project).unwrap_err().contains("0.1 seconds"));
     }
 
     #[test]

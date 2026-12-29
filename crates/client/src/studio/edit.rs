@@ -3,7 +3,7 @@
 use super::creative::{BackgroundAudio, Overlay};
 use super::{Extra, MAX_TIMELINE_CLIPS, Project, TimelineClip};
 
-/// The shortest part or title that dragging can leave.
+/// The shortest new video part or a title trimmed by dragging.
 pub const SHORTEST: u64 = 100_000_000;
 /// The last frame lies just before the end.
 pub const LAST_FRAME: u64 = 34_000_000;
@@ -219,6 +219,9 @@ pub fn insert(project: &mut Project, extra: Option<Extra>, at: u64) -> Result<us
     let length_ns = extra
         .as_ref()
         .map_or(project.duration_ns, |extra| extra.duration_ns);
+    if length_ns < SHORTEST {
+        return Err("A video part must be at least 0.1 seconds long".into());
+    }
     let (index, position_ns) = slot(project, length_ns, at);
     let clip = TimelineClip {
         position_ns,
