@@ -54,15 +54,6 @@ You need a Wayland desktop with screen sharing support, PipeWire, and FFmpeg wit
 ```sh
 git clone https://github.com/ariisadev/lith.git
 cd lith
-
-# Collect the licence notices that the installer puts beside Lith
-cargo install --locked --version 0.9.3 --features cli cargo-about
-cargo about generate --fail --locked \
-  --manifest-path crates/client/Cargo.toml \
-  --config packaging/about.toml \
-  --output-file target/THIRD-PARTY-LICENSES.txt \
-  packaging/licenses.hbs
-
 cargo build --locked --release -p lith-client
 ./packaging/install.sh
 ```
@@ -84,7 +75,19 @@ Lith and its menu entry are copied into `~/.local`. To remove them, run `./packa
 
 Set `PREFIX` to install somewhere else (use it again when you uninstall), or `DESTDIR` to stage a package.
 
-After the build steps above, `./packaging/package-linux.sh` creates `target/lith-linux-x86_64.tar.gz` with the program, the install and uninstall scripts and the licences. That archive needs a glibc at least as new as the build machine's.
+To pass Lith on to others, collect the licences of the libraries it uses first, then pack it:
+
+```sh
+cargo install --locked --version 0.9.3 --features cli cargo-about
+cargo about generate --fail --locked \
+  --manifest-path crates/client/Cargo.toml \
+  --config packaging/about.toml \
+  --output-file target/THIRD-PARTY-LICENSES.txt \
+  packaging/licenses.hbs
+./packaging/package-linux.sh
+```
+
+This creates `target/lith-linux-x86_64.tar.gz` with the program, the install and uninstall scripts and the licences. That archive needs a glibc at least as new as the build machine's.
 
 </details>
 
