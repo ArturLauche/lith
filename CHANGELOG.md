@@ -4,7 +4,8 @@
 
 ### Added
 
-- New interface with a sidebar, clip grid, favorites, game pages and diagnostics.
+- New interface: a ring that shows the replay buffer, large clip pictures with actions on hover, game filters, favorites, selecting several clips, and dark and light themes in ivory and grey.
+- Studio is a timeline with film, a waveform for each sound track, text, pictures and music. Everything is edited by dragging, saved automatically and can be undone, and exports show their progress.
 - Continuous recording beside the replay buffer, recovered on the next start after a crash.
 - Diagnostics for capture size, encoder, frame counts, buffer use, free storage and recent notices.
 - Tray icon on Linux: closing the window keeps the buffer running, and opening Lith again brings the window back.
@@ -14,6 +15,8 @@
 
 ### Changed
 
+- Deleted clips go to the desktop's trash instead of being erased.
+- Renaming a clip keeps its Studio edits.
 - Saving a replay waits for the moment you pressed save instead of dropping the last seconds.
 - VAAPI converts colour on the GPU. FFmpeg's CPU use at 1080p60 fell from 73% to 20% of one Ryzen 5 5600 core.
 - An encoder crash, long stall or resolution change starts a new encoder and recording continues.
@@ -30,4 +33,8 @@
 - 60 FPS capture of a 60 Hz display repeated frames.
 - Mixing halved the volume of each source.
 - On Windows, a file still held by a crashed encoder ended the recording instead of being cleaned up later.
+- Quitting during an export could leave a hidden Lith that kept recording.
+- Pressing Enter in the search field could delete a clip.
+- One damaged piece no longer blocks recovering the rest of a recording, and recordings that cannot be recovered are reported.
+- Opening Lith twice at once could start two copies or crash.
 - Studio previews stopped when background audio ended early.

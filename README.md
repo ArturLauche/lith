@@ -14,7 +14,7 @@ your screen + sound ──► encoder ──► replay buffer ──► press sa
                                      older video is thrown away)
 ```
 
-1. **You start the buffer.** Lith records your screen and sound, but keeps only the last few seconds or minutes. You choose how long.
+1. **You turn on instant replay.** Lith records your screen and sound, but keeps only the last few seconds or minutes. You choose how long.
 2. **You play.** Old footage is deleted as new footage arrives, so the buffer does not fill your disk.
 3. **You press save.** The buffered footage becomes a normal MP4 file in your clip folder, and recording continues.
 
@@ -28,7 +28,7 @@ Everything stays on your computer. Lith records the screen through your desktop'
 - **Graphics card encoding:** uses VAAPI or NVENC when available, and the processor otherwise.
 - **Clip library:** search, sort, rename, favorite and group clips by game.
 - **Smart Export:** make a copy that fits under a file size limit, such as 10 MB.
-- **Studio:** trim, split and join clips, and add text, images or music.
+- **Studio:** cut clips on a timeline, and add text, pictures or music by dragging.
 - **Out of the way:** on Linux, Lith runs from the tray with its window closed, can open at login, and tells you when a replay is saved.
 - **Crash recovery:** if the encoder fails, Lith restarts it and keeps the finished footage.
 
@@ -58,11 +58,11 @@ The installer copies Lith and its menu entry into `~/.local`. Set `PREFIX` to ch
 Then save your first clip:
 
 1. Open Lith from your application menu, or run `lith-client`.
-2. On **Overview**, choose **Start buffer** and approve the screen when your desktop asks.
-3. Wait for the replay meter to fill a little, then press **F9** or choose **Save replay**. Your desktop may ask you to confirm the shortcut or give it a different key.
+2. On **Overview**, press **Turn on** and approve the screen when your desktop asks.
+3. Wait for the ring to fill a little, then press **F9** or **Save**. Your desktop may ask you to confirm the shortcut or give it a different key.
 4. Find the video under **Clips**, or in `~/Videos/Lith`.
 
-You can close the window while you play. Lith keeps running in the tray; right-click its icon and choose **Quit Lith** to stop it. On desktops without a tray, such as standard GNOME, closing the window quits Lith and stops the buffer.
+You can close the window while you play. Lith keeps running in the tray; right-click its icon and choose **Quit Lith** to stop it. On desktops without a tray, such as standard GNOME, closing the window quits Lith and turns instant replay off.
 
 ### If the shortcut does not work
 
@@ -84,7 +84,7 @@ The Windows version compiles, but nobody has tested its screen and sound capture
    ```
 
 3. Extract `target/lith-windows-x64.zip` and run `lith-client.exe`.
-4. For the first test, choose the **Software** encoder under **Recording**. Lith records the primary display.
+4. For the first test, choose **Processor** under **Recording → Advanced → Record with**. Lith records the primary display.
 5. Keep the window open. The tray icon is not available on Windows yet, so closing the window quits Lith.
 
 <details>
@@ -92,7 +92,7 @@ The Windows version compiles, but nobody has tested its screen and sound capture
 
 - **Check FFmpeg:** in a new PowerShell window, run `Get-Command ffmpeg, ffprobe` and `ffmpeg -hide_banner -encoders | Select-String libx264`.
 - **Audio:** choose an output device under **Recording**. Lith records what that device plays, and reopens it if it disconnects or the default changes.
-- **Shortcut:** set it under **Settings → Shortcuts**. It works while the buffer runs. If another program uses it, choose a different one and restart the buffer.
+- **Shortcut:** set it under **Settings → Shortcuts**. It works while instant replay is on. If another program uses it, choose a different one and turn instant replay off and on again.
 - **Files:** settings are in `%APPDATA%\Lith`, the replay buffer in `%LOCALAPPDATA%\Lith\Replay`, and clips in `%USERPROFILE%\Videos\Lith`.
 - **FFmpeg licensing:** the ZIP does not include FFmpeg. Before redistributing a build, check its [license terms](https://ffmpeg.org/legal.html). Builds with `libx264` include GPL components.
 
@@ -100,22 +100,24 @@ The Windows version compiles, but nobody has tested its screen and sound capture
 
 ## Choosing settings
 
-The defaults are 30 seconds at 30 FPS. Changes under **Recording** apply the next time you start the buffer.
+The defaults are 30 seconds at 30 FPS. Changes under **Recording** apply the next time you turn on instant replay.
 
 | Setting | What it means | Good starting point |
 | --- | --- | --- |
 | Replay length | How far back a saved clip goes | 30–60 seconds |
 | Frame rate | How smooth the video looks | 60 for games, 30 for slower PCs |
 | Quality | Video detail per second. Higher makes larger files | **Balanced**, or **High** for fast games |
-| Resolution | Size of the video | **Source**, which matches your screen |
-| Encoder | The hardware that compresses the video | **Auto** |
-| Audio tracks | Whether sounds are combined or kept apart for editing | **Mixed** |
+| Resolution | Size of the video | **Same as the screen** (under Advanced) |
+| Record with | The hardware that compresses the video (under Advanced) | **Automatic** |
+| Sound tracks | Whether sounds are combined or kept apart for editing | **Mixed** |
 
 The microphone is off until you enable it.
 
-Under **Settings → Background**, Lith can open at login, start the buffer when it opens, and play a sound or show a notification for each saved replay. The sound also ends up in recordings of desktop audio.
+Under **Settings → Startup and alerts**, Lith can open at login, turn on instant replay when it opens, and play a sound or show a notification for each saved replay. The sound also ends up in recordings of desktop audio.
 
-**Keyboard shortcuts inside Lith:** Ctrl+1 to Ctrl+6 switch pages, Ctrl+R starts or stops the buffer on Overview, Ctrl+S saves a clip or applies settings, and Ctrl+F searches clips.
+**Keyboard shortcuts inside Lith:** Ctrl+1 to Ctrl+6 switch pages, Ctrl+R turns instant replay on or off on Overview, Ctrl+S saves a replay or your settings, and Ctrl+F searches clips. In Clips, Ctrl+click selects several. In Studio, Space plays, S splits, I and O set the start and end, and Ctrl+Z undoes.
+
+Deleted clips go to your desktop's trash, where you can restore them.
 
 ## Troubleshooting
 
@@ -123,9 +125,9 @@ Open **Diagnostics** first. It shows the encoder in use, dropped frames and rece
 
 | Problem | What to try |
 | --- | --- |
-| The wrong screen is recorded | Use **Choose a different screen**, then start the buffer again. |
+| The wrong screen is recorded | Use **Recording → Choose another screen**, then turn on instant replay again. |
 | No desktop audio | Run `pactl info`. Lith needs `pipewire-pulse` or PulseAudio, and an FFmpeg with the `pulse` input. |
-| The encoder keeps failing | Choose **Software** under **Recording**. If that works, check the graphics driver with `vainfo` or `nvidia-smi`. |
+| The encoder keeps failing | Choose **Processor** under **Recording → Advanced**. If that works, check the graphics driver with `vainfo` or `nvidia-smi`. |
 | Dropped frames keep rising | Use VAAPI or NVENC, then lower the frame rate or resolution. |
 | "Not enough free space for the replay buffer" | Shorten the replay, lower the quality, or free space under `~/.cache`. |
 | The shortcut does nothing | Bind `lith-client save` in your desktop's keyboard settings. |
@@ -164,20 +166,20 @@ Known limits:
 <details>
 <summary>What happens when something goes wrong</summary>
 
-- **The encoder crashes or stalls:** Lith restarts it and keeps the finished footage. **Auto** then switches to software encoding. After repeated failures within a minute the buffer stops, but you can still save what it holds.
+- **The encoder crashes or stalls:** Lith restarts it and keeps the finished footage. **Automatic** then switches to software encoding. After repeated failures within a minute the buffer stops, but you can still save what it holds.
 - **The computer cannot keep up:** Lith drops frames instead of using more and more memory. Short stalls look like repeated frames, and stalls over two seconds leave a jump.
 - **A sound source disappears:** on Linux, Lith records silence and reconnects when it returns. If a source cannot start, recording continues without it.
 - **The screen size changes:** replays use the older footage until the new size has a finished piece. A continuous recording is split into separate clips.
-- **Lith crashes during a continuous recording:** the next buffer start recovers the copied footage. Recording also ends by itself when less than 512 MiB of disk space is left.
+- **Lith crashes during a continuous recording:** turning on instant replay again recovers the copied footage. Recording also ends by itself when less than 512 MiB of disk space is left.
 
 </details>
 
 <details>
 <summary>Encoders and Smart Export</summary>
 
-Lith records H.264 video. **Auto** tries VAAPI, then NVENC, then software encoding, using a short test each time. If you choose an encoder that does not work, Lith reports an error instead of switching.
+Lith records H.264 video. **Automatic** tries VAAPI, then NVENC, then software encoding, using a short test each time. If you choose an encoder that does not work, Lith reports an error instead of switching.
 
-Smart Export writes an H.264 copy beside the original and keeps every audio track. Sizes use 1 MB = 1,000,000 bytes. Very small sizes can need several attempts or fail. You can edit the size presets under **Settings → Storage**.
+Smart Export writes an H.264 copy beside the original and keeps every audio track. Sizes use 1 MB = 1,000,000 bytes. Very small sizes can need several attempts or fail. You can edit the sizes under **Settings → Clips**.
 
 </details>
 
@@ -185,7 +187,7 @@ Smart Export writes an H.264 copy beside the original and keeps every audio trac
 <summary>Audio options</summary>
 
 - **Desktop audio** is on by default. On Linux the source is `@DEFAULT_MONITOR@` or the name of a playback monitor.
-- **Selected applications**, on Linux, records up to eight application streams at once.
+- **Chosen apps**, on Linux, records up to eight application streams at once.
 - **Audio tracks** can be **Mixed**, **Separate** or **Mixed + separate**. The last one puts the combined track first, so ordinary players still play everything.
 - **Microphone volume** changes only the recording, not your system's microphone level.
 
@@ -200,7 +202,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-`crates/client` is the application and `crates/shared` holds the screen capture code. `crates/server` is an unused scaffold.
+`crates/client` is the application and `crates/shared` holds the screen capture code. `crates/server` is an unused scaffold. The interface uses the [Rubik](https://github.com/googlefonts/rubik) font under the SIL Open Font License, included in `crates/client/assets/fonts`.
 
 Tests marked `ignored` need a private PipeWire setup (`LITH_ISOLATED_PIPEWIRE=1`) or run for a minute, for example:
 

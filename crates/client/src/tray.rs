@@ -24,9 +24,13 @@ impl From<&Status> for View {
         let ready = status.available_seconds as u64;
         Self {
             label: if live {
-                format!("Buffer running · {}:{:02} ready", ready / 60, ready % 60)
+                format!(
+                    "Instant replay is on, {}:{:02} ready",
+                    ready / 60,
+                    ready % 60
+                )
             } else if stopped {
-                "Buffer stopped".into()
+                "Instant replay is off".into()
             } else {
                 status.state.clone()
             },
@@ -104,11 +108,13 @@ impl ksni::Tray for Tray {
             Self::item("Open Lith", true, |tray| tray.request(Request::Show)),
             Self::item("Save replay", view.can_save, send(|| Command::Save(None))),
             if view.stopped {
-                Self::item("Start buffer", true, |tray| tray.request(Request::Start))
+                Self::item("Turn on instant replay", true, |tray| {
+                    tray.request(Request::Start)
+                })
             } else if view.failed {
-                Self::item("Discard buffer", true, send(|| Command::Stop))
+                Self::item("Discard footage", true, send(|| Command::Stop))
             } else {
-                Self::item("Stop buffer", true, send(|| Command::Stop))
+                Self::item("Turn off instant replay", true, send(|| Command::Stop))
             },
             if view.recording {
                 Self::item(
@@ -118,7 +124,7 @@ impl ksni::Tray for Tray {
                 )
             } else {
                 Self::item(
-                    "Start recording",
+                    "Record everything",
                     view.live,
                     send(|| Command::SetRecording(true)),
                 )
@@ -129,11 +135,13 @@ impl ksni::Tray for Tray {
     }
 
     fn watcher_online(&self) {
-        self.status.lock().unwrap().tray = true;
+        let mut status = self.status.lock().unwrap();
+        status.tray = true;
+        status.tray_lost = None;
     }
 
     fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
-        self.status.lock().unwrap().tray = false;
+        self.status.lock().unwrap().tray_lost = Some(std::time::Instant::now());
         true
     }
 }
@@ -197,9 +205,9 @@ mod tests {
             state: "Stopped".into(),
             ..Status::default()
         });
-        assert!(stopped.contains(&("Start buffer".into(), true)));
+        assert!(stopped.contains(&("Turn on instant replay".into(), true)));
         assert!(stopped.contains(&("Save replay".into(), false)));
-        assert!(stopped.contains(&("Start recording".into(), false)));
+        assert!(stopped.contains(&("Record everything".into(), false)));
 
         let live = labels(Status {
             state: "Recording".into(),
@@ -207,8 +215,8 @@ mod tests {
             recording_seconds: Some(3),
             ..Status::default()
         });
-        assert_eq!(live[0], ("Buffer running · 1:05 ready".into(), false));
-        assert!(live.contains(&("Stop buffer".into(), true)));
+        assert_eq!(live[0], ("Instant replay is on, 1:05 ready".into(), false));
+        assert!(live.contains(&("Turn off instant replay".into(), true)));
         assert!(live.contains(&("Save replay".into(), true)));
         assert!(live.contains(&("Stop recording".into(), true)));
     }

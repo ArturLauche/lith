@@ -64,6 +64,111 @@ pub async fn notify(title: &str, body: &str) {
 #[cfg(not(target_os = "linux"))]
 pub async fn notify(_title: &str, _body: &str) {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Picture,
+    Music,
+}
+
+impl FileKind {
+    fn describe(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::Picture => (
+                "Pictures",
+                &["*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp", "*.gif"],
+            ),
+            Self::Music => (
+                "Music",
+                &[
+                    "*.mp3", "*.ogg", "*.opus", "*.flac", "*.wav", "*.m4a", "*.aac",
+                ],
+            ),
+        }
+    }
+}
+
+/// Ask for a file with the desktop's own window. Nothing is returned if the user cancels.
+#[cfg(target_os = "linux")]
+pub async fn pick_file(kind: FileKind) -> Result<Option<PathBuf>, String> {
+    use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
+    let (name, patterns) = kind.describe();
+    let filter = patterns
+        .iter()
+        .fold(FileFilter::new(name), |filter, pattern| {
+            // Portals match these patterns by case.
+            filter.glob(pattern).glob(&pattern.to_uppercase())
+        });
+    let request = SelectedFiles::open_file().title(name).filter(filter);
+    picked(request.send().await).await
+}
+
+/// Ask for a folder with the desktop's own window.
+#[cfg(target_os = "linux")]
+pub async fn pick_folder() -> Result<Option<PathBuf>, String> {
+    use ashpd::desktop::file_chooser::SelectedFiles;
+    let request = SelectedFiles::open_file()
+        .title("Clip folder")
+        .directory(true);
+    picked(request.send().await).await
+}
+
+#[cfg(target_os = "linux")]
+async fn picked(
+    request: Result<
+        ashpd::desktop::Request<ashpd::desktop::file_chooser::SelectedFiles>,
+        ashpd::Error,
+    >,
+) -> Result<Option<PathBuf>, String> {
+    use ashpd::desktop::ResponseError;
+    match request.and_then(|request| request.response()) {
+        Ok(files) => files
+            .uris()
+            .first()
+            .map(|uri| {
+                uri.to_file_path()
+                    .map_err(|()| "Lith can only use files on this computer".to_owned())
+            })
+            .transpose(),
+        Err(ashpd::Error::Response(ResponseError::Cancelled)) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[cfg(windows)]
+pub async fn pick_file(kind: FileKind) -> Result<Option<std::path::PathBuf>, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+        OPENFILENAMEW,
+    };
+    tokio::task::spawn_blocking(move || {
+        let (name, patterns) = kind.describe();
+        let filter: Vec<u16> = format!("{name}\0{}\0\0", patterns.join(";"))
+            .encode_utf16()
+            .collect();
+        let mut path = vec![0_u16; 32_768];
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            lpstrFilter: filter.as_ptr(),
+            lpstrFile: path.as_mut_ptr(),
+            nMaxFile: path.len() as u32,
+            Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+            ..unsafe { std::mem::zeroed() }
+        };
+        if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+            // Zero stands for a cancelled dialog rather than an error.
+            return match unsafe { CommDlgExtendedError() } {
+                0 => Ok(None),
+                code => Err(format!("Windows could not open the file window ({code})")),
+            };
+        }
+        let length = path.iter().position(|unit| *unit == 0).unwrap_or(0);
+        Ok(Some(std::ffi::OsString::from_wide(&path[..length]).into()))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 const NOTE: f32 = 0.09;
 
 /// Two short notes, rising for success and falling for failure.

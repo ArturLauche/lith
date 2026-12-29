@@ -108,6 +108,35 @@ impl Creative {
         Ok(())
     }
 
+    /// Shorten or move whatever no longer fits a timeline of this length.
+    pub(crate) fn fit(&mut self, duration_ns: u64) {
+        for overlay in &mut self.overlays {
+            let (start, end) = match overlay {
+                Overlay::Image(image) => (&mut image.start_ns, &mut image.end_ns),
+                Overlay::Text(text) => (&mut text.start_ns, &mut text.end_ns),
+            };
+            if *end > duration_ns {
+                let length = end.saturating_sub(*start);
+                *end = duration_ns;
+                if *start >= duration_ns {
+                    *start = duration_ns.saturating_sub(length);
+                }
+            }
+        }
+        if let Some(audio) = &mut self.background_audio {
+            if audio.position_ns >= duration_ns {
+                audio.position_ns = 0;
+            }
+            let length = (audio.source_out_ns.saturating_sub(audio.source_in_ns))
+                .min(duration_ns - audio.position_ns);
+            audio.source_out_ns = audio.source_in_ns + length;
+            if audio.fade_in_ns.saturating_add(audio.fade_out_ns) > length {
+                audio.fade_in_ns = audio.fade_in_ns.min(length / 2);
+                audio.fade_out_ns = audio.fade_out_ns.min(length / 2);
+            }
+        }
+    }
+
     pub(crate) fn validate_assets(&self) -> Result<(), String> {
         for path in self.image_paths()? {
             validate_canonical_media_path(&path)?;

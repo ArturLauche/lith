@@ -33,7 +33,7 @@ const SEGMENT_SECONDS: u32 = 2;
 pub const BUFFER_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BACKLOG_SECONDS: u64 = 2;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub output: PathBuf,
@@ -145,7 +145,7 @@ fn parse_pulse_sources(text: &str) -> Vec<AudioSource> {
     sources
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct MicrophoneSettings {
     pub enabled: bool,
@@ -824,7 +824,7 @@ fn write_recording_frame(
         io::Error::new(
             error.kind(),
             format!(
-                "FFmpeg stopped accepting frames: {error}. Restart the buffer{}",
+                "FFmpeg stopped accepting frames: {error}. Turn instant replay off and on again{}",
                 if audio {
                     ", or try disabling audio"
                 } else {
@@ -1244,7 +1244,7 @@ fn writer(
             End::FormatChanged => {
                 series += 1;
                 *shared.warning.lock().unwrap() =
-                    Some("Capture size changed; recording continues in a new buffer.".into());
+                    Some("Capture size changed; new replays start from here.".into());
                 None
             }
             End::Interrupted(reason) => Some(reason),
@@ -1728,7 +1728,7 @@ impl FfmpegRecorder {
         if files.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "buffer is warming up",
+                "nothing has been recorded yet, try again in a few seconds",
             ));
         }
         let mut snapshot = ClipSnapshot {
@@ -2556,12 +2556,26 @@ mod tests {
             fs::copy(entry.path(), orphan.join(entry.file_name())).unwrap();
         }
         fs::write(orphan.join("concat.txt"), b"keep").unwrap();
+        // The same recording after a power cut that left its last segment incomplete.
+        let damaged = output.0.join(".lith-recording-3-0");
+        let staged = scratch_dir("damaged");
+        for entry in fs::read_dir(&orphan).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), staged.0.join(entry.file_name())).unwrap();
+        }
+        let last = fs::read_dir(&staged.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "ts"))
+            .max()
+            .unwrap();
+        fs::write(&last, b"cut short").unwrap();
         let clips = recording.finish().unwrap();
         recorder.stop();
         assert_eq!(clips.len(), 1);
         let recovered = session::recover(&output.0, "lith");
         assert_eq!(recovered.len(), 1);
-        for clip in [&clips[0], recovered[0].as_ref().unwrap()] {
+        for clip in [&clips[0], &recovered[0].as_ref().unwrap().0] {
             let streams = stream_packets(
                 &mut tokio::process::Command::new("ffprobe"),
                 clip,
@@ -2584,6 +2598,25 @@ mod tests {
         }
         assert!(session::recover(&output.0, "lith").is_empty());
         assert!(!half.exists());
+        crate::platform::private_dir_builder()
+            .create(&damaged)
+            .unwrap();
+        for entry in fs::read_dir(&staged.0).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), damaged.join(entry.file_name())).unwrap();
+        }
+        let rescued = session::recover(&output.0, "lith").remove(0).unwrap();
+        assert!(rescued.0.exists());
+        assert_eq!(rescued.1, Some(damaged.clone()));
+        assert!(session::recover(&output.0, "lith").is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&damaged, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(session::recover(&output.0, "lith")[0].is_err());
+        }
+        fs::remove_dir_all(&damaged).unwrap();
+        fs::remove_file(rescued.0).unwrap();
         // Working folders are gone, except where someone else's file was kept.
         assert_eq!(fs::read_dir(&output.0).unwrap().count(), 3);
         let kept = fs::read_dir(&orphan).unwrap().collect::<Vec<_>>();

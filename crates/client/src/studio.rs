@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
@@ -186,6 +185,37 @@ impl Project {
             position_ns += clip.source_out_ns - clip.source_in_ns;
         }
         Ok(destination)
+    }
+
+    /// Trim a clip and move the later ones up, so no gap is left behind.
+    pub fn trim(&mut self, index: usize, start_ns: u64, end_ns: u64) -> Result<(), String> {
+        // Overlays are fitted to the new length before they are checked again.
+        let creative = std::mem::take(&mut self.creative);
+        let result = self.set_trim(index, start_ns, end_ns);
+        self.creative = creative;
+        result?;
+        self.pack()
+    }
+
+    /// Delete a clip and close the gap.
+    pub fn cut(&mut self, index: usize) -> Result<(), String> {
+        if self.clips.len() == 1 {
+            return Err("A video needs at least one clip".into());
+        }
+        self.remove(index)?;
+        self.pack()
+    }
+
+    /// Place clips back to back and fit overlays and music into the new length.
+    fn pack(&mut self) -> Result<(), String> {
+        let mut position_ns = 0;
+        self.clips.sort_by_key(|clip| clip.position_ns);
+        for clip in &mut self.clips {
+            clip.position_ns = position_ns;
+            position_ns += clip.source_out_ns - clip.source_in_ns;
+        }
+        self.creative.fit(position_ns);
+        self.validate()
     }
 
     pub fn timeline_duration_ns(&self) -> u64 {
@@ -377,15 +407,25 @@ pub(crate) fn waveform(project: &Project) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(output.stdout))
 }
 
+#[cfg(test)]
 pub(crate) fn render_trim(project: &Project) -> Result<PathBuf, String> {
-    render_project(project, None)
+    render_project(project, None, &|_| {})
+}
+
+/// Render the timeline beside its source, reporting the percentage that is done.
+pub(crate) fn render(project: &Project, progress: &dyn Fn(u32)) -> Result<PathBuf, String> {
+    render_project(project, None, progress)
 }
 
 pub(crate) fn render_preview(project: &Project, cache_dir: &Path) -> Result<PathBuf, String> {
-    render_project(project, Some(cache_dir))
+    render_project(project, Some(cache_dir), &|_| {})
 }
 
-fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathBuf, String> {
+fn render_project(
+    project: &Project,
+    preview_dir: Option<&Path>,
+    progress: &dyn Fn(u32),
+) -> Result<PathBuf, String> {
     let preview = preview_dir.is_some();
     let project = project.clone().with_audio_tracks()?;
     project.validate()?;
@@ -646,14 +686,24 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
         }
         command.args(["-c:a", "aac", "-b:a", if preview { "96k" } else { "160k" }]);
         command
+            .args(["-progress", "pipe:1", "-nostats"])
             .args(["-movflags", "+faststart", "-f", "mp4", "-y"])
-            .arg(&temp)
-            .stdout(Stdio::null());
-        let output =
-            crate::platform::media_output(&mut command, std::time::Duration::from_secs(120))
-                .map_err(|e| e.to_string())?;
-        if !output.status.success() || !fs::metadata(&temp).is_ok_and(|metadata| metadata.len() > 0)
-        {
+            .arg(&temp);
+        let status = crate::platform::media_progress(
+            &mut command,
+            std::time::Duration::from_secs(30 * 60),
+            |line| {
+                if let Some(us) = line
+                    .strip_prefix("out_time_us=")
+                    .and_then(|value| value.parse::<f64>().ok())
+                {
+                    // The rest of the bar is checking the finished file.
+                    progress((us / 1e4 / expected_duration).clamp(0.0, 95.0) as u32);
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        if !status.success() || !fs::metadata(&temp).is_ok_and(|metadata| metadata.len() > 0) {
             return Err("FFmpeg could not render the trimmed clip".into());
         }
         let mut probe = Command::new("ffprobe");
@@ -722,7 +772,7 @@ fn render_project(project: &Project, preview_dir: Option<&Path>) -> Result<PathB
     result
 }
 
-fn project_path(media: &Path) -> PathBuf {
+pub(crate) fn project_path(media: &Path) -> PathBuf {
     media.with_extension("lithproj")
 }
 

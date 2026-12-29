@@ -201,8 +201,46 @@ fn listed(folder: &Path, index: &str) -> io::Result<Vec<(PathBuf, f64)>> {
 
 /// Join a locked recording folder into a clip, then remove the files Lith put there.
 fn join(folder: &Path, lock: File, output: &Path, prefix: &str) -> io::Result<PathBuf> {
+    let clip = export(folder, &listed(folder, INDEX)?, output, prefix)?;
+    if fs::rename(folder.join(INDEX), folder.join(DONE)).is_ok() {
+        clean(folder, lock);
+    }
+    Ok(clip)
+}
+
+/// Join what an interrupted recording left. A power cut can damage its last segments; everything
+/// before them becomes a clip and the folder is kept.
+fn rescue(
+    folder: &Path,
+    lock: File,
+    output: &Path,
+    prefix: &str,
+) -> io::Result<(PathBuf, Option<PathBuf>)> {
+    let mut segments = listed(folder, INDEX)?;
+    let intact = segments
+        .iter()
+        .take_while(|(path, _)| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|file| file.is_file() && file.len() > 0 && file.len() % 188 == 0)
+        })
+        .count();
+    if intact == segments.len() || intact == 0 {
+        return Ok((join(folder, lock, output, prefix)?, None));
+    }
+    segments.truncate(intact);
+    let clip = export(folder, &segments, output, prefix)?;
+    // Without its index the folder is not recovered a second time.
+    fs::rename(folder.join(INDEX), folder.join("damaged.csv"))?;
+    Ok((clip, Some(folder.to_owned())))
+}
+
+fn export(
+    folder: &Path,
+    segments: &[(PathBuf, f64)],
+    output: &Path,
+    prefix: &str,
+) -> io::Result<PathBuf> {
     let regular = |path: &Path| fs::symlink_metadata(path).is_ok_and(|file| file.is_file());
-    let segments = listed(folder, INDEX)?;
     if !segments.iter().all(|(path, _)| regular(path)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -213,11 +251,7 @@ fn join(folder: &Path, lock: File, output: &Path, prefix: &str) -> io::Result<Pa
         .lines()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let clip = export_segments(folder, &segments, output, prefix, &tracks)?;
-    if fs::rename(folder.join(INDEX), folder.join(DONE)).is_ok() {
-        clean(folder, lock);
-    }
-    Ok(clip)
+    export_segments(folder, segments, output, prefix, &tracks)
 }
 
 /// Remove an exported recording. Only files Lith wrote are deleted, the list last.
@@ -252,8 +286,9 @@ fn owned(folder: &Path) -> bool {
     metadata.is_dir()
 }
 
-/// Join recordings that a Lith process left in the clip folder when it died.
-pub fn recover(output: &Path, prefix: &str) -> Vec<Result<PathBuf, String>> {
+/// Join recordings that a Lith process left in the clip folder when it died. Each clip comes with
+/// the folder that still holds damaged footage, if any.
+pub fn recover(output: &Path, prefix: &str) -> Vec<Result<(PathBuf, Option<PathBuf>), String>> {
     let Ok(entries) = fs::read_dir(output) else {
         return Vec::new();
     };
@@ -261,8 +296,14 @@ pub fn recover(output: &Path, prefix: &str) -> Vec<Result<PathBuf, String>> {
         .filter_map(Result::ok)
         .filter(|entry| entry.file_name().to_string_lossy().starts_with(PREFIX))
         .map(|entry| entry.path())
-        .filter(|folder| owned(folder))
+        .filter(|folder| fs::symlink_metadata(folder).is_ok_and(|entry| entry.is_dir()))
         .filter_map(|folder| {
+            if !owned(&folder) {
+                return Some(Err(format!(
+                    "{} can be changed by other users, so Lith left it alone",
+                    folder.display()
+                )));
+            }
             let lock = OpenOptions::new()
                 .write(true)
                 .open(folder.join(LOCK))
@@ -277,7 +318,7 @@ pub fn recover(output: &Path, prefix: &str) -> Vec<Result<PathBuf, String>> {
                 return None;
             }
             Some(
-                join(&folder, lock, output, prefix)
+                rescue(&folder, lock, output, prefix)
                     .map_err(|error| format!("{}: {error}", folder.display())),
             )
         })

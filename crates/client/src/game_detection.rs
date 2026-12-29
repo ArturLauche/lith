@@ -204,26 +204,6 @@ fn write_categories(
     result
 }
 
-pub fn remove_category_for(
-    path: &Path,
-    device: u64,
-    file: u64,
-    size: u64,
-    modified_ns: u128,
-) -> io::Result<()> {
-    let fingerprint = Fingerprint {
-        device,
-        file,
-        size,
-        modified_ns,
-    };
-    match fs::remove_file(category_path(path, &fingerprint)?) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 /// Steam roots found in the standard local install locations and their libraryfolders.vdf files.
 pub fn steam_library_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();

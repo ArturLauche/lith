@@ -2,7 +2,7 @@ use super::{App, Message, overview::Engine, style};
 use crate::recorder::{BUFFER_BYTES, MicrophoneMuteStatus};
 use iced::Element;
 use iced::Length;
-use iced::widget::{column, row, text};
+use iced::widget::{column, container, row, text};
 
 type Section = (&'static str, Vec<(&'static str, String)>);
 
@@ -80,7 +80,7 @@ impl App {
                 ],
             ),
             (
-                "Replay buffer",
+                "Replay storage",
                 vec![
                     (
                         "History",
@@ -150,47 +150,81 @@ impl App {
         report(&self.diagnostic_sections(), &log, home.as_deref())
     }
 
-    pub(super) fn diagnostics_view(&self) -> Element<'_, Message> {
-        let mut page = column![style::header(
-            "Diagnostics",
-            "What the recorder is doing right now.",
-            style::action("Copy report", style::secondary).on_press(Message::CopyReport),
-        )]
-        .spacing(28);
-        let label_width = if self.wide() { 220 } else { 160 };
-        for (title, rows) in self.diagnostic_sections() {
-            let mut list = column![style::section(title), style::line()].spacing(10);
-            for (label, value) in rows {
-                list = list.push(
-                    row![
-                        style::note(label).width(label_width),
-                        text(value)
-                            .size(style::SMALL)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                    ]
-                    .spacing(16),
-                );
+    /// The one thing worth knowing first.
+    fn health(&self) -> (fn(&iced::Theme) -> iced::Color, &'static [u8], String) {
+        match (self.engine(), self.problem()) {
+            (Engine::Failed, _) => (style::failure, style::WARNING, self.shown.notice.clone()),
+            (_, Some(problem)) => (style::warning, style::WARNING, problem),
+            (Engine::Stopped, _) if self.shown.warning => {
+                (style::warning, style::WARNING, self.shown.notice.clone())
             }
-            page = page.push(list);
+            (Engine::Recording, _) => (
+                style::success,
+                style::CHECK,
+                "Recording is running well.".into(),
+            ),
+            (Engine::Starting, _) => (style::muted, style::CHECK, "Getting ready.".into()),
+            (Engine::Stopped, _) => (
+                style::muted,
+                style::CHECK,
+                "No problems. Instant replay is off.".into(),
+            ),
         }
-        let mut log = column![style::section("Recent events"), style::line()].spacing(10);
+    }
+
+    pub(super) fn diagnostics_view(&self) -> Element<'_, Message> {
+        let (color, icon, words) = self.health();
+        let mut page = column![
+            row![
+                style::title("Diagnostics").width(Length::Fill),
+                style::tip(
+                    style::action("Copy report", style::secondary).on_press(Message::CopyReport),
+                    "Leaves out your home folder's name",
+                    iced::widget::tooltip::Position::Left,
+                ),
+            ]
+            .align_y(iced::Alignment::Center),
+            container(
+                row![
+                    style::icon(icon, style::ICON, color),
+                    text(words)
+                        .width(Length::Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                ]
+                .spacing(12)
+                .align_y(iced::Alignment::Center)
+            )
+            .padding([18, 24])
+            .style(style::surface),
+        ]
+        .spacing(28);
+        let label_width = if self.wide() { 210 } else { 150 };
+        let entry = |label: String, value: &str| -> Element<'_, Message> {
+            row![
+                style::note(label).width(label_width),
+                text(value.to_owned())
+                    .size(style::SMALL)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(style::GROUP)
+            .into()
+        };
+        let mut log = column![].spacing(9);
         if self.shown.log.is_empty() {
-            log = log.push(style::note("Nothing logged since Lith started."));
+            log = log.push(style::note("Nothing has happened since Lith opened."));
         }
         for (time, message) in self.shown.log.iter().rev() {
-            log = log.push(
-                row![
-                    style::note(style::ago(*time)).width(80),
-                    text(message)
-                        .size(style::SMALL)
-                        .width(Length::Fill)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                ]
-                .spacing(16),
-            );
+            log = log.push(entry(style::ago(*time), message));
         }
-        page.push(log).into()
+        page = page.push(column![style::section("Recent events"), log].spacing(12));
+        for (title, rows) in self.diagnostic_sections() {
+            let rows = rows
+                .into_iter()
+                .map(|(label, value)| entry(label.into(), &value));
+            page = page.push(column![style::section(title), column(rows).spacing(9)].spacing(12));
+        }
+        page.into()
     }
 }
 

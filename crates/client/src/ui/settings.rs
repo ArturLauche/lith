@@ -1,10 +1,83 @@
 use super::{App, Field, Message, style};
 use crate::desktop::Behavior;
 use crate::recorder::{AudioTrackMode, BUFFER_BYTES};
-use iced::widget::{column, row, text};
+use iced::widget::{column, container, row, text};
 use iced::{Alignment, Element, Length};
 
 const PRESETS: [(&str, &str); 3] = [("Compact", "3000"), ("Balanced", "6000"), ("High", "12000")];
+const LENGTHS: &[&str] = &["15", "30", "60", "120", "300", "600"];
+const RESOLUTIONS: &[&str] = &["Source", "2560x1440", "1920x1080", "1280x720"];
+
+/// An encoder's stored name, shown in words.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Encoder(&'static str);
+
+const ENCODERS: &[Encoder] = if cfg!(windows) {
+    &[Encoder("Auto"), Encoder("NVENC"), Encoder("Software")]
+} else {
+    &[
+        Encoder("Auto"),
+        Encoder("VAAPI"),
+        Encoder("NVENC"),
+        Encoder("Software"),
+    ]
+};
+
+impl std::fmt::Display for Encoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            "VAAPI" => "AMD or Intel graphics (VAAPI)",
+            "NVENC" => "NVIDIA graphics (NVENC)",
+            "Software" => "Processor",
+            _ => "Automatic",
+        })
+    }
+}
+
+/// A stored value with the words shown for it.
+#[derive(Debug, Clone, PartialEq)]
+struct Choice {
+    value: String,
+    words: String,
+}
+
+impl std::fmt::Display for Choice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+/// Picker over common values that also shows a custom one.
+fn choice<'a>(
+    values: &[&str],
+    current: &str,
+    words: impl Fn(&str) -> String,
+    field: Field,
+) -> Element<'a, Message> {
+    let mut options: Vec<_> = values.iter().map(|value| value.to_string()).collect();
+    if !options
+        .iter()
+        .any(|value| value.eq_ignore_ascii_case(current))
+    {
+        options.insert(0, current.to_owned());
+    }
+    let options: Vec<_> = options
+        .into_iter()
+        .map(|value| Choice {
+            words: words(&value),
+            value,
+        })
+        .collect();
+    let selected = options
+        .iter()
+        .find(|choice| choice.value.eq_ignore_ascii_case(current))
+        .cloned();
+    style::select(options, selected, move |choice: Choice| {
+        Message::Field(field, choice.value)
+    })
+    .width(Length::Fill)
+    .into()
+}
 
 /// Seconds of video that fit the buffer when the requested length does not.
 fn history_limit(seconds: &str, kilobits: &str) -> Option<u64> {
@@ -30,7 +103,7 @@ where
             devices.iter().find(|device| is_selected(device)),
             on_selected,
         )
-        .placeholder("Select a device")
+        .placeholder("Choose a device")
         .width(Length::Fill)
         .into(),
         Some(Err(error)) => style::note(format!("Could not list devices: {error}"))
@@ -40,7 +113,7 @@ where
     };
     row![
         picker,
-        style::action("Refresh", style::secondary).on_press(refresh)
+        style::icon_button(style::REFRESH, "Look again", style::muted, Some(refresh))
     ]
     .spacing(8)
     .align_y(Alignment::Center)
@@ -54,160 +127,197 @@ impl App {
             .into()
     }
 
-    fn save_button(&self) -> Element<'_, Message> {
-        style::action(
-            if self.saving {
-                "Saving…"
-            } else {
-                "Save settings"
-            },
-            style::primary,
-        )
-        .on_press_maybe((!self.saving).then_some(Message::Apply))
-        .into()
+    /// The clip folder, with the desktop's own window to choose it where there is one.
+    fn folder_field(&self) -> Element<'_, Message> {
+        let field = self.field("Folder path", &self.form.output, Field::Output);
+        #[cfg(target_os = "linux")]
+        return row![
+            field,
+            style::icon_button(
+                style::FOLDER,
+                "Choose a folder",
+                style::body,
+                Some(Message::PickFolder)
+            )
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .into();
+        #[cfg(not(target_os = "linux"))]
+        field
     }
 
-    /// The negotiated source, with a way to ask for another screen where the desktop remembers one.
-    fn capture_source(&self) -> Element<'_, Message> {
-        let source = text(if self.shown.source.is_empty() {
-            "—"
-        } else {
-            &self.shown.source
+    /// A bar that appears while a page holds changes that are not saved yet.
+    pub(super) fn unsaved_bar(&self) -> Option<Element<'_, Message>> {
+        if !self.ready || self.form == super::Form::from(&self.prefs) {
+            return None;
+        }
+        let problem = self.form.preferences().err();
+        let words = text(match &problem {
+            Some(problem) => problem.clone(),
+            None if self.engine() != super::overview::Engine::Stopped
+                && self
+                    .form
+                    .preferences()
+                    .is_ok_and(|prefs| prefs.settings != self.prefs.settings) =>
+            {
+                "Recording changes start the next time you turn on instant replay.".into()
+            }
+            None => "You have unsaved changes.".into(),
         })
-        .size(style::SMALL);
+        .size(style::SMALL)
+        .width(Length::Fill)
+        .style(move |theme| text::Style {
+            color: Some(if problem.is_some() {
+                style::panel_live(theme)
+            } else {
+                style::on_container(theme)
+            }),
+        });
+        let valid = self.form.preferences().is_ok();
+        Some(
+            container(
+                row![
+                    words,
+                    style::action("Discard", style::on_hero).on_press(Message::DiscardChanges),
+                    style::action(
+                        if self.saving {
+                            "Saving…"
+                        } else {
+                            "Save changes"
+                        },
+                        style::primary
+                    )
+                    .on_press_maybe((valid && !self.saving).then_some(Message::Apply)),
+                ]
+                .spacing(style::NEAR)
+                .align_y(Alignment::Center),
+            )
+            .padding(iced::Padding::from([8, 8]).left(22))
+            .style(style::floating)
+            .into(),
+        )
+    }
+
+    /// The screen being recorded, with a way to pick another where the desktop remembers one.
+    fn capture_source(&self) -> Element<'_, Message> {
         #[cfg(windows)]
-        return source.into();
+        return style::note("Main display").into();
         #[cfg(unix)]
-        column![
-            source,
-            style::action("Choose a different screen", style::secondary)
-                .on_press(Message::ForgetScreen),
-        ]
-        .spacing(8)
-        .into()
+        style::action("Choose another screen", style::secondary)
+            .on_press(Message::ForgetScreen)
+            .into()
     }
 
     pub(super) fn recording_view(&self) -> Element<'_, Message> {
         let form = &self.form;
         let wide = self.wide();
-        let quality = row(PRESETS.map(|(name, bitrate)| {
-            style::action(
-                name,
-                if form.bitrate == bitrate {
-                    style::chosen
-                } else {
-                    style::secondary
-                },
-            )
-            .on_press(Message::Field(Field::Bitrate, bitrate.into()))
-            .into()
-        }))
-        .spacing(8);
-        let length_hint = match history_limit(&form.duration, &form.bitrate) {
-            Some(fits) => format!(
-                "At {} kbps the {} buffer holds about {fits} seconds, so clips end up shorter than requested. Lower the bitrate for more history.",
-                form.bitrate,
-                style::size(BUFFER_BYTES),
-            ),
-            None => "Seconds of gameplay kept ready to save, from 2 to 600.".into(),
-        };
-        let mut basics = column![
-            style::section("Capture"),
+        let replay = [
             style::setting(
-                "Capture source",
+                "Replay length",
+                match history_limit(&form.duration, &form.bitrate) {
+                    Some(fits) => format!(
+                        "At this quality only about {} fit. Choose a lower quality to keep more.",
+                        style::span(fits)
+                    ),
+                    None => "How far back a saved replay goes.".into(),
+                },
+                choice(
+                    LENGTHS,
+                    &form.duration,
+                    |seconds| {
+                        seconds.parse().map_or_else(
+                            |_| seconds.to_owned(),
+                            |seconds: u64| match seconds {
+                                60 => "1 minute".into(),
+                                seconds => style::span(seconds),
+                            },
+                        )
+                    },
+                    Field::Duration,
+                ),
+                wide,
+            ),
+            style::setting(
+                "Quality",
+                "Higher quality looks better in fast games and makes larger files.",
+                style::segments(
+                    PRESETS.map(|(name, bitrate)| (name, bitrate.to_owned())),
+                    &form.bitrate,
+                    |bitrate| Message::Field(Field::Bitrate, bitrate),
+                ),
+                wide,
+            ),
+            style::setting(
+                "Frame rate",
+                "60 looks smoother. 30 is easier on slower PCs.",
+                style::segments(
+                    [("30", "30"), ("60", "60"), ("120", "120")]
+                        .map(|(name, fps)| (name, fps.to_owned())),
+                    &form.fps,
+                    |fps| Message::Field(Field::Fps, fps),
+                ),
+                wide,
+            ),
+            style::setting(
+                "Screen",
                 if cfg!(windows) {
-                    "Lith records the primary display."
+                    "Lith records your main display."
                 } else {
                     "Your desktop asks once which screen to share, and Lith remembers it."
                 },
                 self.capture_source(),
                 wide,
             ),
-            style::setting(
-                "Quality",
-                "Higher quality uses more storage per second.",
-                quality,
-                wide
-            ),
-            style::setting(
-                "Replay length",
-                length_hint,
-                self.field("Seconds", &form.duration, Field::Duration),
-                wide,
-            ),
-            style::setting(
-                "Desktop audio",
-                "Everything you hear, or selected applications under Advanced.",
-                style::check(form.audio, "Record desktop audio").on_toggle(Message::Audio),
-                wide,
-            ),
-            style::setting(
+        ];
+
+        let mut sound = vec![style::switch(
+            "Record desktop sound",
+            "Games, music and voices you hear.",
+            form.audio,
+            Message::Audio,
+        )];
+        if form.audio {
+            sound.extend(self.sound_source(wide));
+        }
+        sound.push(style::switch(
+            "Record my microphone",
+            "",
+            form.microphone.enabled,
+            Message::Microphone,
+        ));
+        if form.microphone.enabled {
+            sound.push(style::setting(
                 "Microphone",
                 "",
-                style::check(form.microphone.enabled, "Record microphone")
-                    .on_toggle(Message::Microphone),
+                self.microphone_picker(),
                 wide,
-            ),
-        ];
-        if form.microphone.enabled {
-            basics = basics
-                .push(style::setting(
-                    "Microphone device",
-                    "",
-                    self.microphone_picker(),
-                    wide,
-                ))
-                .push(style::setting(
-                    "Start muted",
-                    "You can unmute from Overview while recording.",
-                    style::check(form.microphone.muted, "Mute microphone on next start")
-                        .on_toggle(Message::MicrophoneMute),
-                    wide,
-                ));
+            ));
+            let volume = form.microphone_volume.parse::<u8>().unwrap_or(100).min(100);
+            sound.push(style::setting(
+                "Microphone volume",
+                "Changes the recording only.",
+                row![
+                    style::slide(0..=100, volume, |volume: u8| {
+                        Message::Field(Field::MicrophoneVolume, volume.to_string())
+                    }),
+                    style::note(format!("{volume}%")).width(38),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                wide,
+            ));
+            sound.push(style::switch(
+                "Start with the microphone muted",
+                "You can unmute it on Overview at any time.",
+                form.microphone.muted,
+                Message::MicrophoneMute,
+            ));
         }
-
-        let mut advanced = column![
-            style::section("Advanced"),
-            style::setting(
-                "Frame rate",
-                "1 to 120 frames per second.",
-                self.field("FPS", &form.fps, Field::Fps),
-                wide,
-            ),
-            style::setting(
-                "Bitrate",
-                "500 to 100000 kbps. Quality presets set this value.",
-                self.field("kbps", &form.bitrate, Field::Bitrate),
-                wide,
-            ),
-            style::setting(
-                "Resolution",
-                "Source, or a size such as 1920x1080.",
-                self.field(
-                    "Source or WIDTHxHEIGHT",
-                    &form.resolution,
-                    Field::Resolution
-                ),
-                wide,
-            ),
-            style::setting(
-                "Encoder",
-                "Auto prefers your graphics card.",
-                style::select(
-                    if cfg!(windows) {
-                        &["Auto", "Software", "NVENC"][..]
-                    } else {
-                        &["Auto", "Software", "VAAPI", "NVENC"][..]
-                    },
-                    Some(form.encoder.as_str()),
-                    |value| Message::Field(Field::Encoder, value.into()),
-                )
-                .width(Length::Fill),
-                wide,
-            ),
-            style::setting(
-                "Audio tracks",
-                "Separate tracks can be mixed later in Studio.",
+        if form.audio && form.microphone.enabled {
+            sound.push(style::setting(
+                "Sound tracks",
+                "Separate tracks let you change each volume later in Studio.",
                 style::select(
                     [
                         AudioTrackMode::Mixed,
@@ -219,27 +329,96 @@ impl App {
                 )
                 .width(Length::Fill),
                 wide,
-            ),
-        ];
-        if form.microphone.enabled {
-            advanced = advanced.push(style::setting(
-                "Microphone volume",
-                "0 to 100 percent.",
-                self.field("0–100", &form.microphone_volume, Field::MicrophoneVolume),
-                wide,
             ));
         }
-        column![
-            style::header(
-                "Recording",
-                "Changes apply the next time the buffer starts.",
-                self.save_button(),
-            ),
-            basics,
-            self.desktop_audio(advanced),
+
+        let mut page = column![
+            style::title("Recording"),
+            style::group("Replay", replay),
+            style::group("Sound", sound),
         ]
-        .spacing(28)
-        .into()
+        .spacing(28);
+        page = page.push(
+            iced::widget::button(
+                row![
+                    style::section("Advanced").width(Length::Fill),
+                    style::icon(
+                        if self.advanced {
+                            style::DOWN
+                        } else {
+                            style::RIGHT
+                        },
+                        style::ICON,
+                        style::muted
+                    ),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 0])
+            .style(style::plain)
+            .on_press(Message::Advanced(!self.advanced)),
+        );
+        if self.advanced {
+            let video = [
+                style::setting(
+                    "Record with",
+                    "Automatic uses your graphics card when it can, which costs games the least.",
+                    style::select(
+                        ENCODERS,
+                        ENCODERS
+                            .iter()
+                            .find(|encoder| encoder.0 == form.encoder)
+                            .copied(),
+                        |encoder: Encoder| Message::Field(Field::Encoder, encoder.0.into()),
+                    )
+                    .width(Length::Fill),
+                    wide,
+                ),
+                style::setting(
+                    "Resolution",
+                    "A smaller picture makes smaller files.",
+                    choice(
+                        RESOLUTIONS,
+                        &form.resolution,
+                        |size| {
+                            if size.eq_ignore_ascii_case("source") {
+                                "Same as the screen".into()
+                            } else {
+                                size.replace('x', " × ")
+                            }
+                        },
+                        Field::Resolution,
+                    ),
+                    wide,
+                ),
+                style::setting(
+                    "Custom resolution",
+                    "Width and height, such as 1600x900, or Source.",
+                    self.field("Source", &form.resolution, Field::Resolution),
+                    wide,
+                ),
+                style::setting(
+                    "Exact replay length",
+                    "2 to 600 seconds.",
+                    self.field("Seconds", &form.duration, Field::Duration),
+                    wide,
+                ),
+                style::setting(
+                    "Exact frame rate",
+                    "1 to 120 frames per second.",
+                    self.field("Frames per second", &form.fps, Field::Fps),
+                    wide,
+                ),
+                style::setting(
+                    "Bitrate",
+                    "500 to 100000 kbps. The quality choices above set 3000, 6000 and 12000.",
+                    self.field("kbps", &form.bitrate, Field::Bitrate),
+                    wide,
+                ),
+            ];
+            page = page.push(style::group("", video));
+        }
+        page.into()
     }
 
     #[cfg(windows)]
@@ -277,62 +456,67 @@ impl App {
         }
     }
 
+    /// Which sounds are recorded, once desktop sound is on.
     #[cfg(windows)]
-    fn desktop_audio<'a>(
-        &'a self,
-        advanced: iced::widget::Column<'a, Message>,
-    ) -> iced::widget::Column<'a, Message> {
-        advanced.push(style::setting(
-            "Playback device",
-            "The device whose sound is recorded.",
+    fn sound_source(&self, wide: bool) -> Vec<Element<'_, Message>> {
+        vec![style::setting(
+            "Speakers or headphones",
+            "Lith records what this device plays.",
             devices(
                 &self.audio_devices,
                 |device| device.id == self.form.audio_source,
                 |device| Message::Field(Field::AudioSource, device.id),
                 Message::RefreshAudio,
             ),
-            self.wide(),
-        ))
+            wide,
+        )]
     }
 
+    /// Which sounds are recorded, once desktop sound is on.
     #[cfg(unix)]
-    fn desktop_audio<'a>(
-        &'a self,
-        advanced: iced::widget::Column<'a, Message>,
-    ) -> iced::widget::Column<'a, Message> {
+    fn sound_source(&self, wide: bool) -> Vec<Element<'_, Message>> {
         use crate::recorder::LinuxAudioMode;
         let form = &self.form;
-        let wide = self.wide();
         let selected_only = form.linux_audio_mode == LinuxAudioMode::SelectedApplications;
-        let advanced = advanced.push(style::setting(
-            "Desktop audio mode",
-            "Record the whole desktop or only the applications you pick.",
-            style::select(
-                ["Monitor", "Selected applications"],
-                Some(if selected_only {
-                    "Selected applications"
-                } else {
-                    "Monitor"
-                }),
-                |mode| Message::LinuxAudioMode(mode.into()),
-            )
-            .width(Length::Fill),
+        let mode = style::setting(
+            "Which sounds",
+            "Choose apps to keep music or voice chat out of your clips.",
+            style::segments(
+                [("Everything", false), ("Chosen apps", true)],
+                &selected_only,
+                |selected| {
+                    Message::LinuxAudioMode(
+                        if selected {
+                            "Selected applications"
+                        } else {
+                            "Monitor"
+                        }
+                        .into(),
+                    )
+                },
+            ),
             wide,
-        ));
+        );
         if !selected_only {
-            return advanced.push(style::setting(
-                "Monitor source",
-                "PulseAudio source name. @DEFAULT_MONITOR@ follows the default output.",
-                self.field("PulseAudio source", &form.audio_source, Field::AudioSource),
-                wide,
-            ));
+            let mut items = vec![mode];
+            if self.advanced {
+                items.push(style::setting(
+                    "Sound source",
+                    "@DEFAULT_MONITOR@ follows your current speakers. PulseAudio source names work too.",
+                    self.field("PulseAudio source", &form.audio_source, Field::AudioSource),
+                    wide,
+                ));
+            }
+            return items;
         }
 
         let mut list = column![].spacing(10);
         match &self.audio_applications {
             Some(Ok(applications)) => {
                 if applications.is_empty() {
-                    list = list.push(style::note("No application is playing audio right now."));
+                    list = list.push(style::note(
+                        "Start the app you want and let it play something, then look again.",
+                    ));
                 }
                 for application in applications {
                     if application.stable {
@@ -340,7 +524,7 @@ impl App {
                         list = list.push(
                             style::check(
                                 form.selected_audio_applications.contains(&id),
-                                format!("{} · {id}", application.name),
+                                application.name.clone(),
                             )
                             .on_toggle(move |included| {
                                 Message::AudioApplication(id.clone(), included)
@@ -348,18 +532,16 @@ impl App {
                         );
                     } else {
                         list = list.push(style::note(format!(
-                            "{} · no stable application ID",
+                            "{} cannot be recognized again, so it cannot be chosen",
                             application.name
                         )));
                     }
                 }
             }
             Some(Err(error)) => {
-                list = list.push(style::note(format!(
-                    "Could not discover playback apps: {error}"
-                )));
+                list = list.push(style::note(format!("Could not list apps: {error}")));
             }
-            None => list = list.push(style::note("Discovering playback applications…")),
+            None => list = list.push(style::note("Looking for apps that play sound…")),
         }
         for id in &form.selected_audio_applications {
             let label = match &self.audio_applications {
@@ -370,187 +552,165 @@ impl App {
                 {
                     continue;
                 }
-                Some(Ok(_)) => format!("Not running · {id}"),
-                _ => format!("Not verified · {id}"),
+                _ => format!("{id}, not playing now"),
             };
             list = list.push(
                 row![
                     style::note(label).width(Length::Fill),
-                    style::action("Clear", style::link)
-                        .padding(0)
-                        .on_press(Message::ClearAudioApplication(id.clone())),
+                    style::text_link("Remove").on_press(Message::ClearAudioApplication(id.clone())),
                 ]
                 .spacing(8),
             );
         }
         list = list.push(
-            style::action("Refresh", style::secondary).on_press(Message::RefreshApplications),
+            style::action("Look again", style::secondary).on_press(Message::RefreshApplications),
         );
-        advanced.push(style::setting(
-            "Recorded applications",
-            if form.selected_audio_applications.is_empty() {
-                "No application is selected, so recordings will contain silence."
-            } else {
-                "Only these applications are recorded; there is no monitor fallback."
-            },
-            list,
-            wide,
-        ))
+        vec![
+            mode,
+            style::setting(
+                "Apps to record",
+                if form.selected_audio_applications.is_empty() {
+                    "Choose at least one app, or clips will have no desktop sound."
+                } else {
+                    "Only these apps are recorded."
+                },
+                container(list).width(Length::Fill),
+                wide,
+            ),
+        ]
     }
 
     pub(super) fn settings_view(&self) -> Element<'_, Message> {
         let form = &self.form;
         let wide = self.wide();
-        let binding = if cfg!(windows) || self.shown.shortcut_hint.is_empty() {
-            self.shown.shortcut.clone()
-        } else {
-            format!(
-                "Bound to {}. {}",
-                self.shown.shortcut_hint, self.shown.shortcut
-            )
-        };
-        let storage = column![
-            style::section("Storage"),
+        let clips = [
             style::setting(
                 "Clip folder",
-                "Saved replays and exports go here.",
-                self.field("Folder path", &form.output, Field::Output),
+                "Replays and exports are saved here.",
+                self.folder_field(),
                 wide,
             ),
             style::setting(
-                "Clip name prefix",
-                "Letters, digits, underscores or hyphens.",
-                self.field("Prefix", &form.prefix, Field::Prefix),
+                "File names start with",
+                "Letters, digits, hyphens or underscores.",
+                self.field("lith", &form.prefix, Field::Prefix),
                 wide,
             ),
             style::setting(
-                "Export presets",
-                "Smart Export sizes in MB, separated by commas.",
+                "Sizes for smaller copies",
+                "In MB, separated by commas.",
                 self.field("8, 10, 25", &form.export_presets, Field::ExportPresets),
                 wide,
             ),
-            style::setting(
-                "Live buffer",
-                "Kept outside the clip folder. Exports need additional space.",
-                text(format!(
-                    "{} of {}",
-                    style::size(self.shown.buffer_bytes),
-                    style::size(BUFFER_BYTES)
-                ))
-                .size(style::SMALL),
-                wide,
-            ),
         ];
-        let mut shortcuts = column![
-            style::section("Shortcuts"),
+
+        let mut shortcuts = vec![
             style::setting(
-                "Save replay",
-                binding,
+                "Save a replay from anywhere",
+                if cfg!(windows) || self.shown.shortcut_hint.is_empty() {
+                    if cfg!(windows) {
+                        "Works while instant replay is on.".into()
+                    } else {
+                        "Your desktop may ask you to confirm it when instant replay turns on."
+                            .to_owned()
+                    }
+                } else {
+                    format!("Your desktop assigned {}.", self.shown.shortcut_hint)
+                },
                 self.field("Ctrl+Shift+F9", &form.shortcut, Field::Shortcut),
                 wide,
             ),
-            style::setting(
+            style::fact(
                 "Inside Lith",
-                "Ctrl+1 to 6 switches pages. Ctrl+R starts or stops the buffer on Overview. Ctrl+S saves a replay, or your settings on Recording and Settings. Ctrl+F searches clips.",
-                row![],
-                wide,
+                "Ctrl+1 to Ctrl+6 change pages. Ctrl+R turns instant replay on or off on Overview. Ctrl+S saves a replay, or your changes on this page.",
             ),
         ];
         if cfg!(unix) {
-            shortcuts = shortcuts.push(style::setting(
-                "Command line",
-                "Works with any desktop's own shortcut settings.",
-                text("lith-client save").size(style::SMALL),
+            shortcuts.push(style::setting(
+                "Shortcut does not work?",
+                "Add one in your desktop's keyboard settings that runs this command.",
+                row![
+                    text("lith-client save").size(style::SMALL),
+                    style::action("Copy", style::secondary).on_press(Message::CopyCommand),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
                 wide,
             ));
         }
+
         let behavior = form.behavior;
-        let mut feedback = column![
-            style::check(behavior.sound, "Play a short sound")
-                .on_toggle(move |sound| Message::Behavior(Behavior { sound, ..behavior })),
-        ]
-        .spacing(10);
-        let mut startup = column![].spacing(10);
+        let with = move |change: fn(&mut Behavior, bool)| {
+            move |on| {
+                let mut behavior = behavior;
+                change(&mut behavior, on);
+                Message::Behavior(behavior)
+            }
+        };
+        let mut startup = Vec::new();
         if cfg!(target_os = "linux") {
-            feedback = feedback.push(
-                style::check(behavior.notify, "Show a notification")
-                    .on_toggle(move |notify| Message::Behavior(Behavior { notify, ..behavior })),
-            );
-            startup = startup.push(
-                style::check(behavior.start_at_login, "Open Lith at login").on_toggle(
-                    move |start_at_login| {
-                        Message::Behavior(Behavior {
-                            start_at_login,
-                            ..behavior
-                        })
-                    },
-                ),
-            );
+            startup.push(style::switch(
+                "Open Lith at login",
+                "It starts in the tray, without a window.",
+                behavior.start_at_login,
+                with(|behavior, on| behavior.start_at_login = on),
+            ));
         }
-        startup = startup.push(
-            style::check(behavior.start_buffer, "Start the buffer when Lith opens").on_toggle(
-                move |start_buffer| {
-                    Message::Behavior(Behavior {
-                        start_buffer,
-                        ..behavior
-                    })
-                },
-            ),
-        );
-        let background = column![
-            style::section("Background"),
-            style::setting(
-                "Startup",
-                if cfg!(target_os = "linux") {
-                    "At login, Lith opens in the tray without its window."
-                } else {
-                    ""
-                },
-                startup,
-                wide,
-            ),
-            style::setting(
-                "When a replay is saved",
-                "The sound is also heard in recordings of desktop audio.",
-                feedback,
-                wide,
-            ),
-        ];
-        let appearance = column![
-            style::section("Appearance"),
+        startup.push(style::switch(
+            "Turn on instant replay when Lith opens",
+            "",
+            behavior.start_buffer,
+            with(|behavior, on| behavior.start_buffer = on),
+        ));
+        startup.push(style::switch(
+            "Play a sound when a replay is saved",
+            "It can be heard in recordings of desktop sound.",
+            behavior.sound,
+            with(|behavior, on| behavior.sound = on),
+        ));
+        if cfg!(target_os = "linux") {
+            startup.push(style::switch(
+                "Show a notification when a replay is saved",
+                "",
+                behavior.notify,
+                with(|behavior, on| behavior.notify = on),
+            ));
+        }
+
+        let appearance = [
             style::setting(
                 "Theme",
                 "",
-                style::select(
-                    ["System", "Dark", "Light"],
-                    Some(form.mode.as_str()),
-                    |mode| Message::Mode(mode.into()),
-                )
-                .width(Length::Fill),
+                style::segments(
+                    ["System", "Dark", "Light"].map(|mode| (mode, mode.to_owned())),
+                    &form.mode,
+                    Message::Mode,
+                ),
                 wide,
             ),
             style::setting(
-                "Accent",
+                "Accent color",
                 "",
-                style::select(
-                    ["Lavender", "Blue", "Teal"],
-                    Some(form.accent.as_str()),
-                    |accent| Message::Accent(accent.into()),
-                )
-                .width(Length::Fill),
+                style::segments(
+                    ["Lavender", "Blue", "Teal"].map(|accent| (accent, accent.to_owned())),
+                    &form.accent,
+                    Message::Accent,
+                ),
                 wide,
+            ),
+            style::switch(
+                "Reduce motion",
+                "Keeps the recording light steady instead of blinking.",
+                form.reduce_motion,
+                Message::ReduceMotion,
             ),
         ];
         column![
-            style::header(
-                "Settings",
-                "Storage, shortcuts, background and appearance.",
-                self.save_button(),
-            ),
-            storage,
-            shortcuts,
-            background,
-            appearance,
+            style::title("Settings"),
+            style::group("Clips", clips),
+            style::group("Shortcuts", shortcuts),
+            style::group("Startup and alerts", startup),
+            style::group("Appearance", appearance),
         ]
         .spacing(28)
         .into()

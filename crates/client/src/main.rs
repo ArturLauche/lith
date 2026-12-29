@@ -71,13 +71,20 @@ pub struct Status {
     pub log: VecDeque<(u64, String)>,
     /// Whether a tray icon can bring the window back.
     pub tray: bool,
+    /// When the desktop's tray went away; it often returns within seconds.
+    pub tray_lost: Option<std::time::Instant>,
+    /// Set after Quit, while recordings are being finished.
+    pub closing: bool,
     /// Asks from the tray or a second launch, waiting for the interface.
     pub requests: Vec<Request>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
+    /// Bring the window to the front.
     Show,
+    /// Open the window only if it is hidden.
+    Reveal,
     Start,
     Quit,
 }
@@ -150,9 +157,9 @@ fn main() -> iced::Result {
     }
     // One copy runs at a time; opening Lith again brings its window back.
     #[cfg(unix)]
-    if ask_running(b"show\n").is_ok() {
+    let Some(lock) = claim_instance() else {
         return Ok(());
-    }
+    };
     let (sender, receiver) = mpsc::unbounded_channel();
     let status = Arc::new(Mutex::new(Status {
         state: "Stopped".into(),
@@ -171,12 +178,52 @@ fn main() -> iced::Result {
         )) {
             backend_status.lock().unwrap().warn(e.to_string());
         }
+        // Held until every recording is finished, so a new copy cannot start before that.
+        #[cfg(unix)]
+        drop(lock);
     });
     let result = ui::run(sender.clone(), status, background);
     let _ = sender.send(Command::Shutdown);
     drop(sender);
     let _ = backend.join();
     result
+}
+
+/// Take the lock that only one copy of Lith holds, or show the copy that has it.
+#[cfg(unix)]
+fn claim_instance() -> Option<Option<std::fs::File>> {
+    let open = || {
+        let path = recorder::socket_path()?.with_extension("lock");
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    };
+    // Without a runtime directory there is no lock to share, but recording can still work.
+    let Ok(lock) = open() else {
+        return Some(None);
+    };
+    // The other copy may be starting, or finishing a recording after Quit.
+    for attempt in 0..20 {
+        if lock.try_lock().is_ok() {
+            return Some(Some(lock));
+        }
+        if ask_running(b"show\n").is_ok() {
+            return None;
+        }
+        if attempt < 19 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    eprintln!("Lith is still finishing a recording. Open it again in a moment.");
+    if let Ok(runtime) = tokio::runtime::Runtime::new() {
+        runtime.block_on(desktop::notify(
+            "Lith is still closing",
+            "It is finishing a recording. Open it again in a moment.",
+        ));
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -214,13 +261,6 @@ async fn socket_server(
     status: Arc<Mutex<Status>>,
 ) -> io::Result<()> {
     let path = recorder::socket_path()?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension("lock"))?;
-    lock.try_lock()
-        .map_err(|e| io::Error::other(format!("Cannot claim Lith command socket: {e}")))?;
     if path.exists() {
         match tokio::net::UnixStream::connect(&path).await {
             Ok(_) => {
@@ -281,8 +321,13 @@ async fn socket_server(
                     }
                 }
                 Ok(Ok(_)) if &request == b"show\n" => {
-                    status.lock().unwrap().requests.push(Request::Show);
-                    "OK shown\n".into()
+                    let mut status = status.lock().unwrap();
+                    if status.closing {
+                        "ERR Lith is closing\n".into()
+                    } else {
+                        status.requests.push(Request::Show);
+                        "OK shown\n".into()
+                    }
                 }
                 _ => "ERR unknown command\n".into(),
             };
@@ -491,8 +536,15 @@ fn recover_recordings(settings: &Settings, status: Arc<Mutex<Status>>) {
         for result in recorder::session::recover(&output, &prefix) {
             let mut status = status.lock().unwrap();
             match result {
-                Ok(clip) => {
-                    status.note(format!("Recovered {}", clip.display()));
+                Ok((clip, damaged)) => {
+                    match damaged {
+                        None => status.note(format!("Recovered {}", clip.display())),
+                        Some(folder) => status.warn(format!(
+                            "Recovered {} up to a damaged part. The remaining footage is in {}",
+                            clip.display(),
+                            folder.display()
+                        )),
+                    }
                     status.export_revision = status.export_revision.wrapping_add(1);
                 }
                 Err(error) => status.warn(format!("Could not recover a recording: {error}")),
@@ -551,7 +603,7 @@ async fn start_tray(
     }
     if background {
         // Without a tray icon the window is the only way to reach Lith.
-        status.lock().unwrap().requests.push(Request::Show);
+        status.lock().unwrap().requests.push(Request::Reveal);
     }
     None
 }
@@ -713,7 +765,7 @@ async fn run_backend(
                                 match active.map(|rec| rec.lock().unwrap().start_recording()) {
                                     Some(Ok(started)) => recording = Some(started),
                                     Some(Err(error)) => status.lock().unwrap().warn(format!("Could not start recording: {error}")),
-                                    None => status.lock().unwrap().note("Start the buffer before recording"),
+                                    None => status.lock().unwrap().note("Turn on instant replay before recording"),
                                 }
                             }
                         }
@@ -739,6 +791,7 @@ async fn run_backend(
                         Some(Command::Save(reply)) => {
                             if export.as_ref().is_some_and(|job| !job.is_finished()) {
                                 status.lock().unwrap().note("Export already in progress");
+                                tokio::spawn(behavior.report_save(Err("Another replay is still being saved.".into())));
                                 if let Some(reply) = reply { let _ = reply.send(Err("export already in progress".into())); }
                             } else if let Some(rec) = recorder.as_ref().cloned() {
                                 let status = status.clone();
@@ -786,16 +839,19 @@ async fn run_backend(
                                     let result = result.map(|(path, _)| path);
                                     let report = result.clone().map(|path| path.file_name().unwrap_or_default().to_string_lossy().into_owned());
                                     if let Some(reply) = reply { let _ = reply.send(result); }
-                                    behavior.report_save(report).await;
+                                    // A slow notification must not delay the next save.
+                                    tokio::spawn(behavior.report_save(report));
                                 }));
                             } else {
-                                status.lock().unwrap().note("Buffer is stopped");
-                                tokio::spawn(behavior.report_save(Err("The replay buffer is stopped.".into())));
-                                if let Some(reply) = reply { let _ = reply.send(Err("buffer is stopped".into())); }
+                                status.lock().unwrap().note("Instant replay is off, so nothing was saved");
+                                tokio::spawn(behavior.report_save(Err("Instant replay is off.".into())));
+                                if let Some(reply) = reply { let _ = reply.send(Err("instant replay is off".into())); }
                             }
                         }
-                        Some(Command::Shutdown) => break,
-                        None => break,
+                        Some(Command::Shutdown) | None => {
+                            status.lock().unwrap().closing = true;
+                            break;
+                        }
                     },
                     result = async { (&mut starting.as_mut().unwrap().1).await }, if starting.is_some() => {
                         let (_, _, _trigger) = starting.take().unwrap();
@@ -847,7 +903,15 @@ async fn run_backend(
                                 }
                             }
                             Ok(None) => status.lock().unwrap().state = "Stopped".into(),
-                            Err(e) => { let mut state = status.lock().unwrap(); state.state = "Stopped".into(); state.warn(e); }
+                            Err(e) => {
+                                if behavior.notify {
+                                    let message = e.clone();
+                                    tokio::spawn(async move { desktop::notify("Instant replay did not start", &message).await });
+                                }
+                                let mut state = status.lock().unwrap();
+                                state.state = "Stopped".into();
+                                state.warn(e);
+                            }
                         }
                     }
                     _ = tick.tick() => {
@@ -899,7 +963,15 @@ async fn run_backend(
                             if let Some(task) = tray_task.take_if(|task| task.is_finished()) {
                                 tray = task.await.ok().flatten();
                             }
-                            let view = tray::View::from(&*status.lock().unwrap());
+                            let view = {
+                                let mut status = status.lock().unwrap();
+                                if status.tray_lost.is_some_and(|lost| lost.elapsed() > Duration::from_secs(10)) {
+                                    status.tray_lost = None;
+                                    status.tray = false;
+                                    status.requests.push(Request::Reveal);
+                                }
+                                tray::View::from(&*status)
+                            };
                             if let Some(tray) = &tray && view != tray_view {
                                 tray_view = view.clone();
                                 tray.update(|tray| tray.view = view).await;

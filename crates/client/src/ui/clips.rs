@@ -1,13 +1,11 @@
-use super::{App, Message, clip_date, clip_name, library, library::Clip, style};
-use iced::widget::{column, container, image, row, sensor, stack, text};
+use super::{App, Message, clip_name, library, library::Clip, style};
+use iced::widget::{column, container, image, row, sensor, space, stack, text};
 use iced::{Alignment, Element, Length};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(super) const GAP: f32 = 20.0;
-/// Name and metadata lines below a thumbnail.
-const CAPTION: f32 = 50.0;
-const DETAILS: f32 = 300.0;
+pub(super) const GAP: f32 = 16.0;
+const DETAILS: f32 = 340.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum GameFilter {
@@ -20,7 +18,7 @@ impl std::fmt::Display for GameFilter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::All => "All games",
-            Self::Uncategorized => "Uncategorized",
+            Self::Uncategorized => "No game",
             Self::Named(name) => name,
         })
     }
@@ -73,6 +71,7 @@ fn filter<'a>(
             (!favorites || clip.favorite)
                 && (*game == GameFilter::All || *game == GameFilter::of(clip))
                 && (clip_name(&clip.path).to_lowercase().contains(&query)
+                    || title(clip).to_lowercase().contains(&query)
                     || clip
                         .category
                         .as_deref()
@@ -81,7 +80,7 @@ fn filter<'a>(
         .collect();
     match sort {
         "Oldest" => clips.reverse(),
-        "Name" => clips.sort_by_cached_key(|clip| clip_name(&clip.path).to_lowercase()),
+        "Name" => clips.sort_by_cached_key(|clip| title(clip).to_lowercase()),
         "Largest" => clips.sort_by_key(|clip| std::cmp::Reverse(clip.size)),
         _ => {}
     }
@@ -93,7 +92,7 @@ pub(super) fn card_width(width: f32, columns: usize) -> f32 {
 }
 
 fn column_count(width: f32) -> usize {
-    (((width + GAP) / (200.0 + GAP)) as usize).max(1)
+    (((width + GAP) / (250.0 + GAP)) as usize).max(1)
 }
 
 impl App {
@@ -109,7 +108,7 @@ impl App {
 
     /// Whether the details pane fits beside the grid instead of replacing it.
     fn split_details(&self) -> bool {
-        self.content_width() >= 700.0
+        self.content_width() >= 720.0
     }
 
     /// Width available to the grid, without its scrollbar.
@@ -117,7 +116,7 @@ impl App {
         self.content_width()
             - 14.0
             - if self.selected.is_some() && self.split_details() {
-                DETAILS + 28.0
+                DETAILS + 20.0
             } else {
                 0.0
             }
@@ -131,7 +130,7 @@ impl App {
     pub(super) fn grid_offset(&self, index: usize) -> f32 {
         let columns = self.grid_columns();
         let thumbnail = card_width(self.grid_width(), columns) * 9.0 / 16.0;
-        (index / columns) as f32 * (thumbnail + CAPTION + GAP)
+        (index / columns) as f32 * (thumbnail + GAP)
     }
 
     /// A 16:9 preview that asks for its image only while it is on screen.
@@ -141,19 +140,14 @@ impl App {
             Some(Ok(preview)) => image(preview.image.clone())
                 .width(width)
                 .height(height)
-                .border_radius(6)
+                .border_radius(style::RADIUS_PICTURE)
                 .into(),
             state => container(
-                style::note(if state.is_some() && width > 120.0 {
-                    "Preview unavailable"
-                } else {
-                    ""
-                })
-                .size(style::TINY),
+                style::note(if state.is_some() { "No preview" } else { "" }).size(style::TINY),
             )
             .center_x(width)
             .center_y(height)
-            .style(style::surface)
+            .style(style::placeholder)
             .into(),
         };
         sensor(content)
@@ -166,146 +160,208 @@ impl App {
             .into()
     }
 
+    /// A clip as its picture, with what it is written on it. Pointing at it offers its actions.
     pub(super) fn clip_card(&self, clip: &Clip, width: f32) -> Element<'_, Message> {
-        let height = width * 9.0 / 16.0;
-        let mut layers = stack![self.thumbnail(&clip.path, width)];
+        let height = (width * 9.0 / 16.0).round();
+        let in_library = self.tab == super::Tab::Clips;
+        let selecting = in_library && self.selecting;
+        let marked = in_library && self.marked.contains(&clip.path);
+        let open = in_library && !selecting && self.selected.as_ref() == Some(&clip.path);
+        let hovered = self.hovered.as_ref() == Some(&clip.path);
+        let large = width > 420.0;
+        let name = title(clip);
+
+        let mut about = row![].spacing(8).align_y(Alignment::Center);
+        if let Some(game) = &clip.category {
+            about = about.push(style::monogram(game, if large { 26.0 } else { 20.0 }));
+        }
+        let mut words = style::ago(clip.date);
+        // A title that is the game already says which game it was.
+        if let Some(game) = clip.category.as_ref().filter(|game| **game != name) {
+            words = format!("{game}, {words}");
+        }
+        about = about.push(
+            text(words)
+                .size(if large { style::SMALL } else { style::TINY })
+                .wrapping(text::Wrapping::None),
+        );
+        let caption = column![
+            text(name)
+                .size(if large { 25.0 } else { 16.0 })
+                .font(style::STRONG)
+                .wrapping(text::Wrapping::None),
+            about,
+        ]
+        .spacing(if large { 7 } else { 4 });
+
+        let mut corner = row![space().width(Length::Fill)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        if selecting {
+            corner = row![
+                container(if marked {
+                    Element::from(style::icon(style::CHECK, 18.0, style::on_accent))
+                } else {
+                    space().width(18).height(18).into()
+                })
+                .padding(4)
+                .style(move |theme| style::mark(theme, marked)),
+                space().width(Length::Fill)
+            ];
+        } else if clip.favorite && !hovered {
+            corner = corner.push(
+                container(style::icon(style::STAR, 14.0, style::favorite))
+                    .padding(6)
+                    .style(style::badge),
+            );
+        }
         if let Some(Ok(preview)) = self.previews.get(&clip.path)
             && let Some(seconds) = preview.seconds
+            && (!hovered || selecting)
         {
-            layers = layers.push(
+            corner = corner.push(
                 container(
-                    container(text(style::clock(seconds)).size(style::TINY))
-                        .padding([3, 8])
-                        .style(style::badge),
+                    text(style::clock(seconds))
+                        .size(style::TINY)
+                        .font(style::MEDIUM),
                 )
-                .padding(9)
-                .align_right(width)
-                .align_bottom(height),
+                .padding([4, 10])
+                .style(style::badge),
             );
         }
-        if clip.favorite {
+        if hovered && !selecting {
+            let idle = !self.acting && !self.loading;
+            let act = |icon, hint: &'static str, message: Message| {
+                style::picture_button(icon, hint, idle.then_some(message))
+            };
+            corner = corner
+                .push(act(
+                    if clip.favorite {
+                        style::STAR
+                    } else {
+                        style::STAR_OUTLINE
+                    },
+                    if clip.favorite {
+                        "Remove from favorites"
+                    } else {
+                        "Add to favorites"
+                    },
+                    Message::FavoriteClip(clip.path.clone(), !clip.favorite),
+                ))
+                .push(act(
+                    style::SCISSORS,
+                    "Edit",
+                    Message::EditClip(clip.path.clone()),
+                ));
+        }
+
+        let mut layers = stack![
+            self.thumbnail(&clip.path, width),
+            container(space())
+                .width(width)
+                .height(height)
+                .style(style::scrim),
+            container(column![corner, space().height(Length::Fill), caption])
+                .width(width)
+                .height(height)
+                .padding(if large { 18 } else { 12 })
+                .clip(true)
+                .style(|_| container::Style {
+                    text_color: Some(style::on_picture(&iced::Theme::Dark)),
+                    ..Default::default()
+                }),
+        ];
+        if hovered && !selecting {
+            // The play button grows out of the middle.
+            let grown = self.motion.hover.interpolate(0.7, 1.0, self.motion.now);
+            let size: f32 = (if large { 76.0 } else { 54.0 }) * grown;
             layers = layers.push(
                 container(
-                    container(style::icon(style::STAR, 13.0, style::accent))
-                        .padding(4)
-                        .style(style::badge),
+                    iced::widget::button(
+                        container(style::icon(style::PLAY, size * 0.44, style::on_accent))
+                            .center(Length::Fill),
+                    )
+                    .padding(0)
+                    .width(size)
+                    .height(size)
+                    .style(style::primary)
+                    .on_press(Message::Open(clip.path.clone())),
                 )
-                .padding(9)
-                .align_right(width),
+                .center_x(width)
+                .center_y(height),
             );
         }
-        if self.tab == super::Tab::Clips && self.selected.as_ref() == Some(&clip.path) {
+        if marked || open {
             layers = layers.push(
-                container(iced::widget::space())
+                container(space())
                     .width(width)
                     .height(height)
                     .style(style::selection),
             );
         }
-        let one_line = |content| container(content).width(width).clip(true);
-        let details = format!(
-            "{}{} · {}",
-            clip.category
-                .as_ref()
-                .map_or_else(String::new, |category| format!("{category} · ")),
-            style::ago(clip.date),
-            style::size(clip.size),
-        );
-        iced::widget::button(
-            column![
-                layers,
-                column![
-                    one_line(text(clip_stem(&clip.path)).wrapping(text::Wrapping::None)),
-                    one_line(style::note(details).wrapping(text::Wrapping::None)),
-                ]
-                .spacing(3),
-            ]
-            .spacing(9),
-        )
-        .padding(0)
-        .width(width)
-        .height(height + CAPTION)
-        .style(style::plain)
-        .on_press(Message::Select(clip.path.clone()))
-        .into()
+        iced::widget::mouse_area(layers)
+            .on_press(Message::Select(clip.path.clone()))
+            .on_double_click(Message::Open(clip.path.clone()))
+            .on_enter(Message::Hover(clip.path.clone()))
+            .on_exit(Message::Unhover(clip.path.clone()))
+            .interaction(iced::mouse::Interaction::Pointer)
+            .into()
     }
 
     pub(super) fn clips_view(&self) -> Element<'_, Message> {
         let clips = self.filtered_clips();
         let split = self.split_details();
-        let folder = style::action("Open folder", style::secondary)
-            .on_press(Message::Open(self.prefs.settings.output.clone()));
         let total: u64 = clips.iter().map(|clip| clip.size).sum();
-        let header = style::header(
-            "Clips",
-            if self.loading && self.clips.is_empty() {
-                "Loading clips…".into()
-            } else {
-                format!(
-                    "{} clip{} · {}",
-                    clips.len(),
-                    if clips.len() == 1 { "" } else { "s" },
-                    style::size(total)
-                )
-            },
-            folder,
-        );
+        let count = if self.loading && self.clips.is_empty() {
+            "Loading…".into()
+        } else {
+            format!("{}, {}", clip_count(clips.len()), style::size(total))
+        };
+        let header = row![
+            style::title("Clips"),
+            container(style::note(count))
+                .padding([4, 0])
+                .width(Length::Fill),
+            style::icon_button(
+                style::FOLDER,
+                "Open the clip folder",
+                style::body,
+                Some(Message::Open(self.prefs.settings.output.clone())),
+            ),
+            style::action(
+                if self.selecting { "Done" } else { "Select" },
+                style::secondary
+            )
+            .on_press_maybe(
+                (!self.clips.is_empty()).then_some(Message::Selecting(!self.selecting))
+            ),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
 
         let details = self
             .selected
             .as_ref()
+            .filter(|_| !self.selecting)
             .and_then(|path| self.clips.iter().find(|clip| &clip.path == path));
         if let Some(clip) = details
             && !split
         {
             return column![
-                header,
+                style::icon_action(style::LEFT, "All clips", style::secondary, style::body)
+                    .on_press(Message::Deselect),
                 style::scroll(
-                    container(self.details(clip, self.content_width() - 14.0)).padding(
-                        iced::Padding {
-                            right: 14.0,
-                            ..Default::default()
-                        }
-                    )
+                    container(self.details(clip, (self.content_width() - 14.0).min(520.0)))
+                        .padding(iced::Padding::default().right(14.0))
                 )
                 .height(Length::Fill),
             ]
-            .spacing(20)
+            .spacing(style::GROUP)
             .into();
         }
 
-        let search = style::input("Search clips", &self.search)
-            .id("clip-search")
-            .on_input(Message::Search);
-        let mut options = vec![GameFilter::All];
-        options.extend(games(&self.clips).into_iter().map(|game| game.filter));
-        let filters = row![
-            style::select(options, Some(&self.game), Message::Game).width(150),
-            style::select(
-                ["Newest", "Oldest", "Name", "Largest"],
-                Some(self.sort.as_str()),
-                |sort| Message::Sort(sort.into())
-            )
-            .width(100),
-            style::check(self.favorites_only, "Favorites").on_toggle(Message::FavoritesOnly),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center);
-        let toolbar: Element<'_, Message> = if split {
-            row![search, filters].spacing(12).into()
-        } else {
-            column![search, filters].spacing(12).into()
-        };
-
         let grid: Element<'_, Message> = if clips.is_empty() {
-            style::note(if self.loading {
-                "Loading clips…"
-            } else if self.clips.is_empty() {
-                "No clips yet. Saved replays in your output folder appear here."
-            } else {
-                "No clips match this search and filter."
-            })
-            .into()
+            self.no_clips()
         } else {
             let width = card_width(self.grid_width(), self.grid_columns());
             let mut grid = column![
@@ -330,21 +386,188 @@ impl App {
                 .into()
         };
         let mut panes = row![container(grid).width(Length::Fill)]
-            .spacing(14)
+            .spacing(20)
             .height(Length::Fill);
         if let Some(clip) = details {
-            panes = panes.push(style::vertical_line()).push(
-                style::scroll(container(self.details(clip, DETAILS - 14.0)).padding(
-                    iced::Padding {
-                        right: 14.0,
-                        ..Default::default()
-                    },
-                ))
-                .width(DETAILS)
-                .height(Length::Fill),
+            let detail =
+                style::scroll(container(self.details(clip, DETAILS - 36.0)).padding([18, 18]))
+                    .height(Length::Fill);
+            panes = panes.push(
+                container(
+                    container(detail)
+                        .width(DETAILS)
+                        .height(Length::Fill)
+                        .style(style::surface),
+                )
+                .padding(iced::Padding::ZERO.bottom(20)),
             );
         }
-        column![header, toolbar, panes].spacing(20).into()
+        let toolbar = if self.selecting {
+            self.selection_bar(split)
+        } else {
+            self.filter_bar()
+        };
+        column![header, toolbar, panes].spacing(style::GROUP).into()
+    }
+
+    fn no_clips(&self) -> Element<'_, Message> {
+        let (heading, explanation, action) = if self.loading {
+            ("Loading clips…", "", None)
+        } else if self.clips.is_empty() {
+            (
+                "No clips yet",
+                "Turn on instant replay, then save the moments you want to keep.",
+                Some(("Go to Overview", Message::Navigate(super::Tab::Overview))),
+            )
+        } else {
+            (
+                "No matching clips",
+                "Try another search, or show every clip again.",
+                Some(("Clear filters", Message::ClearFilters)),
+            )
+        };
+        let mut content = column![
+            style::cairn(190.0),
+            text(heading).size(26).font(style::STRONG),
+            style::note(explanation)
+        ]
+        .spacing(8)
+        .align_x(Alignment::Center);
+        if let Some((label, message)) = action {
+            content = content.push(
+                container(style::action(label, style::primary).on_press(message)).padding([12, 0]),
+            );
+        }
+        container(content)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
+    }
+
+    fn filter_bar(&self) -> Element<'_, Message> {
+        let search = stack![
+            style::input("Search by name or game", &self.search)
+                .id("clip-search")
+                .padding(iced::Padding::from([11, 18]).left(44))
+                .on_input(Message::Search),
+            container(style::icon(style::SEARCH, style::ICON, style::muted))
+                .padding(iced::Padding::ZERO.left(16))
+                .center_y(style::CONTROL),
+        ];
+        let sort = style::select(
+            ["Newest", "Oldest", "Name", "Largest"],
+            Some(self.sort.as_str()),
+            |sort| Message::Sort(sort.into()),
+        )
+        .width(122);
+        let star = style::icon(
+            style::STAR,
+            15.0,
+            if self.favorites_only {
+                style::on_container
+            } else {
+                style::muted
+            },
+        );
+        let all = self.game == GameFilter::All && !self.favorites_only;
+        let mut chips = row![
+            chip("All".into(), all, None, Message::ShowAll),
+            chip(
+                "Favorites".into(),
+                self.favorites_only,
+                Some(star.into()),
+                Message::FavoritesOnly(!self.favorites_only)
+            ),
+        ]
+        .spacing(style::NEAR);
+        for game in games(&self.clips) {
+            let mark = match &game.filter {
+                GameFilter::Named(name) => Some(style::monogram(name, 22.0)),
+                _ => None,
+            };
+            let active = self.game == game.filter;
+            // Pressing the current game again shows every game.
+            let next = if active {
+                GameFilter::All
+            } else {
+                game.filter.clone()
+            };
+            chips = chips.push(chip(
+                game.filter.to_string(),
+                active,
+                mark,
+                Message::Game(next),
+            ));
+        }
+        let chips = style::scroll(chips)
+            .direction(iced::widget::scrollable::Direction::Horizontal(
+                iced::widget::scrollable::Scrollbar::hidden(),
+            ))
+            .width(Length::Fill);
+        column![row![search, sort].spacing(style::NEAR), chips]
+            .spacing(12)
+            .into()
+    }
+
+    fn selection_bar(&self, split: bool) -> Element<'_, Message> {
+        let marked: Vec<_> = self
+            .clips
+            .iter()
+            .filter(|clip| self.marked.contains(&clip.path))
+            .collect();
+        let idle = !self.acting && !self.loading && !marked.is_empty();
+        let size: u64 = marked.iter().map(|clip| clip.size).sum();
+        let words = if self.confirm_delete {
+            format!("Move {} to the trash?", clip_count(marked.len()))
+        } else if marked.is_empty() {
+            "Choose clips to change together.".into()
+        } else {
+            format!(
+                "{} selected, {}",
+                clip_count(marked.len()),
+                style::size(size)
+            )
+        };
+        let actions = if self.confirm_delete {
+            row![
+                style::action("Move to trash", style::destructive)
+                    .on_press_maybe(idle.then_some(Message::Delete)),
+                style::action("Cancel", style::secondary).on_press(Message::CancelDelete),
+            ]
+        } else {
+            let all_favorite = !marked.is_empty() && marked.iter().all(|clip| clip.favorite);
+            row![
+                style::action("Select all", style::secondary).on_press(Message::MarkAll),
+                style::action(
+                    if all_favorite {
+                        "Remove from favorites"
+                    } else {
+                        "Add to favorites"
+                    },
+                    style::secondary
+                )
+                .on_press_maybe(idle.then_some(Message::Favorite(!all_favorite))),
+                style::action("Move to trash", style::danger)
+                    .on_press_maybe(idle.then_some(Message::ConfirmDelete)),
+            ]
+        }
+        .spacing(style::NEAR);
+        if split {
+            row![
+                container(text(words).size(style::SMALL)).width(Length::Fill),
+                actions
+            ]
+            .align_y(Alignment::Center)
+            .height(style::CONTROL)
+            .into()
+        } else {
+            column![
+                container(text(words).size(style::SMALL)).center_y(style::CONTROL),
+                actions.wrap().vertical_spacing(style::NEAR)
+            ]
+            .spacing(style::NEAR)
+            .into()
+        }
     }
 
     fn details<'a>(&'a self, clip: &'a Clip, width: f32) -> Element<'a, Message> {
@@ -352,31 +575,66 @@ impl App {
         let idle = !self.acting && !self.loading;
         let info = match self.previews.get(path) {
             Some(Ok(preview)) => preview.info.clone(),
-            Some(Err(error)) => format!("Preview unavailable: {error}"),
-            None => "Loading preview…".into(),
+            Some(Err(error)) => format!("No preview: {error}"),
+            None => "Reading clip…".into(),
         };
         let summary = column![
-            text(clip_name(path))
-                .size(16)
+            text(title(clip))
+                .size(23)
                 .font(style::STRONG)
                 .wrapping(text::Wrapping::WordOrGlyph),
+            style::note(format!(
+                "{}, {}",
+                style::ago(clip.date),
+                style::size(clip.size)
+            )),
             style::note(info),
-            style::note(format!("{} · {}", style::size(clip.size), clip_date(clip))),
-            style::note(clip.category.as_deref().unwrap_or("Uncategorized")),
         ]
-        .spacing(4);
-        let open = row![
-            style::action("Open", style::primary).on_press(Message::Open(path.clone())),
-            style::action("Edit", style::secondary)
+        .spacing(3);
+        let actions = row![
+            style::icon_action(style::PLAY, "Play", style::primary, style::on_accent)
+                .on_press(Message::Open(path.clone())),
+            style::icon_action(style::SCISSORS, "Edit", style::secondary, style::body)
                 .on_press_maybe(idle.then(|| Message::EditClip(path.clone()))),
-            style::action("Show folder", style::secondary)
-                .on_press(Message::Open(self.prefs.settings.output.clone())),
+            space().width(Length::Fill),
+            style::icon_button(
+                if clip.favorite {
+                    style::STAR
+                } else {
+                    style::STAR_OUTLINE
+                },
+                if clip.favorite {
+                    "Remove from favorites"
+                } else {
+                    "Add to favorites"
+                },
+                if clip.favorite {
+                    style::accent
+                } else {
+                    style::body
+                },
+                idle.then_some(Message::Favorite(!clip.favorite)),
+            ),
+            style::icon_button(
+                style::FOLDER,
+                "Open its folder",
+                style::body,
+                Some(Message::Open(self.prefs.settings.output.clone())),
+            ),
+            style::icon_button(
+                style::TRASH,
+                "Move to trash",
+                style::failure,
+                (idle && !self.confirm_delete).then_some(Message::ConfirmDelete),
+            ),
         ]
-        .spacing(8);
+        .spacing(4)
+        .align_y(Alignment::Center);
 
-        let can_rename = idle && !self.confirm_delete && library::valid_name(&self.rename);
-        let rename = column![
-            text("Name"),
+        let renamed = path.file_stem().is_some_and(|stem| *stem != *self.rename);
+        let can_rename = idle && renamed && library::valid_name(&self.rename);
+        let mut rename = column![
+            style::note("File name"),
             row![
                 style::input("Clip name", &self.rename)
                     .on_input(Message::RenameText)
@@ -384,160 +642,248 @@ impl App {
                 style::action("Rename", style::secondary)
                     .on_press_maybe(can_rename.then_some(Message::Rename)),
             ]
-            .spacing(8),
+            .spacing(style::NEAR),
         ]
-        .spacing(8);
+        .spacing(6);
+        if renamed && !library::valid_name(&self.rename) {
+            rename = rename.push(
+                style::note("Use up to 64 letters, digits, hyphens or underscores.").style(
+                    |theme| text::Style {
+                        color: Some(style::warning(theme)),
+                    },
+                ),
+            );
+        }
 
-        let set_category = (idle && !self.category.trim().is_empty())
+        let game = self.category.trim();
+        let set_category = (idle && !game.is_empty() && clip.category.as_deref() != Some(game))
             .then(|| Message::SetCategory(Some(self.category.clone())));
-        let category = column![
-            text("Game category"),
+        let mut category = column![
+            style::note("Game"),
             row![
-                style::input("Up to 64 characters", &self.category)
+                style::input("Which game is this?", &self.category)
                     .on_input(Message::CategoryText)
                     .on_submit_maybe(set_category.clone()),
                 style::action("Set", style::secondary).on_press_maybe(set_category),
             ]
-            .spacing(8),
-            style::action("Clear manual category", style::link)
-                .padding(0)
-                .on_press_maybe(idle.then_some(Message::SetCategory(None))),
+            .spacing(style::NEAR),
         ]
-        .spacing(8);
+        .spacing(6);
+        if clip.category.is_some() {
+            category = category.push(
+                style::text_link("Reset to the detected game")
+                    .on_press_maybe(idle.then_some(Message::SetCategory(None))),
+            );
+        }
 
-        let export = column![
-            text("Smart Export"),
-            style::note("A compressed copy that stays below a file size."),
+        let mut content = column![].spacing(14);
+        if self.split_details() {
+            content = content.push(
+                row![
+                    container(match &clip.category {
+                        Some(game) => row![
+                            style::monogram(game, 28.0),
+                            text(game.as_str()).font(style::MEDIUM)
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                        None => row![style::note("No game")],
+                    })
+                    .width(Length::Fill),
+                    style::icon_button(
+                        style::CLOSE,
+                        "Close",
+                        style::muted,
+                        Some(Message::Deselect)
+                    ),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+        content = content
+            .push(self.thumbnail(path, width))
+            .push(summary)
+            .push(actions);
+        if self.confirm_delete {
+            content = content.push(
+                container(
+                    column![
+                        text("Move this clip to the trash?").size(style::SMALL),
+                        style::note("You can restore it from there."),
+                        row![
+                            style::action("Move to trash", style::destructive)
+                                .on_press_maybe(idle.then_some(Message::Delete)),
+                            style::action("Cancel", style::secondary)
+                                .on_press(Message::CancelDelete),
+                        ]
+                        .spacing(style::NEAR),
+                    ]
+                    .spacing(style::NEAR),
+                )
+                .padding(16)
+                .width(Length::Fill)
+                .style(|theme| {
+                    style::filled_shape(
+                        theme.extended_palette().background.neutral.color,
+                        style::RADIUS_PICTURE,
+                    )
+                }),
+            );
+        }
+        content
+            .push(style::line())
+            .push(rename)
+            .push(category)
+            .push(style::line())
+            .push(self.smaller_copy(idle))
+            .max_width(width)
+            .into()
+    }
+
+    /// Smart Export: a copy that stays under a file size.
+    fn smaller_copy(&self, idle: bool) -> Element<'_, Message> {
+        let mut copy = column![
+            text("Make a smaller copy"),
+            style::note("For sites that limit file sizes. The original stays as it is."),
+        ]
+        .spacing(6);
+        if let Some(progress) = &self.compression {
+            let progress = progress.lock().unwrap().clone();
+            let percent = progress
+                .rsplit(' ')
+                .next()
+                .and_then(|part| part.strip_suffix('%')?.parse().ok())
+                .unwrap_or(0.0);
+            return copy
+                .push(style::progress(0.0..=100.0, percent))
+                .push(style::note(progress))
+                .spacing(10)
+                .into();
+        }
+        let sizes: Vec<_> = self
+            .prefs
+            .export_presets
+            .iter()
+            .map(|size| (format!("{size} MB"), size.clone()))
+            .collect();
+        if sizes.len() <= 4 {
+            copy = copy.push(style::segments(
+                sizes,
+                &self.export_target,
+                Message::ExportTarget,
+            ));
+        } else {
+            copy = copy.push(
+                style::select(
+                    self.prefs.export_presets.as_slice(),
+                    Some(&self.export_target),
+                    Message::ExportTarget,
+                )
+                .width(Length::Fill),
+            );
+        }
+        copy.push(
             row![
                 style::input("Size in MB", &self.export_target).on_input(Message::ExportTarget),
-                style::select(
-                    self.prefs
-                        .export_presets
-                        .iter()
-                        .map(|size| format!("{size} MB"))
-                        .collect::<Vec<_>>(),
-                    None::<String>,
-                    |value| Message::ExportTarget(value.trim_end_matches(" MB").to_owned()),
-                )
-                .placeholder("Presets"),
-            ]
-            .spacing(8),
-            row![
+                style::note("MB"),
                 style::select(
                     ["Auto", "Hardware", "Software"],
                     Some(self.export_encoder),
                     Message::ExportEncoder,
                 )
-                .width(Length::Fill),
-                style::action("Export copy", style::secondary)
-                    .on_press_maybe((idle && !self.confirm_delete).then_some(Message::Compress)),
+                .width(110),
             ]
-            .spacing(8),
-        ]
-        .spacing(8);
-
-        let delete: Element<'_, Message> = if self.confirm_delete {
-            column![
-                text("Permanently delete this clip?"),
-                row![
-                    style::action("Delete permanently", style::destructive)
-                        .on_press_maybe(idle.then_some(Message::Delete)),
-                    style::action("Cancel", style::secondary).on_press(Message::CancelDelete),
-                ]
-                .spacing(8),
-            ]
-            .spacing(8)
-            .into()
-        } else {
-            style::action("Delete clip", style::danger)
-                .on_press_maybe(idle.then_some(Message::ConfirmDelete))
-                .into()
-        };
-
-        column![
-            row![
-                container(
-                    style::action(
-                        if clip.favorite {
-                            "Remove favorite"
-                        } else {
-                            "Add to favorites"
-                        },
-                        style::link
-                    )
-                    .padding(0)
-                    .on_press_maybe(idle.then_some(Message::Favorite(!clip.favorite)))
-                )
-                .width(Length::Fill),
-                style::action("Close", style::link)
-                    .padding(0)
-                    .on_press(Message::Deselect),
-            ],
-            self.thumbnail(path, width),
-            summary,
-            open,
-            style::line(),
-            rename,
-            category,
-            style::line(),
-            export,
-            style::line(),
-            delete,
-        ]
-        .spacing(18)
-        .max_width(width)
+            .spacing(style::NEAR)
+            .align_y(Alignment::Center),
+        )
+        .push(
+            style::action("Make copy", style::secondary)
+                .on_press_maybe((idle && !self.confirm_delete).then_some(Message::Compress)),
+        )
+        .push(style::note(self.compression_notice.as_str()))
+        .spacing(10)
         .into()
     }
 
     pub(super) fn games_view(&self) -> Element<'_, Message> {
-        let mut list = column![];
-        for game in games(&self.clips) {
-            list = list
-                .push(
-                    iced::widget::button(
-                        row![
-                            self.thumbnail(&game.latest.path, 112.0),
-                            column![
-                                text(game.filter.to_string()).size(15),
-                                style::note(format!(
-                                    "{} clip{} · {}",
-                                    game.count,
-                                    if game.count == 1 { "" } else { "s" },
-                                    style::size(game.size),
-                                )),
-                                style::note(format!("Latest {}", style::ago(game.latest.date))),
-                            ]
-                            .spacing(3)
-                            .width(Length::Fill),
-                            text("View clips →").size(style::SMALL),
-                        ]
-                        .spacing(18)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([14, 0])
-                    .width(Length::Fill)
-                    .style(style::plain)
-                    .on_press(Message::OpenGame(game.filter)),
-                )
-                .push(style::line());
-        }
-        if self.clips.is_empty() {
-            list = column![style::note(if self.loading {
+        let width = self.content_width();
+        let columns = ((width / 340.0) as usize).max(1);
+        let card = card_width(width, columns);
+        let games = games(&self.clips);
+        let list: Element<'_, Message> = if games.is_empty() {
+            style::note(if self.loading {
                 "Loading clips…"
             } else {
-                "No clips yet. Saved replays are grouped by game here."
-            })];
-        }
+                "Once you save a replay, its game appears here."
+            })
+            .into()
+        } else {
+            row(games.into_iter().map(|game| {
+                let height = (card * 9.0 / 16.0).round();
+                let name = game.filter.to_string();
+                let about = column![
+                    text(name.clone())
+                        .size(22)
+                        .font(style::STRONG)
+                        .wrapping(text::Wrapping::None),
+                    text(format!(
+                        "{}, {}",
+                        clip_count(game.count),
+                        style::size(game.size)
+                    ))
+                    .size(style::SMALL),
+                ]
+                .spacing(4);
+                let caption = row![style::monogram(&name, 46.0), about]
+                    .spacing(14)
+                    .align_y(Alignment::Center);
+                iced::widget::mouse_area(stack![
+                    self.thumbnail(&game.latest.path, card),
+                    container(space())
+                        .width(card)
+                        .height(height)
+                        .style(style::scrim),
+                    container(caption)
+                        .width(card)
+                        .height(height)
+                        .padding(18)
+                        .clip(true)
+                        .align_bottom(height)
+                        .style(|_| container::Style {
+                            text_color: Some(style::on_picture(&iced::Theme::Dark)),
+                            ..Default::default()
+                        }),
+                ])
+                .on_press(Message::OpenGame(game.filter))
+                .interaction(iced::mouse::Interaction::Pointer)
+                .into()
+            }))
+            .spacing(GAP)
+            .wrap()
+            .vertical_spacing(GAP)
+            .into()
+        };
         column![
-            style::header("Games", "Your clips, grouped by game category.", row![]),
-            style::setting(
-                "Detect games automatically",
-                "Newly saved clips are labelled with the running Steam game. Categories you set yourself always win.",
-                style::check(self.prefs.auto_game_detection, "Detect games").on_toggle_maybe(
-                    (self.ready && !self.saving).then_some(Message::AutoGameDetection)
-                ),
-                self.wide(),
-            ),
+            style::title("Games"),
+            container(
+                row![
+                    column![
+                        text("Recognize games automatically").font(style::MEDIUM),
+                        style::note(
+                            "New clips are sorted by the Steam game that is running. A game you set yourself is never changed."
+                        ),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    style::toggle_only(self.prefs.auto_game_detection).on_toggle_maybe(
+                        (self.ready && !self.saving).then_some(Message::AutoGameDetection)
+                    ),
+                ]
+                .spacing(style::SECTION_GAP)
+                .align_y(Alignment::Center)
+            )
+            .padding([18, 24])
+            .style(style::surface),
             list,
         ]
         .spacing(24)
@@ -545,11 +891,73 @@ impl App {
     }
 }
 
-fn clip_stem(path: &Path) -> String {
-    path.file_stem()
+/// A filter that can be switched on.
+fn chip<'a>(
+    label: String,
+    active: bool,
+    mark: Option<Element<'a, Message>>,
+    message: Message,
+) -> Element<'a, Message> {
+    let mut content = row![].spacing(8).align_y(Alignment::Center);
+    if let Some(mark) = mark {
+        content = content.push(mark);
+    }
+    let content = content.push(
+        text(label)
+            .size(style::SMALL)
+            .font(style::MEDIUM)
+            .wrapping(text::Wrapping::None),
+    );
+    iced::widget::button(container(content).center_y(Length::Fill))
+        .padding([0, 14])
+        .height(36)
+        .style(if active {
+            style::chosen
+        } else {
+            style::secondary
+        })
+        .on_press(message)
+        .into()
+}
+
+fn clip_count(count: usize) -> String {
+    if count == 1 {
+        "1 clip".into()
+    } else {
+        format!("{count} clips")
+    }
+}
+
+/// A clip's name for people. Names that Lith made up from the time become the game, if known.
+pub(super) fn title(clip: &Clip) -> String {
+    let stem = clip
+        .path
+        .file_stem()
         .unwrap_or_default()
         .to_string_lossy()
-        .into()
+        .into_owned();
+    let (mut name, mut suffix) = (stem.as_str(), "");
+    for (ending, words) in [("-edited", " (edited)"), ("-compressed", " (smaller copy)")] {
+        // A second copy ends in a number, as in "-edited-1".
+        let base = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        let base = base.strip_suffix('-').unwrap_or(name);
+        if let Some(original) = name.strip_suffix(ending).or(base.strip_suffix(ending)) {
+            (name, suffix) = (original, words);
+            break;
+        }
+    }
+    let mut parts = name.rsplitn(3, '-');
+    let numbered = |part: Option<&str>, digits| {
+        part.is_some_and(|part| part.len() >= digits && part.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let automatic =
+        numbered(parts.next(), 1) && numbered(parts.next(), 10) && parts.next().is_some();
+    let name = if automatic {
+        clip.category.clone().unwrap_or_else(|| "Replay".into())
+    } else {
+        name.replace(['-', '_'], " ")
+    };
+    name + suffix
 }
 
 #[cfg(test)]
@@ -572,6 +980,22 @@ mod tests {
         }
         let mut clips = library::scan(&dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+        for (name, category, expected) in [
+            ("lith-1766999000123-0", None, "Replay"),
+            ("lith-1766999000123-0", Some("Hades"), "Hades"),
+            (
+                "my-prefix-1766999000123-2-edited-1",
+                Some("Hades"),
+                "Hades (edited)",
+            ),
+            ("ace_clutch-3", Some("Hades"), "ace clutch 3"),
+            ("boss-compressed", None, "boss (smaller copy)"),
+        ] {
+            let mut clip = clips[0].clone();
+            clip.path = format!("/clips/{name}.mp4").into();
+            clip.category = category.map(String::from);
+            assert_eq!(title(&clip), expected, "{name}");
+        }
         clips.sort_by_key(|clip| clip.size);
         for (clip, date) in clips.iter_mut().zip([3, 2, 1]) {
             clip.date = date;
@@ -583,7 +1007,7 @@ mod tests {
         let names = |search, game: &GameFilter, favorites, sort| -> String {
             filter(&clips, search, game, favorites, sort)
                 .iter()
-                .map(|clip| clip_stem(&clip.path))
+                .map(|clip| title(clip))
                 .collect()
         };
         let all = GameFilter::All;
@@ -601,7 +1025,7 @@ mod tests {
         assert_eq!(games.len(), 2);
         assert_eq!(games[0].filter, GameFilter::Uncategorized);
         assert_eq!((games[1].count, games[1].size), (2, 50));
-        assert_eq!(clip_stem(&games[1].latest.path), "c");
+        assert_eq!(title(games[1].latest), "c");
     }
 
     #[test]
