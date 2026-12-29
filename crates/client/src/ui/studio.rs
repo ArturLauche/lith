@@ -8,12 +8,14 @@ use crate::desktop::{self, FileKind};
 use crate::studio::creative::{BackgroundAudio, ImageOverlay, Overlay, TextOverlay};
 use crate::studio::edit::{Draft, History};
 use crate::studio::playback::{PreviewPlayer, PreviewState};
-use crate::studio::{Project, WAVEFORM_HEIGHT, WAVEFORM_WIDTH};
+use crate::studio::{Extra, Project, TimelineClip, WAVEFORM_HEIGHT, WAVEFORM_WIDTH};
+use iced::advanced::widget::operation::{Outcome, Scrollable};
+use iced::advanced::widget::{Id, Operation};
 use iced::widget::image::Handle;
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::tooltip::Position;
 use iced::widget::{column, container, image, row, space, stack, text};
-use iced::{Alignment, Element, Length, Task};
+use iced::{Alignment, Element, Length, Point, Rectangle, Task, Vector};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -24,9 +26,66 @@ const HEADS: f32 = 118.0;
 /// How long the pointer rests before the exact frame at a trimmed edge is decoded.
 const REST: Duration = Duration::from_millis(150);
 const LANES: &str = "studio-lanes";
+/// Height of the line that says what can be dropped on the timeline.
+const HINT: f32 = 24.0;
+const STAGE: &str = "studio-stage";
+/// How long a cut can be taken back with one press.
+const REGRET: Duration = Duration::from_secs(5);
+/// Rendering waits this long after an edit, because another one often follows.
+const SETTLE: Duration = Duration::from_millis(900);
+/// Clips whose film and sound stay in memory: a few megabytes each.
+const LOADED: usize = 12;
+
+/// The film and the sound of another video on the timeline.
+pub(super) type Footage = (Vec<Handle>, Vec<f32>);
+
+/// Where the stage is on the window, and the timeline with how far it is scrolled.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Places {
+    stage: Option<Rectangle>,
+    lanes: Option<(Rectangle, f32)>,
+}
+
+impl Operation<Places> for Places {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Places>)) {
+        operate(self);
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&Id::new(STAGE)) {
+            self.stage = Some(bounds);
+        }
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        _: Rectangle,
+        translation: Vector,
+        _: &mut dyn Scrollable,
+    ) {
+        if id == Some(&Id::new(LANES)) {
+            self.lanes = Some((bounds, translation.x));
+        }
+    }
+
+    fn finish(&self) -> Outcome<Places> {
+        Outcome::Some(self.clone())
+    }
+}
+
+/// Files that are held over Studio.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Over {
+    usable: bool,
+    /// Where on the timeline they would go.
+    time: Option<u64>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Adding {
+    Video,
     Text,
     Picture,
     Music,
@@ -48,6 +107,11 @@ pub(super) enum Change {
 /// Film frames, the loudness of each sound track, and why a loudness is missing.
 pub(super) type Media = (Vec<Handle>, Vec<(u32, Vec<f32>)>, Option<String>);
 
+/// A project, its first frame, and the size of the clip it belongs to.
+pub(super) type Opened = (Project, Option<library::Preview>, Option<(u32, u32)>);
+/// A clip with its film and the loudness of each sound track.
+pub(super) type Loaded = (PathBuf, (Vec<Handle>, Vec<(u32, Vec<f32>)>));
+
 /// Everything Studio keeps while a clip is open.
 pub(super) struct Studio {
     pub project: Option<Project>,
@@ -68,6 +132,19 @@ pub(super) struct Studio {
     pub film: Vec<Handle>,
     pub waves: Vec<(u32, Vec<f32>)>,
     pub media_error: Option<String>,
+    /// The film and the sound of other videos, empty while they load.
+    extras: HashMap<PathBuf, Footage>,
+    /// Width and height of the clip that was opened.
+    size: Option<(u32, u32)>,
+    pub over: Option<Over>,
+    /// A start (or an end) that is being typed.
+    typed: Option<(bool, String)>,
+    /// What was just cut away, and since when.
+    cut: Option<(String, Instant)>,
+    /// Playback that is ready before it is asked for.
+    ready: Option<PathBuf>,
+    /// Whether to play as soon as playback is ready.
+    wanted: bool,
     pub pictures: HashMap<PathBuf, (Handle, u32, u32)>,
     pub music_ns: Option<u64>,
     /// Counts opened clips, and frames asked for, to ignore results that come too late.
@@ -104,6 +181,13 @@ impl Default for Studio {
             film: Vec::new(),
             waves: Vec::new(),
             media_error: None,
+            extras: HashMap::new(),
+            size: None,
+            over: None,
+            typed: None,
+            cut: None,
+            ready: None,
+            wanted: false,
             pictures: HashMap::new(),
             music_ns: None,
             opened: 0,
@@ -166,19 +250,28 @@ impl Studio {
     }
 
     /// The nearest picture of the film strip, until the exact frame is decoded.
-    fn rough(&self, source_ns: u64) -> Option<library::Preview> {
-        let project = self.project.as_ref()?;
-        let place = source_ns as f64 / project.duration_ns.max(1) as f64;
-        let index = (place * self.film.len() as f64) as usize;
+    fn rough(&self, clip: &TimelineClip, source_ns: u64) -> Option<library::Preview> {
+        let film = match &clip.extra {
+            None => &self.film,
+            Some(extra) => &self.extras.get(&extra.path)?.0,
+        };
+        let place = source_ns as f64 / self.project.as_ref()?.source(clip).1.max(1) as f64;
+        let index = (place * film.len() as f64) as usize;
         Some(library::Preview {
-            image: self
-                .film
-                .get(index.min(self.film.len().checked_sub(1)?))?
-                .clone(),
+            image: film.get(index.min(film.len().checked_sub(1)?))?.clone(),
             info: String::new(),
             seconds: None,
-            size: Some(self.video()),
+            size: None,
         })
+    }
+
+    /// The part whose edge is being dragged.
+    fn trimmed(&self) -> Option<&TimelineClip> {
+        let draft = self.draft.as_ref()?;
+        match draft.selected.first()? {
+            Selected::Part(index) => draft.project.clips.get(*index),
+            _ => None,
+        }
     }
 
     /// The part under the playhead and the source time shown there.
@@ -193,15 +286,16 @@ impl Studio {
 
     /// Width and height of the video itself.
     fn video(&self) -> (u32, u32) {
-        match &self.preview {
-            Some(Ok(preview)) => preview.size.unwrap_or((1920, 1080)),
-            _ => (1920, 1080),
-        }
+        self.size.unwrap_or((1920, 1080))
     }
 
     pub fn stop(&mut self) {
         self.player_generation += 1;
         self.prepare_again = false;
+        self.wanted = false;
+        if let Some(path) = self.ready.take() {
+            let _ = std::fs::remove_file(path);
+        }
         if let Some(player) = self.player.take() {
             player.stop();
         }
@@ -210,7 +304,15 @@ impl Studio {
 
     /// Whether edits or an export need another look soon.
     pub fn waiting(&self) -> bool {
-        self.progress.is_some() || (self.project.is_some() && self.kept != self.project)
+        self.progress.is_some()
+            || self.cut.is_some()
+            || (self.project.is_some() && self.kept != self.project)
+    }
+
+    /// A cut can still be undone later, but it is no longer offered.
+    pub fn forget_cut(&mut self, now: Instant) {
+        self.cut
+            .take_if(|(_, since)| now.saturating_duration_since(*since) > REGRET);
     }
 
     pub fn unsaved(&self) -> Option<Project> {
@@ -219,6 +321,47 @@ impl Studio {
             .filter(|project| self.kept.as_ref() != Some(project))
             .cloned()
     }
+}
+
+/// Whether nothing was added to the clip that was opened.
+fn only_clip(project: &Project) -> bool {
+    let creative = &project.creative;
+    creative.overlays.is_empty()
+        && creative.background_audio.is_none()
+        && project.clips.iter().all(|clip| clip.extra.is_none())
+}
+
+/// Load the film and the sound of another video.
+fn load_footage(extra: &Extra) -> Result<Footage, String> {
+    let film = library::filmstrip(&extra.path, extra.duration_ns)?;
+    let Some(stream) = extra.sound else {
+        return Ok((film, Vec::new()));
+    };
+    let alone = Project::of_track(extra.path.clone(), extra.duration_ns, stream);
+    // A video too long for a drawn sound can still be used.
+    let peaks = crate::studio::waveform(&alone)
+        .ok()
+        .flatten()
+        .map(|pixels| timeline::peaks(&pixels, WAVEFORM_WIDTH as usize, WAVEFORM_HEIGHT as usize));
+    Ok((film, peaks.unwrap_or_default()))
+}
+
+/// A time as people type it: seconds, minutes and seconds, or hours too.
+fn typed_time(words: &str) -> Option<u64> {
+    let words = words.trim().replace(',', ".");
+    let mut seconds = 0.0;
+    let parts: Vec<_> = words.split(':').collect();
+    if parts.len() > 3 {
+        return None;
+    }
+    for part in parts {
+        let number = part.trim();
+        if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return None;
+        }
+        seconds = seconds * 60.0 + number.parse::<f64>().ok()?;
+    }
+    (seconds < 1e9).then_some((seconds * 1e9).round() as u64)
 }
 
 /// Load what the timeline draws. Only key frames are decoded, so long clips stay quick.
@@ -304,12 +447,148 @@ impl App {
         studio.playhead = studio
             .playhead
             .min(project.timeline_duration_ns().saturating_sub(LAST_FRAME));
+        studio.typed = None;
+        studio.cut = None;
         studio.project = Some(project);
         studio.stop();
-        self.update_studio(Message::StudioSeekReleased)
+        let tasks = [
+            self.load_extras(),
+            self.prepare_early(),
+            self.update_studio(Message::StudioSeekReleased),
+        ];
+        Task::batch(tasks)
     }
 
-    /// Render the timeline with everything on it, then play it.
+    /// Load other videos on the timeline that were not seen before.
+    fn load_extras(&mut self) -> Task<Message> {
+        let Some(project) = &self.studio.project else {
+            return Task::none();
+        };
+        let mut tasks = Vec::new();
+        for extra in project.extras() {
+            if !self.studio.extras.contains_key(&extra.path) {
+                self.studio
+                    .extras
+                    .insert(extra.path.clone(), Footage::default());
+                let (path, extra) = (extra.path.clone(), extra.clone());
+                tasks.push(blocking(
+                    move || load_footage(&extra),
+                    move |result| Message::StudioExtra(path, result),
+                ));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// Get playback ready once the project rests, if clips are to stay loaded.
+    fn prepare_early(&self) -> Task<Message> {
+        if !self.prefs.behavior.keep_loaded {
+            return Task::none();
+        }
+        let generation = self.studio.player_generation;
+        Task::perform(async { tokio::time::sleep(SETTLE).await }, move |()| {
+            Message::StudioReady(generation)
+        })
+    }
+
+    /// Offer to take a cut back for a moment, if one was made.
+    fn regret(&mut self, before: Option<Project>) {
+        let length =
+            |project: &Project| -> u64 { project.clips.iter().map(TimelineClip::length_ns).sum() };
+        if let (Some(before), Some(after)) = (before, &self.studio.project) {
+            let cut = length(&before).saturating_sub(length(after));
+            if cut > 0 {
+                let words = format!("Cut {}", precise(cut as f64 / 1e9));
+                self.studio.cut = Some((words, Instant::now()));
+            }
+        }
+    }
+
+    /// Whether files that are held over the window could be used.
+    pub(super) fn takes_files(&self) -> bool {
+        self.tab == Tab::Studio && self.studio.project.is_some() && self.studio.progress.is_none()
+    }
+
+    /// Use files at a time of the timeline, or at a place on the video.
+    fn add_files(
+        &mut self,
+        files: Vec<PathBuf>,
+        time: Option<u64>,
+        place: Option<(u16, u16)>,
+    ) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for path in files {
+            match FileKind::of(&path) {
+                Some(FileKind::Video) => {
+                    let at = time.unwrap_or(self.studio.playhead);
+                    tasks.push(blocking(
+                        move || {
+                            let duration = library::duration_ns(&path)?;
+                            Extra::open(path, duration)
+                        },
+                        move |result| Message::StudioVideo(at, result),
+                    ));
+                }
+                Some(FileKind::Picture) => {
+                    let at = time.unwrap_or(self.studio.playhead);
+                    tasks.push(self.add_picture(path, at, place.unwrap_or((500, 500))));
+                }
+                Some(FileKind::Music) => tasks
+                    .push(self.update_studio(Message::StudioPicked(Adding::Music, Ok(Some(path))))),
+                None => {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    self.notice =
+                        format!("Lith cannot use {name}. Drop a video, a picture or music.");
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// Ask where the stage and the timeline are, to know what a point on the window means.
+    fn find_places(
+        &self,
+        dropped: bool,
+        files: Vec<PathBuf>,
+        point: Option<Point>,
+    ) -> Task<Message> {
+        // Without a point nothing contains it, and files go to the playhead.
+        let point = point.unwrap_or(Point::new(-1.0, -1.0));
+        iced::advanced::widget::operate(Places::default())
+            .map(move |places| Message::FilesAt(dropped, files.clone(), point, places))
+    }
+
+    fn add_picture(&mut self, path: PathBuf, at: u64, (x, y): (u16, u16)) -> Task<Message> {
+        let picture = path.clone();
+        let edit = self.edit_project(|project| {
+            let end = project.timeline_duration_ns();
+            let start = at.min(end.saturating_sub(1_000_000_000));
+            project.creative.overlays.push(Overlay::Image(ImageOverlay {
+                path,
+                start_ns: start,
+                end_ns: (start + 3_000_000_000).min(end),
+                x,
+                y,
+                width: 2_500,
+                opacity: 100,
+            }));
+            let index = project.creative.overlays.len() - 1;
+            project.validate()?;
+            Ok(Selected::Overlay(index))
+        });
+        Task::batch([edit, load_picture(picture)])
+    }
+
+    fn play_file(&mut self, path: PathBuf) {
+        let player = PreviewPlayer::open(path);
+        player.seek(Duration::from_nanos(self.studio.playhead));
+        player.play();
+        self.studio.wanted = false;
+        self.studio.player_status = Some(player.poll());
+        self.studio.player = Some(player);
+    }
+
+    /// Render the timeline with everything on it, so that it can be played.
     fn prepare_playback(&mut self) -> Task<Message> {
         let studio = &mut self.studio;
         if studio.preparing {
@@ -320,7 +599,6 @@ impl App {
             return Task::none();
         };
         studio.prepare_again = false;
-        studio.player_generation += 1;
         studio.preparing = true;
         let generation = studio.player_generation;
         let cache_dir = std::env::temp_dir().join(format!("lith-preview-{}", std::process::id()));
@@ -349,10 +627,14 @@ impl App {
                         let duration = library::duration_ns(&path)?;
                         let project = Project::open_or_create(path.clone(), duration)?;
                         let preview = project
-                            .timeline_to_source_ns(0)
-                            .map(|seek| library::preview_at(&path, seek))
+                            .timeline_to_source(0)
+                            .map(|(path, seek)| library::preview_at(path, seek))
                             .transpose()?;
-                        Ok((project, preview))
+                        let size = match &preview {
+                            Some(preview) if project.clips[0].extra.is_none() => preview.size,
+                            _ => library::preview_at(&path, 0)?.size,
+                        };
+                        Ok((project, preview, size))
                     },
                     Message::ProjectLoaded,
                 );
@@ -361,13 +643,20 @@ impl App {
             Message::ProjectLoaded(result) => {
                 self.studio.loading = false;
                 match result {
-                    Ok((project, preview)) => {
+                    Ok((project, preview, size)) => {
                         let source = project.clone();
                         let opened = self.studio.opened;
-                        let mut tasks = vec![blocking(
-                            move || load_media(&source),
-                            move |result| Message::StudioMedia(opened, result),
-                        )];
+                        let mut tasks = Vec::new();
+                        let loaded = self.loaded.iter().find(|(path, _)| *path == project.media);
+                        if let Some((_, (film, waves))) = loaded {
+                            self.studio.film = film.clone();
+                            self.studio.waves = waves.clone();
+                        } else {
+                            tasks.push(blocking(
+                                move || load_media(&source),
+                                move |result| Message::StudioMedia(opened, result),
+                            ));
+                        }
                         for overlay in &project.creative.overlays {
                             if let Overlay::Image(image) = overlay {
                                 tasks.push(load_picture(image.path.clone()));
@@ -383,6 +672,8 @@ impl App {
                         self.studio.kept = Some(project.clone());
                         self.studio.project = Some(project);
                         self.studio.preview = preview.map(Ok);
+                        self.studio.size = size;
+                        tasks.extend([self.load_extras(), self.prepare_early()]);
                         return Task::batch(tasks);
                     }
                     Err(error) => self.notice = format!("Could not open this clip: {error}"),
@@ -390,6 +681,16 @@ impl App {
             }
             Message::StudioMedia(opened, result) if opened == self.studio.opened => match result {
                 Ok((film, waves, error)) => {
+                    if self.prefs.behavior.keep_loaded
+                        && error.is_none()
+                        && let Some(project) = &self.studio.project
+                    {
+                        let media = (film.clone(), waves.clone());
+                        self.loaded.push_back((project.media.clone(), media));
+                        if self.loaded.len() > LOADED {
+                            self.loaded.pop_front();
+                        }
+                    }
                     self.studio.film = film;
                     self.studio.waves = waves;
                     self.studio.media_error = error;
@@ -413,6 +714,7 @@ impl App {
             }
             Message::StudioSelect(selected) => {
                 self.studio.also.clear();
+                self.studio.typed = None;
                 self.studio.selected = selected;
             }
             Message::StudioAlso(target) => {
@@ -431,6 +733,7 @@ impl App {
             }
             Message::StudioClick(selected, time) => {
                 self.studio.also.clear();
+                self.studio.typed = None;
                 self.studio.selected = selected;
                 if matches!(selected, Selected::Part(_)) {
                     let last = self.studio.duration().saturating_sub(LAST_FRAME);
@@ -451,7 +754,8 @@ impl App {
                             studio.stop();
                         }
                         studio.generation += 1;
-                        if let Some(rough) = studio.rough(source) {
+                        let rough = studio.trimmed().and_then(|clip| studio.rough(clip, source));
+                        if let Some(rough) = rough {
                             studio.preview = Some(Ok(rough));
                         }
                         let generation = studio.generation;
@@ -467,8 +771,8 @@ impl App {
                 }
             }
             Message::StudioRest(generation, source) if generation == self.studio.generation => {
-                if let (Some(_), Some(project)) = (&self.studio.draft, &self.studio.project) {
-                    let path = project.media.clone();
+                if let (Some(clip), Some(project)) = (self.studio.trimmed(), &self.studio.project) {
+                    let path = project.source(clip).0.to_path_buf();
                     return blocking(
                         move || library::preview_at(&path, source),
                         move |result| Message::StudioPreviewed(generation, result),
@@ -498,6 +802,7 @@ impl App {
                 if let (Some(_), Some(Selected::Part(index))) = (frame, selected.first()) {
                     self.studio.follow_trim(&project, *index);
                 }
+                let before = self.studio.project.clone();
                 self.studio.landed = (self.studio.landed.0 + 1, order);
                 let first = selected.remove(0);
                 let shown = self.edit_project(|edited| {
@@ -505,7 +810,139 @@ impl App {
                     Ok(first)
                 });
                 self.studio.also = selected;
+                if frame.is_some() {
+                    self.regret(before);
+                }
                 return shown;
+            }
+            Message::FilesOver(files, point) if self.takes_files() => {
+                return self.find_places(false, files, point);
+            }
+            Message::FilesLeft => self.studio.over = None,
+            Message::FilesDropped(files, point) => {
+                self.studio.over = None;
+                if !self.takes_files() {
+                    self.notice = "Open a clip in Studio first, then drop files on it.".into();
+                    return Task::none();
+                }
+                return self.find_places(true, files, point);
+            }
+            Message::FilesAt(dropped, files, point, places) if self.takes_files() => {
+                let Some(project) = &self.studio.project else {
+                    return Task::none();
+                };
+                let mut time = None;
+                let mut place = None;
+                if let Some((bounds, scrolled)) = places.lanes
+                    && bounds.contains(point)
+                {
+                    let width = bounds.width * self.studio.zoom;
+                    let x = point.x - bounds.x + scrolled;
+                    time = Some(timeline::time_at(project, x, width));
+                } else if let Some(bounds) = places.stage
+                    && bounds.contains(point)
+                {
+                    let video = timeline::picture_area(bounds.size(), self.studio.video());
+                    let part = |at: f32, length: f32| {
+                        // The pointer holds the middle of a picture, a quarter of the video wide.
+                        ((at / length - 0.125).clamp(0.0, 0.75) * 10_000.0) as u16
+                    };
+                    place = Some((
+                        part(point.x - bounds.x - video.x, video.width),
+                        part(point.y - bounds.y - video.y, video.height),
+                    ));
+                }
+                if dropped {
+                    self.studio.over = None;
+                    return self.add_files(files, time, place);
+                }
+                let first = files.iter().find_map(|path| FileKind::of(path));
+                // The line is where a video really goes in, and where a picture starts.
+                let time = time.or(Some(self.studio.playhead)).map(|at| match first {
+                    Some(FileKind::Video) if project.magnet => {
+                        crate::studio::edit::slot(project, 0, at).1
+                    }
+                    Some(FileKind::Music) => 0,
+                    _ => at,
+                });
+                self.studio.over = Some(Over {
+                    usable: first.is_some(),
+                    time: time.filter(|_| first.is_some()),
+                });
+            }
+            Message::StudioVideo(at, result) => match result {
+                Ok(extra) => {
+                    let same = |one: &std::path::Path, two: &std::path::Path| {
+                        std::fs::canonicalize(one)
+                            .is_ok_and(|one| std::fs::canonicalize(two).is_ok_and(|two| one == two))
+                    };
+                    let mut start = None;
+                    let shown = self.edit_project(|project| {
+                        let extra = (!same(&extra.path, &project.media)).then_some(extra);
+                        let index = crate::studio::edit::insert(project, extra, at)?;
+                        start = Some(project.clips[index].position_ns);
+                        Ok(Selected::Part(index))
+                    });
+                    if let Some(start) = start {
+                        self.studio.playhead = start;
+                        return Task::batch([
+                            shown,
+                            self.update_studio(Message::StudioSeekReleased),
+                        ]);
+                    }
+                    return shown;
+                }
+                Err(error) => self.notice = format!("Could not add the video: {error}"),
+            },
+            Message::StudioExtra(path, result) => match result {
+                Ok(footage) => {
+                    self.studio.extras.insert(path, footage);
+                }
+                Err(error) => {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    self.notice = format!("Could not show {name}: {error}");
+                }
+            },
+            Message::StudioType(start, words) => self.studio.typed = Some((start, words)),
+            Message::StudioTyped => {
+                let Some((start, words)) = self.studio.typed.take() else {
+                    return Task::none();
+                };
+                let (Selected::Part(index), Some(project)) =
+                    (self.studio.selected, &self.studio.project)
+                else {
+                    return Task::none();
+                };
+                let Some(clip) = project.clips.get(index) else {
+                    return Task::none();
+                };
+                let Some(time) = typed_time(&words) else {
+                    self.notice =
+                        format!("\u{201c}{words}\u{201d} is no time. Type it like 0:12.50.");
+                    return Task::none();
+                };
+                let time = time.min(project.source(clip).1);
+                let (from, to) = if start {
+                    (time, clip.source_out_ns)
+                } else {
+                    (clip.source_in_ns, time)
+                };
+                if from >= to {
+                    self.notice = "The start has to come before the end.".into();
+                    return Task::none();
+                }
+                return self.update_studio(Message::StudioTrim(index, from, to));
+            }
+            Message::StudioReady(generation) => {
+                let studio = &self.studio;
+                if generation == studio.player_generation
+                    && studio.player.is_none()
+                    && studio.ready.is_none()
+                    && studio.progress.is_none()
+                    && studio.project.is_some()
+                {
+                    return self.prepare_playback();
+                }
             }
             Message::StudioScroll(step) => {
                 return iced::widget::operation::scroll_by(
@@ -561,11 +998,11 @@ impl App {
                 let Some(project) = &self.studio.project else {
                     return Task::none();
                 };
-                let Some(seek) = project.timeline_to_source_ns(self.studio.playhead) else {
+                let Some((path, seek)) = project.timeline_to_source(self.studio.playhead) else {
                     self.studio.preview = None;
                     return Task::none();
                 };
-                let path = project.media.clone();
+                let path = path.to_path_buf();
                 self.studio.generation += 1;
                 let generation = self.studio.generation;
                 return blocking(
@@ -583,14 +1020,14 @@ impl App {
                 if generation == self.studio.player_generation {
                     self.studio.prepare_again = false;
                     match result {
-                        Ok(path) => {
-                            let player = PreviewPlayer::open(path);
-                            player.seek(Duration::from_nanos(self.studio.playhead));
-                            player.play();
-                            self.studio.player_status = Some(player.poll());
-                            self.studio.player = Some(player);
+                        Ok(path) if self.studio.wanted => self.play_file(path),
+                        Ok(path) => self.studio.ready = Some(path),
+                        // Nobody asked for it yet, so a problem can wait until then.
+                        Err(_) if !self.studio.wanted => {}
+                        Err(error) => {
+                            self.studio.wanted = false;
+                            self.notice = format!("Could not play the video: {error}");
                         }
-                        Err(error) => self.notice = format!("Could not play the video: {error}"),
                     }
                 } else {
                     if let Ok(path) = result {
@@ -616,7 +1053,14 @@ impl App {
                         }
                         player.play();
                     }
-                    (None, _) => return self.prepare_playback(),
+                    (None, _) => {
+                        if let Some(path) = self.studio.ready.take() {
+                            self.play_file(path);
+                            return Task::none();
+                        }
+                        self.studio.wanted = true;
+                        return self.prepare_playback();
+                    }
                 }
             }
             Message::StudioPlayerTick => {
@@ -647,7 +1091,8 @@ impl App {
                     Selected::Part(index) | Selected::Overlay(index) => std::cmp::Reverse(*index),
                     _ => std::cmp::Reverse(0),
                 });
-                return self.edit_project(|project| {
+                let before = self.studio.project.clone();
+                let shown = self.edit_project(|project| {
                     let mut next = Selected::Part(0);
                     for item in all {
                         match item {
@@ -664,6 +1109,8 @@ impl App {
                     }
                     Ok(next)
                 });
+                self.regret(before);
+                return shown;
             }
             Message::StudioMovePart(later) => {
                 if let Selected::Part(index) = self.studio.selected {
@@ -693,10 +1140,13 @@ impl App {
                     return Task::none();
                 }
                 self.studio.follow_trim(&project, index);
-                return self.edit_project(|edited| {
+                let before = self.studio.project.clone();
+                let shown = self.edit_project(|edited| {
                     *edited = project;
                     Ok(Selected::Part(index))
                 });
+                self.regret(before);
+                return shown;
             }
             Message::StudioTrimHere(start) => {
                 if let Some((index, source)) = self.studio.part()
@@ -720,7 +1170,9 @@ impl App {
                     if start {
                         from = from.saturating_add_signed(step_ns);
                     } else {
-                        to = to.saturating_add_signed(step_ns).min(project.duration_ns);
+                        to = to
+                            .saturating_add_signed(step_ns)
+                            .min(project.source(clip).1);
                     }
                     if from < to {
                         return self.update_studio(Message::StudioTrim(index, from, to));
@@ -785,10 +1237,10 @@ impl App {
                 });
             }
             Message::StudioAdd(adding) => {
-                let kind = if adding == Adding::Picture {
-                    FileKind::Picture
-                } else {
-                    FileKind::Music
+                let kind = match adding {
+                    Adding::Video => FileKind::Video,
+                    Adding::Picture => FileKind::Picture,
+                    _ => FileKind::Music,
                 };
                 return Task::perform(desktop::pick_file(kind), move |result| {
                     Message::StudioPicked(adding, result)
@@ -803,26 +1255,7 @@ impl App {
                         move |result| Message::StudioMusic(Some(path), result),
                     );
                 }
-                Ok(Some(path)) => {
-                    let now = self.studio.playhead;
-                    let picture = path.clone();
-                    let edit = self.edit_project(|project| {
-                        let end = project.timeline_duration_ns();
-                        project.creative.overlays.push(Overlay::Image(ImageOverlay {
-                            path,
-                            start_ns: now.min(end.saturating_sub(1_000_000_000)),
-                            end_ns: (now + 3_000_000_000).min(end),
-                            x: 500,
-                            y: 500,
-                            width: 2_500,
-                            opacity: 100,
-                        }));
-                        let index = project.creative.overlays.len() - 1;
-                        project.validate()?;
-                        Ok(Selected::Overlay(index))
-                    });
-                    return Task::batch([edit, load_picture(picture)]);
-                }
+                Ok(Some(path)) => return self.add_files(vec![path], None, None),
                 Err(error) => self.notice = format!("Could not open the file: {error}"),
             },
             Message::StudioMusic(add, result) => match result {
@@ -901,10 +1334,12 @@ impl App {
         if let Some(project) = &mut self.studio.project {
             change(project);
         }
-        if self.studio.player.is_some() || self.studio.preparing {
+        self.studio.cut = None;
+        if self.studio.player.is_some() || self.studio.preparing || self.studio.ready.is_some() {
             // The prepared video no longer matches, so go back to the plain frame.
             self.studio.stop();
-            return self.update_studio(Message::StudioSeekReleased);
+            let seek = self.update_studio(Message::StudioSeekReleased);
+            return Task::batch([seek, self.prepare_early()]);
         }
         Task::none()
     }
@@ -924,7 +1359,8 @@ impl App {
         };
         let width = self.content_width();
         let beside = width >= 780.0;
-        let tracks = timeline::height(project).min(250.0) + 24.0;
+        let hint = if only_clip(project) { HINT } else { 0.0 };
+        let tracks = timeline::height(project).min(250.0) + 24.0 + hint;
         // Whatever the bars and tracks leave belongs to the picture.
         let free = self.window.height - 20.0 - 2.0 * 18.0 - 40.0 - 56.0 - tracks - 3.0 * 14.0;
         let height = if beside {
@@ -933,6 +1369,7 @@ impl App {
             (width * 9.0 / 16.0).min(360.0)
         };
         let stage = container(self.stage(project))
+            .id(STAGE)
             .width(Length::Fill)
             .height(height)
             .clip(true)
@@ -1095,11 +1532,36 @@ impl App {
         let status = studio.player_status.as_ref();
         let words = match status.map(|status| &status.state) {
             Some(PreviewState::Failed(error)) => Some(format!("Playback failed: {error}")),
-            _ if studio.preparing => Some("Preparing playback…".into()),
+            _ if studio.preparing && studio.wanted => Some("Preparing playback…".into()),
             _ => status
                 .and_then(|status| status.audio_warning.as_ref())
                 .map(|warning| format!("No sound: {warning}")),
         };
+        let words = match &studio.over {
+            Some(over) if over.usable => Some("Drop it to add it here".into()),
+            Some(_) => Some("Lith can use videos, pictures and music".into()),
+            None => words,
+        };
+        if let Some((cut, _)) = studio.cut.as_ref().filter(|_| words.is_none()) {
+            layers = layers.push(
+                container(
+                    container(
+                        row![
+                            text(cut.as_str()).size(style::SMALL),
+                            style::action("Bring it back", style::secondary)
+                                .on_press(Message::StudioUndo),
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(iced::Padding::from([6, 6]).left(16))
+                    .style(style::badge),
+                )
+                .padding(16)
+                .center_x(Length::Fill)
+                .align_bottom(Length::Fill),
+            );
+        }
         if let Some(words) = words {
             layers = layers.push(
                 container(
@@ -1210,7 +1672,7 @@ impl App {
             .width(64)
             .height(44)
             .style(style::primary)
-            .on_press_maybe((!studio.preparing).then_some(Message::StudioPlayerToggle)),
+            .on_press_maybe((!studio.wanted).then_some(Message::StudioPlayerToggle)),
             if playing {
                 "Pause (Space)"
             } else {
@@ -1245,7 +1707,7 @@ impl App {
 
         let add = |icon, label: &'static str, adding| -> Element<'_, Message> {
             let message = idle.then_some(Message::StudioAdd(adding));
-            if width >= 980.0 {
+            if width >= 1080.0 {
                 style::icon_action(icon, label, style::secondary, style::body)
                     .on_press_maybe(message)
                     .into()
@@ -1263,6 +1725,7 @@ impl App {
             .as_ref()
             .is_some_and(|project| project.creative.background_audio.is_some());
         let mut adds = row![
+            add(style::CLIPS, "Video", Adding::Video),
             add(style::TEXT, "Text", Adding::Text),
             add(style::PICTURE, "Picture", Adding::Picture),
         ]
@@ -1311,6 +1774,8 @@ impl App {
             music_ns: studio.music_ns.unwrap_or(u64::MAX),
             editable: studio.progress.is_none(),
             modifiers: self.modifiers,
+            extras: &studio.extras,
+            over: studio.over.as_ref().and_then(|over| over.time),
             view: (studio.scrolled, visible),
         }
         .view(visible * studio.zoom);
@@ -1336,7 +1801,7 @@ impl App {
         )
         .padding(iced::Padding::ZERO.left(4))
         .center_y(timeline::RULER);
-        container(
+        let mut lines = column![
             style::scroll(
                 row![
                     container(stack![
@@ -1348,11 +1813,17 @@ impl App {
                 ]
                 .height(timeline::height(project)),
             )
-            .height(timeline::height(project).min(250.0)),
-        )
-        .padding([12, 12])
-        .style(style::well)
-        .into()
+            .height(timeline::height(project).min(250.0))
+        ];
+        if only_clip(project) {
+            let words = "Drop videos, pictures or music here to add them";
+            lines = lines.push(
+                container(style::note(words))
+                    .center_x(Length::Fill)
+                    .center_y(HINT),
+            );
+        }
+        container(lines).padding([12, 12]).style(style::well).into()
     }
 
     /// A track's name on the left; pressing it selects the track.
@@ -1484,10 +1955,10 @@ impl App {
                         } else {
                             format!("Part {} of {count}", index + 1)
                         },
-                        format!("{length} long. Drag the ends of the film to trim it."),
+                        format!("{length} long. Drag the ends of the film, or type a time and press Enter."),
                     ),
-                    stepper("Starts at", seconds(clip.source_in_ns), true, idle),
-                    stepper("Ends at", seconds(clip.source_out_ns), false, idle),
+                    self.stepper("Starts at", seconds(clip.source_in_ns), true),
+                    self.stepper("Ends at", seconds(clip.source_out_ns), false),
                 ]
                 .spacing(18);
                 if count > 1 {
@@ -1622,39 +2093,48 @@ impl App {
     }
 }
 
-/// A time in the source with buttons that move it by a tenth of a second.
-fn stepper<'a>(label: &'static str, value: f64, start: bool, idle: bool) -> Element<'a, Message> {
-    let step = |icon, hint: &'static str, step_ns| {
-        style::icon_button(
-            icon,
-            hint,
-            style::body,
-            idle.then_some(Message::StudioNudge(start, step_ns)),
-        )
-    };
-    row![
-        text(label).size(style::SMALL).width(Length::Fill),
-        container(
-            row![
-                step(style::MINUS, "A tenth of a second earlier", -100_000_000),
-                text(precise(value))
-                    .size(style::SMALL)
-                    .font(style::MEDIUM)
-                    .width(58)
-                    .center(),
-                step(style::PLUS, "A tenth of a second later", 100_000_000),
-            ]
-            .align_y(Alignment::Center)
-        )
-        .style(|theme: &iced::Theme| {
-            style::filled_shape(
-                theme.extended_palette().background.neutral.color,
-                style::PILL,
+impl App {
+    /// A time in the source that can be typed, with buttons that move it by a tenth of a second.
+    fn stepper(&self, label: &'static str, value: f64, start: bool) -> Element<'_, Message> {
+        let idle = self.studio.progress.is_none();
+        let step = |icon, hint: &'static str, step_ns| {
+            style::icon_button(
+                icon,
+                hint,
+                style::body,
+                idle.then_some(Message::StudioNudge(start, step_ns)),
             )
-        }),
-    ]
-    .align_y(Alignment::Center)
-    .into()
+        };
+        let shown = match &self.studio.typed {
+            Some((typed, words)) if *typed == start => words.clone(),
+            _ => precise(value),
+        };
+        let time = style::input("0:00.00", &shown)
+            .padding([8, 4])
+            .width(74)
+            .align_x(Alignment::Center)
+            .on_input_maybe(idle.then_some(move |words| Message::StudioType(start, words)))
+            .on_submit(Message::StudioTyped);
+        row![
+            text(label).size(style::SMALL).width(Length::Fill),
+            container(
+                row![
+                    step(style::MINUS, "A tenth of a second earlier", -100_000_000),
+                    time,
+                    step(style::PLUS, "A tenth of a second later", 100_000_000),
+                ]
+                .align_y(Alignment::Center)
+            )
+            .style(|theme: &iced::Theme| {
+                style::filled_shape(
+                    theme.extended_palette().background.neutral.color,
+                    style::PILL,
+                )
+            }),
+        ]
+        .align_y(Alignment::Center)
+        .into()
+    }
 }
 
 fn apply(project: &mut Project, selected: Selected, change: Change, video_height: u32) {
@@ -1701,6 +2181,26 @@ fn apply(project: &mut Project, selected: Selected, change: Change, video_height
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_are_read_as_people_type_them() {
+        let seconds = |words| typed_time(words).map(|ns| ns as f64 / 1e9);
+        assert_eq!(seconds("12.5"), Some(12.5));
+        assert_eq!(seconds(" 0:07,25 "), Some(7.25));
+        assert_eq!(seconds("1:02:03"), Some(3723.0));
+        for wrong in [
+            "",
+            "abc",
+            "-3",
+            "1:2:3:4",
+            "1:",
+            "1e9",
+            "inf",
+            "99999999999",
+        ] {
+            assert_eq!(typed_time(wrong), None, "{wrong}");
+        }
+    }
 
     #[test]
     fn a_real_clip_shows_its_film_and_the_sound_of_each_track() {

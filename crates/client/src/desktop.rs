@@ -14,6 +14,8 @@ pub struct Behavior {
     pub sound: bool,
     /// How long footage can still be saved after replay is turned off. Zero deletes it at once.
     pub keep_seconds: u16,
+    /// Keep clips that were opened in Studio in memory and prepare playback ahead of time.
+    pub keep_loaded: bool,
 }
 
 impl Default for Behavior {
@@ -24,6 +26,7 @@ impl Default for Behavior {
             notify: true,
             sound: true,
             keep_seconds: 60,
+            keep_loaded: false,
         }
     }
 }
@@ -69,13 +72,28 @@ pub async fn notify(_title: &str, _body: &str) {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
+    Video,
     Picture,
     Music,
 }
 
 impl FileKind {
+    /// What a file is, by its name.
+    pub fn of(path: &std::path::Path) -> Option<Self> {
+        let ending = path.extension()?.to_str()?.to_lowercase();
+        [Self::Video, Self::Picture, Self::Music]
+            .into_iter()
+            .find(|kind| kind.describe().1.iter().any(|name| name[2..] == ending))
+    }
+
     fn describe(self) -> (&'static str, &'static [&'static str]) {
         match self {
+            Self::Video => (
+                "Videos",
+                &[
+                    "*.mp4", "*.mkv", "*.mov", "*.webm", "*.avi", "*.m4v", "*.ts",
+                ],
+            ),
             Self::Picture => (
                 "Pictures",
                 &["*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp", "*.gif"],

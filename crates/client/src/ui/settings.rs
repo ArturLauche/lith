@@ -721,6 +721,14 @@ impl App {
             wide,
         ));
 
+        let editor = [style::switch(
+            "Keep videos loaded",
+            "Clips you opened before show at once, and playback is ready before you press play. \
+             Uses more memory, and more processor power while you edit.",
+            behavior.keep_loaded,
+            with(|behavior, on| behavior.keep_loaded = on),
+        )];
+
         let appearance = [
             style::setting(
                 "Theme",
@@ -754,6 +762,7 @@ impl App {
             style::group("Clips", clips),
             style::group("Shortcuts", shortcuts),
             style::group("Startup and alerts", startup),
+            style::group("Studio", editor),
             style::group("Appearance", appearance),
         ]
         .spacing(28)

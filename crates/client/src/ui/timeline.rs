@@ -14,6 +14,8 @@ use iced::widget::image::Handle;
 use iced::widget::text::Alignment;
 use iced::widget::{column, stack};
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, Vector, window};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Instant;
 
 pub use crate::studio::edit::{LAST_FRAME, Selected};
@@ -99,6 +101,10 @@ pub struct Timeline<'a> {
     pub music_ns: u64,
     pub editable: bool,
     pub modifiers: keyboard::Modifiers,
+    /// The film and the sound of other videos on the timeline.
+    pub extras: &'a HashMap<PathBuf, (Vec<Handle>, Vec<f32>)>,
+    /// Where a file that is held over the timeline would go.
+    pub over: Option<u64>,
     /// How far the timeline is scrolled, and how much of it can be seen.
     pub view: (f32, f32),
 }
@@ -318,7 +324,7 @@ impl<'a> Timeline<'a> {
         let (from, to) = if frame == clip.source_in_ns {
             (0, clip.source_in_ns)
         } else {
-            (clip.source_out_ns, self.project.duration_ns)
+            (clip.source_out_ns, self.project.source(clip).1)
         };
         let start = frame == clip.source_in_ns;
         let neighbour = if start {
@@ -344,6 +350,7 @@ impl<'a> Timeline<'a> {
             position_ns: 0,
             source_in_ns: from,
             source_out_ns: to,
+            extra: clip.extra.clone(),
         };
         Some((sides, hidden))
     }
@@ -427,11 +434,19 @@ impl Media<'_> {
         clip: &TimelineClip,
         opacity: f32,
     ) {
-        let ((left, right), film) = (sides, self.0.film);
+        let (left, right) = sides;
+        let film = match &clip.extra {
+            None => self.0.film,
+            Some(extra) => self
+                .0
+                .extras
+                .get(&extra.path)
+                .map_or(&[][..], |(film, _)| film),
+        };
         if film.is_empty() || right <= left {
             return;
         }
-        let duration = self.0.project.duration_ns.max(1) as f64;
+        let duration = self.0.project.source(clip).1.max(1) as f64;
         // Pictures are only clipped to this area, so it must not reach beyond the timeline.
         let (from, to) = (left.max(0.0), right.min(frame.width()));
         if to <= from {
@@ -494,14 +509,26 @@ impl Media<'_> {
             (style::accent(theme).scale_alpha(0.2), style::accent(theme))
         };
         frame.fill(&shape, fill.scale_alpha(opacity));
-        let Some((_, peaks)) = line
-            .waves
-            .iter()
-            .find(|(wave, peaks)| *wave == stream && !peaks.is_empty())
-        else {
+        let peaks = match &clip.extra {
+            None => line
+                .waves
+                .iter()
+                .find(|(wave, _)| *wave == stream)
+                .map(|(_, peaks)| peaks),
+            // Other videos are heard on one track only.
+            Some(extra) => line
+                .extras
+                .get(&extra.path)
+                .map(|(_, peaks)| peaks)
+                .filter(|_| {
+                    let track = line.project.extra_track();
+                    track.is_some_and(|track| track.stream == stream)
+                }),
+        };
+        let Some(peaks) = peaks.filter(|peaks| !peaks.is_empty()) else {
             return;
         };
-        let duration = line.project.duration_ns.max(1) as f64;
+        let duration = line.project.source(clip).1.max(1) as f64;
         let place = |x: f32| {
             let part = f64::from((x - left) / (right - left));
             let at = clip.source_in_ns as f64 + part * clip.length_ns() as f64;
@@ -835,7 +862,8 @@ impl canvas::Program<Message> for Timeline<'_> {
 
         self.draw_parts(&mut frame, touch, &selection, theme, scale);
 
-        if let Some(guide) = self.draft.and_then(|draft| draft.guide) {
+        let guide = self.draft.and_then(|draft| draft.guide);
+        if let Some(guide) = guide.or(self.over) {
             let x = scale.x(guide as f64);
             let size = Size::new(3.0, bounds.height - RULER + LANE_GAP);
             let line =
@@ -1072,16 +1100,7 @@ impl<'a> Placement<'a> {
 
     /// The video's own area inside the black stage.
     fn picture(&self, size: Size) -> Rectangle {
-        let ratio = self.video.0.max(1) as f32 / self.video.1.max(1) as f32;
-        let (width, height) = if size.width / size.height > ratio {
-            (size.height * ratio, size.height)
-        } else {
-            (size.width, size.width / ratio)
-        };
-        Rectangle::new(
-            Point::new((size.width - width) / 2.0, (size.height - height) / 2.0),
-            Size::new(width, height),
-        )
+        picture_area(size, self.video)
     }
 
     /// Where an overlay lies, if it is shown at the playhead.
@@ -1377,6 +1396,26 @@ impl canvas::Program<Message> for Placement<'_> {
     }
 }
 
+/// The time at a place on a timeline of this width.
+pub fn time_at(project: &Project, x: f32, width: f32) -> u64 {
+    let span = project.timeline_duration_ns().max(1) as f64;
+    Scale { span, width }.time(x).max(0) as u64
+}
+
+/// The video's own area in a stage of this size.
+pub fn picture_area(size: Size, video: (u32, u32)) -> Rectangle {
+    let ratio = video.0.max(1) as f32 / video.1.max(1) as f32;
+    let (width, height) = if size.width / size.height > ratio {
+        (size.height * ratio, size.height)
+    } else {
+        (size.width, size.width / ratio)
+    };
+    Rectangle::new(
+        Point::new((size.width - width) / 2.0, (size.height - height) / 2.0),
+        Size::new(width, height),
+    )
+}
+
 /// Names of the lanes, lined up with the timeline beside them.
 pub fn heads<'a>(
     project: &'a Project,
@@ -1406,6 +1445,7 @@ mod tests {
             position_ns,
             source_in_ns,
             source_out_ns,
+            extra: None,
         };
         Project {
             version: 1,
@@ -1446,6 +1486,8 @@ mod tests {
             editable: true,
             modifiers: keyboard::Modifiers::empty(),
             view: (0.0, 1000.0),
+            extras: Box::leak(Box::default()),
+            over: None,
         }
     }
 
@@ -1703,6 +1745,7 @@ mod tests {
             position_ns: S / 2,
             source_in_ns: 0,
             source_out_ns: 2 * S,
+            extra: None,
         }];
         project.creative.overlays = vec![Overlay::Text(TextOverlay {
             text: text.into(),

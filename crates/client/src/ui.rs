@@ -15,14 +15,14 @@ mod timeline;
 use crate::backend::Command;
 use crate::desktop::Behavior;
 use crate::recorder::{AudioTrackMode, Settings};
+use crate::smart_export;
 use crate::status::{Board, Request, Status};
-use crate::studio::edit::Draft;
-use crate::{smart_export, studio::Project};
+use crate::studio::{Extra, edit::Draft};
 use clips::GameFilter;
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
 use iced::widget::{column, container, row, space, stack, text};
-use iced::{Alignment, Element, Length, Size, Subscription, Task, theme, window};
+use iced::{Alignment, Element, Length, Point, Size, Subscription, Task, theme, window};
 use library::{Clip, Preview};
 use motion::slide;
 use preferences::Preferences;
@@ -371,7 +371,7 @@ enum Message {
     Compress,
     Compressed(Result<(PathBuf, u64, String), String>),
     EditClip(PathBuf),
-    ProjectLoaded(Result<(Project, Option<Preview>), String>),
+    ProjectLoaded(Result<studio::Opened, String>),
     StudioMedia(u64, Result<studio::Media, String>),
     StudioPicture(
         PathBuf,
@@ -396,6 +396,20 @@ enum Message {
     StudioDrop,
     /// The pointer rests on this frame of the source while it trims.
     StudioRest(u64, u64),
+    /// Files are held over the window, at a place if the desktop tells it.
+    FilesOver(Vec<PathBuf>, Option<Point>),
+    FilesLeft,
+    FilesDropped(Vec<PathBuf>, Option<Point>),
+    /// Where the parts of Studio were when files were held over them, or dropped.
+    FilesAt(bool, Vec<PathBuf>, Point, studio::Places),
+    /// Put another video at a time.
+    StudioVideo(u64, Result<Extra, String>),
+    StudioExtra(PathBuf, Result<studio::Footage, String>),
+    /// A start or end that is being typed.
+    StudioType(bool, String),
+    StudioTyped,
+    /// Nothing changed for a moment, so playback can be prepared.
+    StudioReady(u64),
     /// Scroll the timeline by some pixels, and where it is now.
     StudioScroll(f32),
     StudioScrolled(f32),
@@ -503,6 +517,8 @@ struct App {
     compression: Option<Arc<Mutex<String>>>,
     export_encoder: &'static str,
     compression_notice: String,
+    /// Film and sound of clips that were opened, if they are to stay loaded.
+    loaded: std::collections::VecDeque<studio::Loaded>,
     studio: Studio,
     hovered: Option<PathBuf>,
     /// Counts opened pages, so that each one moves into place.
@@ -568,6 +584,7 @@ impl App {
             export_encoder: "Auto",
             compression_notice: String::new(),
             studio: Studio::default(),
+            loaded: Default::default(),
             hovered: None,
             pages: 0,
             bar: Bar::Hidden,
@@ -594,7 +611,26 @@ impl App {
         self.opened = Instant::now();
         // Until the desktop says otherwise.
         self.focused = false;
-        open.discard()
+        #[cfg(target_os = "linux")]
+        let open = open.discard().chain(
+            window::run(id, |window| {
+                let (sender, drops) = iced::futures::channel::mpsc::unbounded();
+                crate::drops::listen(window, sender);
+                drops
+            })
+            .then(|drops| {
+                Task::run(drops, |drop| match drop {
+                    crate::drops::Drop::Over(files, at) => Message::FilesOver(files, Some(at)),
+                    crate::drops::Drop::Left => Message::FilesLeft,
+                    crate::drops::Drop::Dropped(files, at) => {
+                        Message::FilesDropped(files, Some(at))
+                    }
+                })
+            }),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let open = open.discard();
+        open
     }
 
     fn quit(&mut self) -> Task<Message> {
@@ -605,6 +641,9 @@ impl App {
         }
         // The recorder starts finishing now, even if an export keeps this process open.
         let _ = self.sender.send(Command::Shutdown);
+        self.studio.stop();
+        #[cfg(target_os = "linux")]
+        crate::drops::stop();
         iced::exit()
     }
 
@@ -778,6 +817,13 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        #[cfg(target_os = "linux")]
+        crate::drops::want(self.takes_files());
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Key(keyboard::Event::ModifiersChanged(modifiers)) => {
                 self.modifiers = modifiers;
@@ -965,6 +1011,7 @@ impl App {
                         self.toast = None;
                     }
                 }
+                self.studio.forget_cut(now);
                 self.bar = match self.bar {
                     Bar::Saved(since) if now - since > Duration::from_millis(1100) => {
                         Bar::Leaving(now, true)
@@ -1191,6 +1238,9 @@ impl App {
                         let auto_game_detection = prefs.auto_game_detection;
                         let muted = prefs.settings.microphone.muted;
                         self.prefs = prefs;
+                        if !self.prefs.behavior.keep_loaded {
+                            self.loaded.clear();
+                        }
                         if edited && !self.applying {
                             self.form.auto_game_detection = auto_game_detection;
                             self.form.microphone.muted = muted;
@@ -1510,6 +1560,13 @@ impl App {
                 iced::Event::Window(
                     window::Event::Opened { size, .. } | window::Event::Resized(size),
                 ) => Some(Message::Resized(size)),
+                iced::Event::Window(window::Event::FileHovered(path)) => {
+                    Some(Message::FilesOver(vec![path], None))
+                }
+                iced::Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FilesLeft),
+                iced::Event::Window(window::Event::FileDropped(path)) => {
+                    Some(Message::FilesDropped(vec![path], None))
+                }
                 iced::Event::Window(window::Event::Focused) => Some(Message::Focused(true)),
                 iced::Event::Window(window::Event::Unfocused) => Some(Message::Focused(false)),
                 _ => None,
@@ -1917,7 +1974,7 @@ fn clip_name(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::studio::TimelineClip;
+    use crate::studio::{Project, TimelineClip};
 
     const S: u64 = 1_000_000_000;
 
@@ -1979,12 +2036,67 @@ mod tests {
     }
 
     #[test]
+    fn files_go_where_they_are_dropped_and_a_cut_can_be_taken_back() {
+        let mut app = app();
+        let project = Project {
+            version: 1,
+            media: "clip.mp4".into(),
+            duration_ns: 20 * S,
+            clips: vec![TimelineClip {
+                position_ns: 0,
+                source_in_ns: 0,
+                source_out_ns: 20 * S,
+                extra: None,
+            }],
+            magnet: true,
+            snap: true,
+            master_volume: 100,
+            audio_tracks: Vec::new(),
+            creative: Default::default(),
+        };
+        // Without an open clip there is nothing to drop on, and Lith says so.
+        let _ = app.update(Message::FilesDropped(vec!["a.png".into()], None));
+        assert!(app.notice.contains("Open a clip"));
+        app.tab = Tab::Studio;
+        app.studio.project = Some(project.clone());
+        assert!(app.takes_files());
+        let extra = Extra {
+            path: "other.mp4".into(),
+            duration_ns: 5 * S,
+            sound: None,
+        };
+        let _ = app.update(Message::StudioVideo(15 * S, Ok(extra)));
+        let clips = |app: &App| app.studio.project.as_ref().unwrap().clips.clone();
+        assert_eq!(clips(&app).len(), 2);
+        assert_eq!(
+            (app.studio.selected, app.studio.playhead),
+            (Selected::Part(1), 20 * S)
+        );
+        assert!(clips(&app)[1].extra.is_some());
+        let _ = app.update(Message::StudioUndo);
+
+        // A typed end cuts, and for a moment one press brings it back.
+        let _ = app.update(Message::StudioSelect(Selected::Part(0)));
+        let _ = app.update(Message::StudioType(false, "0:07.5".into()));
+        let _ = app.update(Message::StudioTyped);
+        assert_eq!(clips(&app)[0].source_out_ns, 7_500_000_000);
+        assert!(app.studio.waiting(), "a tick has to end the offer");
+        let _ = app.update(Message::StudioUndo);
+        assert_eq!(app.studio.project, Some(project.clone()));
+        let _ = app.update(Message::StudioType(true, "nonsense".into()));
+        let _ = app.update(Message::StudioTyped);
+        assert!(app.notice.contains("nonsense"));
+        assert_eq!(app.studio.project, Some(project));
+    }
+
+    #[test]
     fn a_finished_drag_is_one_step_and_a_cancelled_one_is_none() {
         use crate::studio::edit::{self, Edge, Grip, Rules};
         let clip = |position_ns, source_in_ns, source_out_ns| TimelineClip {
             position_ns,
             source_in_ns,
             source_out_ns,
+            extra: None,
         };
         let project = Project {
             version: 1,
@@ -2062,6 +2174,7 @@ mod tests {
                 position_ns: 0,
                 source_in_ns: 0,
                 source_out_ns: 20 * S,
+                extra: None,
             }],
             magnet: true,
             snap: true,

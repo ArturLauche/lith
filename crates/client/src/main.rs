@@ -1,5 +1,7 @@
 mod backend;
 mod desktop;
+#[cfg(target_os = "linux")]
+mod drops;
 mod encoder;
 mod game_detection;
 mod hotkey;

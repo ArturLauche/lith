@@ -1,7 +1,7 @@
 //! What dragging on the timeline does to a project, and what can be undone. Only times, no pixels.
 
-use super::Project;
 use super::creative::{BackgroundAudio, Overlay};
+use super::{Extra, MAX_TIMELINE_CLIPS, Project, TimelineClip};
 
 /// The shortest part or title that dragging can leave.
 pub const SHORTEST: u64 = 100_000_000;
@@ -190,6 +190,47 @@ pub fn drag(
     draft
 }
 
+/// Where a video of this length would go in if it were dropped at `at`: between two parts with
+/// the magnet, else at the closest free place.
+pub fn slot(project: &Project, length_ns: u64, at: u64) -> (usize, u64) {
+    let parts = 0..project.clips.len();
+    if project.magnet {
+        let index = parts
+            .take_while(|index| {
+                let clip = &project.clips[*index];
+                clip.position_ns + clip.length_ns() / 2 <= at
+            })
+            .count();
+        let before = index.checked_sub(1).map(|before| &project.clips[before]);
+        return (index, before.map_or(0, TimelineClip::end_ns));
+    }
+    let fixed: Vec<_> = parts.map(|index| bounds(project, index)).collect();
+    let (start, end) = (at as i64, (at + length_ns) as i64);
+    let start = start + nearest_free(&[(start, end)], &fixed, 0);
+    let index = fixed.iter().take_while(|(from, _)| *from < start).count();
+    (index, start as u64)
+}
+
+/// Put a whole video on the timeline. Without `extra` it is the opened clip once more.
+pub fn insert(project: &mut Project, extra: Option<Extra>, at: u64) -> Result<usize, String> {
+    if project.clips.len() >= MAX_TIMELINE_CLIPS {
+        return Err("Timeline is at the 256 clip limit".into());
+    }
+    let length_ns = extra
+        .as_ref()
+        .map_or(project.duration_ns, |extra| extra.duration_ns);
+    let (index, position_ns) = slot(project, length_ns, at);
+    let clip = TimelineClip {
+        position_ns,
+        source_in_ns: 0,
+        source_out_ns: length_ns,
+        extra,
+    };
+    project.clips.insert(index, clip);
+    project.settle()?;
+    Ok(index)
+}
+
 /// The correction that brings one of `edges` to the closest target within reach, and that target.
 fn snap(edges: &[i64], targets: &[i64], reach: u64) -> Option<(i64, i64)> {
     if reach == 0 {
@@ -234,7 +275,7 @@ fn trim(
     let (before, after) = project.room(index);
     // Where the source begins and ends on the timeline.
     let first = start - clip.source_in_ns as i64;
-    let last = first + project.duration_ns as i64;
+    let last = first + project.source(clip).1 as i64;
     let held = [Selected::Part(index)];
     let mut times = targets(project, &held, !project.magnet, rules);
     let (edge_at, low, high) = if edge == Edge::Start {
@@ -521,7 +562,6 @@ fn cut_music(audio: &mut BackgroundAudio, start: u64, end: u64, file_ns: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::TimelineClip;
     use super::super::creative::{Creative, TextOverlay};
     use super::*;
 
@@ -533,6 +573,7 @@ mod tests {
             position_ns: position * S,
             source_in_ns: from * S,
             source_out_ns: to * S,
+            extra: None,
         };
         Project {
             version: 1,
@@ -770,6 +811,37 @@ mod tests {
         let joined = pulled(&beside.project, Selected::Part(2), Edge::Whole, -4.95);
         assert_eq!(joined.guide, Some(10 * S));
         assert_eq!(parts(&joined.project), parts(&free()));
+    }
+
+    #[test]
+    fn another_video_goes_in_where_it_is_dropped() {
+        let extra = Extra {
+            path: "other.mp4".into(),
+            duration_ns: 3 * S,
+            sound: None,
+        };
+        // Parts of 4, 6 and 2 seconds: past the middle of the first means behind it.
+        for (at, index) in [(0, 0), (S, 0), (3 * S, 1), (90 * S, 3)] {
+            let mut project = project();
+            assert_eq!(insert(&mut project, Some(extra.clone()), at), Ok(index));
+            assert_eq!(project.timeline_duration_ns(), 15 * S);
+            assert_eq!(project.extras(), [&extra]);
+        }
+        let mut project = free();
+        project.clips.remove(1);
+        insert(&mut project, Some(extra.clone()), 5 * S).unwrap();
+        assert_eq!(project.clips[1].position_ns, 5 * S);
+        insert(&mut project, Some(extra), 6 * S).unwrap();
+        assert_eq!(
+            project.clips[3].position_ns,
+            12 * S,
+            "no other gap is long enough"
+        );
+        // Its own length limits it, not that of the opened clip.
+        let longest = pull(&project, Selected::Part(3), Edge::End, 50.0);
+        assert_eq!(longest.project.clips[3].length_ns(), 3 * S);
+        let shorter = pull(&project, Selected::Part(1), Edge::Start, 1.0);
+        assert_eq!(shorter.project.clips[1].source_in_ns, S);
     }
 
     #[test]
