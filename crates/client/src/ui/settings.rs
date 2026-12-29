@@ -364,7 +364,11 @@ impl App {
             let video = [
                 style::setting(
                     "Record with",
-                    "Automatic uses your graphics card when it can, which costs games the least.",
+                    if cfg!(windows) {
+                        "Automatic uses an NVIDIA card if there is one, and the processor otherwise. AMD and Intel cards are not supported on Windows yet."
+                    } else {
+                        "Automatic uses your graphics card when it can, which costs games the least."
+                    },
                     style::select(
                         ENCODERS,
                         ENCODERS
