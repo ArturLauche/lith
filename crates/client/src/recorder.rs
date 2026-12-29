@@ -885,19 +885,28 @@ fn segment_indexes(dir: &Path) -> io::Result<Vec<(u32, PathBuf)>> {
     Ok(indexes)
 }
 
+fn segment_number(name: &str) -> Option<u32> {
+    name.strip_prefix("seg_")?.strip_suffix(".ts")?.parse().ok()
+}
+
 fn next_segment(dir: &Path) -> io::Result<u32> {
-    let mut next = 0;
+    let mut latest = None;
     for entry in fs::read_dir(dir)? {
-        if let Some(number) = entry?
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_prefix("seg_")?.strip_suffix(".ts"))
-            .and_then(|number| number.parse::<u32>().ok())
-        {
-            next = next.max(number + 1);
+        latest = latest.max(entry?.file_name().to_str().and_then(segment_number));
+    }
+    for (_, index) in segment_indexes(dir)? {
+        for (name, _) in index_rows(&index)? {
+            latest = latest.max(segment_number(&name));
         }
     }
-    Ok(next)
+    latest.map_or(Ok(0), |number| {
+        number.checked_add(1).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Replay segment numbering exhausted",
+            )
+        })
+    })
 }
 
 /// Remove segments that a stopped encoder never finished.
@@ -955,7 +964,7 @@ fn is_segment_name(name: &str) -> bool {
         .is_some_and(|number| number.len() >= 9 && number.bytes().all(|c| c.is_ascii_digit()))
 }
 
-fn indexed_segments(dir: &Path, index: &Path) -> io::Result<Vec<(PathBuf, f64)>> {
+fn index_rows(index: &Path) -> io::Result<Vec<(String, f64)>> {
     let csv = match fs::read_to_string(index) {
         Ok(csv) => csv,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -992,10 +1001,23 @@ fn indexed_segments(dir: &Path, index: &Path) -> io::Result<Vec<(PathBuf, f64)>>
         {
             return Err(invalid());
         }
-        let file = dir.join(name);
+        files.push((name.to_owned(), duration));
+    }
+    Ok(files)
+}
+
+fn indexed_segments(dir: &Path, index: &Path) -> io::Result<Vec<(PathBuf, f64)>> {
+    let mut files = Vec::new();
+    for (name, duration) in index_rows(index)? {
+        let file = dir.join(&name);
         match fs::metadata(&file) {
             Ok(metadata) if metadata.len() > 0 => files.push((file, duration)),
-            Ok(_) => return Err(invalid()),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Empty FFmpeg segment: {name}"),
+                ));
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue, // Pruned from the start of the ring.
             Err(e) => return Err(e),
         }
@@ -3456,6 +3478,20 @@ pub(crate) mod tests {
         );
         recorder.stop();
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn restart_skips_numbers_still_listed_after_all_files_are_pruned() {
+        let dir = scratch_dir("segment-number");
+        let index = dir.0.join(segment_index(0, 0));
+        fs::write(&index, "seg_000000000.ts,0.0,2.0\n").unwrap();
+        fs::write(dir.0.join("seg_000000000.ts"), [0; 10]).unwrap();
+        fs::write(dir.0.join("seg_000000001.ts"), [0; 10]).unwrap();
+        assert_eq!(next_segment(&dir.0).unwrap(), 2);
+
+        prune_segments(&dir.0, 2, 10).unwrap();
+        remove_unlisted_segments(&dir.0).unwrap();
+        assert_eq!(next_segment(&dir.0).unwrap(), 1);
     }
 
     #[test]
