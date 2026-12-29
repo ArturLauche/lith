@@ -885,7 +885,8 @@ fn remove_unlisted_segments(dir: &Path) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "ts") && !listed.contains(&path) {
-            fs::remove_file(path)?;
+            // Windows can hold a crashed encoder's file for a moment. The next run tries again.
+            let _ = fs::remove_file(path);
         }
     }
     Ok(())
@@ -985,8 +986,10 @@ fn prune_segments(dir: &Path, max_completed: usize, byte_limit: u64) -> io::Resu
         if completed - index <= max_completed && bytes <= byte_limit {
             break;
         }
-        fs::remove_file(path)?;
-        bytes = bytes.saturating_sub(*size);
+        // A file that cannot go yet still counts towards the limit below.
+        if fs::remove_file(path).is_ok() {
+            bytes = bytes.saturating_sub(*size);
+        }
     }
     if bytes > byte_limit {
         return Err(io::Error::other(
