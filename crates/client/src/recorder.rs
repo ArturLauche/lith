@@ -2848,7 +2848,18 @@ pub(crate) mod tests {
                 }
                 Ok(())
             });
+        let encoder_index = buffer.0.join(segment_index(0, 0));
+        let listed = || index_rows(&encoder_index).unwrap();
+        wait_until("a finished segment", &recorder, || !listed().is_empty());
+        // A segment that finishes after the press belongs to the recording, even if the recording
+        // has to wait for a save before it can look.
+        let gate = recorder.shared.gate.clone();
+        let lock = gate.lock().unwrap();
+        let before = listed().len();
         let recording = recorder.start_recording().unwrap();
+        wait_until("the next segment", &recorder, || listed().len() > before);
+        let first = listed()[before].0.clone();
+        drop(lock);
         let staged_index = || {
             let folder = fs::read_dir(&output.0).ok()?.next()?.ok()?.path();
             fs::read_to_string(folder.join("index.csv")).ok()
@@ -2856,15 +2867,14 @@ pub(crate) mod tests {
         wait_until("first staged segment", &recorder, || {
             staged_index().is_some_and(|index| !index.is_empty())
         });
+        assert!(staged_index().unwrap().starts_with(&first));
         let bad_index = buffer.0.join(segment_index(0, 99));
         fs::write(&bad_index, "temporarily unreadable\n").unwrap();
         std::thread::sleep(Duration::from_millis(750));
         assert!(!recording.is_finished());
 
-        let gate = recorder.shared.gate.clone();
         let lock = gate.lock().unwrap();
         let staged = staged_index().unwrap();
-        let encoder_index = buffer.0.join(segment_index(0, 0));
         wait_until(
             "a finished segment the collector has not seen",
             &recorder,

@@ -34,11 +34,16 @@ impl Recording {
         prefix: String,
         shared: Shared,
     ) -> io::Result<Self> {
+        // Segments finished before this moment are replay, not recording. Looked up here, because
+        // one can finish while the new thread waits for its turn.
+        let last = all_segments(&buffer)?
+            .pop()
+            .and_then(|(_, run, name, _)| Some((run, segment_number(&name)?)));
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let worker = thread::Builder::new()
             .name("lith-recording".into())
-            .spawn(move || collect(&buffer, &output, &prefix, &shared, &stopping))?;
+            .spawn(move || collect(&buffer, &output, &prefix, &shared, &stopping, last))?;
         Ok(Self {
             started: Instant::now(),
             stop,
@@ -80,9 +85,8 @@ fn collect(
     prefix: &str,
     shared: &Shared,
     stop: &AtomicBool,
+    mut last: Option<(PathBuf, u32)>,
 ) -> io::Result<Vec<PathBuf>> {
-    let mut last = None;
-    let mut started = false;
     let mut folders: Vec<Folder> = Vec::new();
     let mut staged = 0;
     let mut deadline = None;
@@ -98,15 +102,7 @@ fn collect(
         let expired = deadline.is_some_and(|deadline| now >= deadline);
         let segments = {
             let _lock = shared.gate.lock().unwrap();
-            all_segments(buffer).and_then(|mut segments| {
-                if !started {
-                    // Segments already finished when the collector starts belong to replay.
-                    last = segments
-                        .pop()
-                        .and_then(|(_, run, name, _)| Some((run, segment_number(&name)?)));
-                    started = true;
-                    return Ok(Vec::new());
-                }
+            all_segments(buffer).and_then(|segments| {
                 // Open files stay readable after pruning.
                 segments
                     .into_iter()
