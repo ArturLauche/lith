@@ -483,6 +483,9 @@ impl Backend {
             Ok(None) => self.show_stopped(),
             Err(error) => {
                 self.announce = false;
+                if self.behavior.sound {
+                    desktop::sound(false);
+                }
                 self.alert("Instant replay did not start", error.clone());
                 self.show_stopped();
                 self.board.lock().warn(error);
@@ -546,6 +549,9 @@ impl Backend {
         }
         self.failed = true;
         self.announce = false;
+        if self.behavior.sound {
+            desktop::sound(false);
+        }
         self.alert("Recording stopped", error.clone());
         let available = self.recorder.as_ref().map_or(0.0, |recorder| {
             recorder.lock().unwrap().report().available_seconds
