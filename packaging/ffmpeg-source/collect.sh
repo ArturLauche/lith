@@ -64,7 +64,10 @@ for name in $(printf '%s\n' "${!wanted[@]}" | sort); do
     if grep -E '(^|/)\.git/HEAD$' "$work/list" > "$work/heads"; then
         heads=$(tar -xOf "$out/$file" -T "$work/heads" | sort -u | tr '\n' ' ')
         for commit in $(grep -oE '\b[0-9a-f]{40}\b' <<< "${wanted[$name]}"); do
-            [[ $heads == *$commit* ]] || { echo "$name lacks $commit" >&2; exit 1; }
+            [[ $heads == *$commit* ]] && continue
+            # Some histories are deleted on purpose, right after this very commit was checked out.
+            grep -qE "checkout \"?$commit\"? && rm -rf [^ ]+/\.git" <<< "${wanted[$name]}" ||
+                { echo "$name lacks $commit" >&2; exit 1; }
         done
     fi
     printf '%s\t%s\t%s\n' "$file" "${wanted[$name]}" "$heads" >> "$out/MANIFEST.tsv"
@@ -87,8 +90,10 @@ for archive in "$out"/*.tar.xz; do
     folder=$(mktemp -d -p "$work")
     tar -tf "$archive" > "$work/list"
     awk 'tolower($0) !~ /\/(tests?|fuzz(ing)?|docs?|examples?|python)\// &&
-        /^(\.\/)?([^\/]+\/)?([^\/]+\/)?([^\/]+\/)?(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE)[^\/]*$/' \
+        /^(\.\/)?([^\/]+\/)?([^\/]+\/)?([^\/]+\/)?(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE)[^\/]*$|^\.\/distrib\/gpl\.txt$/' \
         "$work/list" > "$folder.list"
+    # NVIDIA's headers carry their licence at the top.
+    grep -E '^\./ffnvcodec/include/ffnvcodec/nvEncodeAPI\.h$' "$work/list" >> "$folder.list" || [ $? = 1 ]
     tar -xf "$archive" -C "$folder" -T "$folder.list"
     found=0
     while IFS= read -r file; do
@@ -98,10 +103,13 @@ for archive in "$out"/*.tar.xz; do
         [ -z "${seen[$sum]:-}" ] || { printf '%s %s: same text as %s\n\n' "$(basename "$archive" .tar.xz)" "$file" "${seen[$sum]}"; continue; }
         seen[$sum]="$(basename "$archive" .tar.xz) $file"
         printf '%s\n%s\n%s\n' "$(printf '=%.0s' {1..79})" "${seen[$sum]}" "$(printf '=%.0s' {1..79})"
-        cat "$folder/$file"
+        case $file in
+        *.h) sed '/\*\//q' "$folder/$file" ;;
+        *) cat "$folder/$file" ;;
+        esac
         printf '\n\n'
     done < "$folder.list"
-    [ "$found" = 1 ] || echo "$(basename "$archive")" >> "$out/WITHOUT-LICENCE-FILE.txt"
+    [ "$found" = 1 ] || { echo "$(basename "$archive") has no licence" >&2; exit 1; }
 done > "$out/LICENSES.txt"
 
 cp "$here/README.txt" "$here/../ffmpeg.env" "$out/"

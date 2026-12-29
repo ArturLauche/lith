@@ -16,19 +16,27 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - run: packaging/ffmpeg-source/collect.sh "$RUNNER_TEMP/ffmpeg-source"
-      - name: Pack, and show what is in it
+      - name: Pack in parts, because a file of a release has to be smaller than 2 GiB
         run: |
           . packaging/ffmpeg.env
           cd "$RUNNER_TEMP"
-          tar -cf "$NAME-source.tar" ffmpeg-source
-          sha256sum "$NAME-source.tar"
-          stat -c '%s bytes' "$NAME-source.tar"
+          mkdir parts
+          tar -cf - ffmpeg-source | split -d -b 1500M - "parts/$NAME-source.tar."
           cat ffmpeg-source/MANIFEST.tsv
-          cat ffmpeg-source/WITHOUT-LICENCE-FILE.txt || true
-          wc -c ffmpeg-source/LICENSES.txt
+          cd parts
+          ls -l
+          sha256sum -- *
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: ffmpeg-source
           compression-level: 0
-          path: ${{ runner.temp }}/ffmpeg-n*-source.tar
+          path: ${{ runner.temp }}/parts/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ffmpeg-licences
+          path: |
+            ${{ runner.temp }}/ffmpeg-source/LICENSES.txt
+            ${{ runner.temp }}/ffmpeg-source/MANIFEST.tsv
+            ${{ runner.temp }}/ffmpeg-source/SHA256SUMS
           if-no-files-found: error
