@@ -4,6 +4,7 @@
 
 ### Added
 
+- Lith is licensed under the GNU General Public License, version 3 or later.
 - New interface: one panel for the recorder with a line that fills as footage is ready, large clip pictures with actions on hover, game filters, favorites, selecting several clips, and dark and light themes in ivory and grey.
 - Studio is a timeline with film, a waveform for each sound track, text, pictures and music. Everything is edited by dragging, saved automatically and can be undone, and exports show their progress.
 - Continuous recording beside the replay buffer, recovered on the next start after a crash.

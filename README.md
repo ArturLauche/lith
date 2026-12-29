@@ -213,3 +213,13 @@ LITH_TEST_ENCODER=VAAPI cargo test --release -p lith-client sustains_1080p60 -- 
 ```
 
 Changes are listed in the [changelog](CHANGELOG.md).
+
+## Contributing
+
+Please open an issue before you write a larger change. Outside code needs a contributor agreement that also lets the maintainer offer Lith under other licences. That agreement is not written yet, so ask first.
+
+## Licence
+
+Lith is free software under the [GNU General Public License](LICENSE), version 3 or later. You may use, share and change it. If you distribute it or a program based on it, you must do so under the same licence and provide the source code. It comes without any warranty.
+
+Copyright © 2026 Ari ([ariisadev](https://github.com/ariisadev)). The Rubik font has its own licence, the [SIL Open Font License](crates/client/assets/fonts/OFL.txt). FFmpeg is a separate program and not part of Lith.
