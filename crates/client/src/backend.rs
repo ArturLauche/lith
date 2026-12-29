@@ -33,7 +33,8 @@ pub enum Command {
     Stop,
     /// The shortcut, the tray or the command line, where no window shows what happened.
     Toggle,
-    SetMicrophoneMute(bool),
+    /// Record the microphone, or not, until replay is turned off.
+    SetMicrophone(bool),
     SetPreferences(Box<Preferences>),
     /// Start or finish a continuous recording of the running buffer.
     SetRecording(bool),
@@ -80,6 +81,10 @@ struct Backend {
     announce: bool,
     hotkeys: Option<PortalTask>,
     configure: Option<mpsc::UnboundedSender<()>>,
+    /// Whether to record the microphone for now, if that was changed outside the settings.
+    microphone: Option<bool>,
+    /// Whether the running recorder has the microphone as an input.
+    listening: bool,
 }
 
 impl Backend {
@@ -106,7 +111,53 @@ impl Backend {
             announce: false,
             hotkeys: None,
             configure: None,
+            microphone: None,
+            listening: false,
         }
+    }
+
+    /// The settings with the microphone as it was chosen for now.
+    fn current(&self) -> Settings {
+        let mut settings = self.settings.clone();
+        if let Some(on) = self.microphone {
+            settings.microphone.enabled |= on;
+            settings.microphone.muted = !on;
+        }
+        settings
+    }
+
+    fn show_microphone(&self) {
+        let recorded =
+            |settings: &Settings| settings.microphone.enabled && !settings.microphone.muted;
+        let mut status = self.board.lock();
+        status.microphone = recorded(&self.current());
+        status.microphone_for_now = status.microphone != recorded(&self.settings);
+    }
+
+    /// Record the microphone, or not, until replay is turned off. The settings stay as they are.
+    async fn set_microphone(&mut self, on: bool) {
+        let running = self.starting.is_some() || (self.recorder.is_some() && !self.failed);
+        if running && self.starting.is_none() && self.listening {
+            self.microphone = Some(on);
+            self.mute(!on);
+        } else if running {
+            if self.recording.is_some() {
+                self.board
+                    .lock()
+                    .warn("Stop your recording first, then turn the microphone on");
+                return;
+            }
+            // The microphone is a new input, so the recorder starts again with the same footage.
+            let keep = self.behavior.keep_seconds;
+            self.behavior.keep_seconds = keep.max(60);
+            self.stop().await;
+            self.behavior.keep_seconds = keep;
+            self.microphone = Some(on);
+            self.start();
+        } else {
+            self.microphone = Some(on);
+        }
+        self.show_microphone();
     }
 
     fn alert(&self, title: &'static str, body: String) {
@@ -128,7 +179,11 @@ impl Backend {
         let keys =
             |settings: &Settings| (settings.shortcut.clone(), settings.toggle_shortcut.clone());
         let changed = self.hotkeys.is_none() || keys(&self.settings) != keys(&preferences.settings);
+        if self.settings.microphone != preferences.settings.microphone {
+            self.microphone = None;
+        }
         self.settings = preferences.settings;
+        self.show_microphone();
         self.auto_game_detection = preferences.auto_game_detection;
         self.behavior = preferences.behavior;
         if changed {
@@ -184,7 +239,9 @@ impl Backend {
         recover_recordings(&self.settings, self.board.clone());
         let (cancel, stop) = oneshot::channel();
         let kept = self.kept.as_ref().map(|kept| kept.recorder.clone());
-        let task = tokio::spawn(start_capture(self.settings.clone(), kept, stop));
+        let settings = self.current();
+        self.listening = settings.microphone.enabled;
+        let task = tokio::spawn(start_capture(settings, kept, stop));
         self.starting = Some(Starting { cancel, task });
     }
 
@@ -220,6 +277,8 @@ impl Backend {
         }
         self.failed = false;
         self.announce = false;
+        self.microphone = None;
+        self.show_microphone();
         self.show_stopped();
     }
 
@@ -630,7 +689,7 @@ pub async fn run(
                 Some(Command::Start) => backend.start(),
                 Some(Command::Stop) => backend.stop().await,
                 Some(Command::Toggle) => backend.toggle().await,
-                Some(Command::SetMicrophoneMute(muted)) => backend.mute(muted),
+                Some(Command::SetMicrophone(on)) => backend.set_microphone(on).await,
                 Some(Command::SetRecording(on)) => backend.set_recording(on),
                 Some(Command::SetPreferences(preferences)) => backend.apply(*preferences).await,
                 #[cfg(unix)]
@@ -979,6 +1038,38 @@ mod tests {
         assert_eq!(confirmed(Some(start), 2.0, after(4.0)), after(4.0));
         // An old segment made room for a slightly shorter one.
         assert_eq!(confirmed(Some(start), -0.02, after(2.0)), after(2.0));
+    }
+
+    #[tokio::test]
+    async fn the_microphone_changes_for_now_and_the_settings_stay() {
+        let board = Arc::new(Board::new(Status::default()));
+        let mut preferences = Preferences::default();
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let mut backend = Backend::new(board.clone(), sender, &preferences);
+        let shown = || {
+            let status = board.lock();
+            (status.microphone, status.microphone_for_now)
+        };
+        backend.set_microphone(true).await;
+        assert_eq!(shown(), (true, true));
+        let next = backend.current().microphone;
+        assert!(next.enabled && !next.muted, "the next recording has it");
+        assert!(!backend.settings.microphone.enabled);
+        backend.stop().await;
+        assert_eq!(shown(), (false, false), "turning replay off ends it");
+        // Other settings leave it alone, the microphone's own settings replace it.
+        backend.set_microphone(true).await;
+        preferences.behavior.sound = false;
+        backend.settings.shortcut = preferences.settings.shortcut.clone();
+        backend.hotkeys = Some((oneshot::channel().0, tokio::spawn(async {})));
+        backend.apply(preferences.clone()).await;
+        assert_eq!(shown(), (true, true));
+        preferences.settings.microphone.enabled = true;
+        backend.apply(preferences).await;
+        assert_eq!(shown(), (true, false));
+        backend.set_microphone(false).await;
+        assert_eq!(shown(), (false, true));
+        assert!(backend.current().microphone.muted);
     }
 
     #[tokio::test]

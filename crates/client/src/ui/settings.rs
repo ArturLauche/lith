@@ -311,7 +311,7 @@ impl App {
             ));
             sound.push(style::switch(
                 "Start with the microphone muted",
-                "You can unmute it on Overview at any time.",
+                "You can turn it on or off for now on Overview and in the tray menu.",
                 form.microphone.muted,
                 Message::MicrophoneMute,
             ));

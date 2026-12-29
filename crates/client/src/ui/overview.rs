@@ -307,7 +307,27 @@ impl App {
                 .spacing(style::GROUP)
                 .into()
         };
-        container(column![top, line, self.inputs()].spacing(18))
+        let mut panel = column![top, line, self.inputs()].spacing(18);
+        if shown.microphone_for_now {
+            panel = panel.push(
+                row![
+                    text("The microphone is changed for now, until replay is turned off.")
+                        .size(style::SMALL),
+                    button(
+                        text("Change it for good")
+                            .size(style::SMALL)
+                            .font(style::MEDIUM)
+                    )
+                    .padding([6, 12])
+                    .style(style::on_hero)
+                    .on_press(Message::Navigate(Tab::Recording)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .wrap(),
+            );
+        }
+        container(panel)
             .padding(if wide { [22, 28] } else { [18, 20] })
             .width(Length::Fill)
             .style(style::hero)
@@ -359,34 +379,26 @@ impl App {
         .into()
     }
 
-    /// The microphone's real state, and a way to change it.
+    /// The microphone's real state, and a way to change it for now.
     fn microphone_control(&self) -> Element<'_, Message> {
-        let microphone = &self.prefs.settings.microphone;
-        if !microphone.enabled {
-            return button(style::labelled_icon(
-                style::MICROPHONE_OFF,
-                "Microphone off",
-                style::on_container,
-            ))
-            .padding([8, 14])
-            .style(style::on_hero)
-            .on_press(Message::Navigate(Tab::Recording))
-            .into();
-        }
-        let (muted, label, ready) = if self.engine() == Engine::Stopped {
-            let label = if microphone.muted {
-                "Microphone starts muted"
-            } else {
+        let recording = self.engine() == Engine::Recording;
+        let (muted, label, ready) = if !recording {
+            let label = if self.shown.microphone {
                 "Microphone on"
+            } else {
+                "Microphone off"
             };
-            (microphone.muted, label, !self.saving)
+            (!self.shown.microphone, label, true)
         } else {
             match self.shown.microphone_mute {
-                MicrophoneMuteStatus::Confirmed(true) => (true, "Microphone muted", true),
+                MicrophoneMuteStatus::Confirmed(true) => (true, "Microphone off", true),
                 MicrophoneMuteStatus::Confirmed(false) => (false, "Microphone on", true),
                 // Until the recorder confirms a change, the old state is still recorded.
-                MicrophoneMuteStatus::Pending(true) => (false, "Muting microphone…", false),
-                MicrophoneMuteStatus::Pending(false) => (true, "Unmuting microphone…", false),
+                MicrophoneMuteStatus::Pending(true) => (false, "Turning microphone off…", false),
+                MicrophoneMuteStatus::Pending(false) => (true, "Turning microphone on…", false),
+                MicrophoneMuteStatus::Unavailable if !self.shown.microphone => {
+                    (true, "Microphone off", true)
+                }
                 MicrophoneMuteStatus::Unavailable => (true, "Microphone unavailable", false),
             }
         };
@@ -407,8 +419,12 @@ impl App {
             button(content)
                 .padding([8, 14])
                 .style(style::on_hero)
-                .on_press_maybe(ready.then_some(Message::MicrophoneMute(!muted))),
-            if muted { "Unmute" } else { "Mute" },
+                .on_press_maybe(ready.then_some(Message::MicrophoneNow(muted))),
+            if muted {
+                "Turn it on until replay is turned off"
+            } else {
+                "Turn it off until replay is turned off"
+            },
             iced::widget::tooltip::Position::Bottom,
         )
     }

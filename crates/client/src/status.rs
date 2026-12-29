@@ -43,6 +43,10 @@ pub struct Status {
     pub frames_skipped: u64,
     /// So many frames are dropped that clips may stutter.
     pub struggling: bool,
+    /// Whether the microphone is, or would be, recorded.
+    pub microphone: bool,
+    /// Whether that differs from the settings, until replay is turned off.
+    pub microphone_for_now: bool,
     /// Free bytes on the filesystem that holds the replay buffer.
     pub storage_free: Option<u64>,
     /// Recent notices as Unix seconds and text, oldest first.

@@ -303,6 +303,8 @@ enum Message {
     Audio(bool),
     Microphone(bool),
     MicrophoneMute(bool),
+    /// Record the microphone, or not, without changing the settings.
+    MicrophoneNow(bool),
     AudioTracks(AudioTrackMode),
     #[cfg(windows)]
     RefreshAudio,
@@ -1094,17 +1096,9 @@ impl App {
             }
             Message::Audio(v) => self.form.audio = v,
             Message::Microphone(v) => self.form.microphone.enabled = v,
-            Message::MicrophoneMute(v) => {
-                if self.tab == Tab::Overview && self.shown.state == "Recording" {
-                    let _ = self.sender.send(Command::SetMicrophoneMute(v));
-                } else {
-                    self.form.microphone.muted = v;
-                    if self.tab == Tab::Overview && !self.saving {
-                        let mut prefs = self.prefs.clone();
-                        prefs.settings.microphone.muted = v;
-                        return self.save_preferences(prefs);
-                    }
-                }
+            Message::MicrophoneMute(v) => self.form.microphone.muted = v,
+            Message::MicrophoneNow(on) => {
+                let _ = self.sender.send(Command::SetMicrophone(on));
             }
             Message::AudioTracks(v) => self.form.audio_tracks = v,
             #[cfg(windows)]

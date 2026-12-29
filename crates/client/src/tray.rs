@@ -15,6 +15,7 @@ pub struct View {
     can_save: bool,
     recording: bool,
     problem: bool,
+    microphone: bool,
 }
 
 impl From<&Status> for View {
@@ -41,6 +42,7 @@ impl From<&Status> for View {
             can_save: status.available_seconds > 0.0 && !status.exporting,
             recording: status.recording_seconds.is_some(),
             problem: failed || status.warning,
+            microphone: status.microphone,
         }
     }
 }
@@ -126,6 +128,20 @@ impl ksni::Tray for Tray {
                     "Record everything",
                     view.live,
                     send(|| Command::SetRecording(true)),
+                )
+            },
+            // The settings stay as they are, so say that this is not for good.
+            if view.microphone {
+                Self::item(
+                    "Turn microphone off for now",
+                    true,
+                    send(|| Command::SetMicrophone(false)),
+                )
+            } else {
+                Self::item(
+                    "Turn microphone on for now",
+                    true,
+                    send(|| Command::SetMicrophone(true)),
                 )
             },
             MenuItem::Separator,
