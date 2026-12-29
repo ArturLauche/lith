@@ -1,0 +1,34 @@
+name: FFmpeg source
+# Run once for each FFmpeg that Lith ships. The result is kept with the release, see docs/releasing.md.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - packaging/ffmpeg.env
+      - packaging/ffmpeg-source/**
+      - .github/workflows/ffmpeg-source.yml
+permissions:
+  contents: read
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - run: packaging/ffmpeg-source/collect.sh "$RUNNER_TEMP/ffmpeg-source"
+      - name: Pack, and show what is in it
+        run: |
+          . packaging/ffmpeg.env
+          cd "$RUNNER_TEMP"
+          tar -cf "$NAME-source.tar" ffmpeg-source
+          sha256sum "$NAME-source.tar"
+          stat -c '%s bytes' "$NAME-source.tar"
+          cat ffmpeg-source/MANIFEST.tsv
+          cat ffmpeg-source/WITHOUT-LICENCE-FILE.txt || true
+          wc -c ffmpeg-source/LICENSES.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ffmpeg-source
+          compression-level: 0
+          path: ${{ runner.temp }}/ffmpeg-n*-source.tar
+          if-no-files-found: error
