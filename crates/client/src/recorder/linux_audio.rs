@@ -4,7 +4,7 @@ use super::audio_timeline::{
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -22,6 +22,29 @@ const BLOCK_BYTES: usize = FRAMES * FRAME_BYTES;
 const QUEUE: usize = 8;
 const LEAD: Duration = Duration::from_millis(120);
 const RECONNECT: Duration = Duration::from_secs(1);
+/// Sources deliver samples even while nothing plays, so a pause this long is a fault.
+const STALLED: Duration = Duration::from_secs(2);
+
+/// Fails instead of waiting forever for a source that is open but no longer delivers.
+struct Prompt<T>(T);
+
+impl<T: Read + AsRawFd> Read for Prompt<T> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut pipe = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        match unsafe { libc::poll(&mut pipe, 1, STALLED.as_millis() as i32) } {
+            0 => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Audio capture stopped delivering sound",
+            )),
+            -1 => Err(io::Error::last_os_error()),
+            _ => self.0.read(buffer),
+        }
+    }
+}
 
 /// Untimed PCM aligned to the first video frame and fed to the encoder through a FIFO.
 pub(super) struct AudioInput {
@@ -109,7 +132,7 @@ impl AudioInput {
                         || Err(io::Error::other("Audio capture has no output")),
                         |stdout| {
                             read_source(
-                                stdout,
+                                Prompt(stdout),
                                 stop,
                                 &reader_mute,
                                 &reader_connected,
@@ -668,6 +691,32 @@ mod tests {
         input.finish(Duration::from_millis(507));
         assert_eq!(reader.join().unwrap(), 507 * 48 * FRAME_BYTES);
         output.wait().unwrap();
+        drop(input);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_source_that_hangs_is_reported_and_started_again() {
+        let root = root();
+        // Ten blocks and half of another, then nothing, with the pipe still open.
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 40320 /dev/zero; exec sleep 60"]);
+        let input = AudioInput::from_command(
+            "Hanging microphone",
+            &root,
+            MicrophoneMute::new(false),
+            Arc::default(),
+            command,
+        )
+        .unwrap();
+        let first = input.child.lock().unwrap().as_ref().unwrap().id();
+        let error = input.errors.recv_timeout(Duration::from_secs(6)).unwrap();
+        assert!(error.contains("stopped delivering"), "{error}");
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while input.child.lock().unwrap().as_ref().map(Child::id) == Some(first) {
+            assert!(Instant::now() < deadline, "never started again");
+            thread::sleep(Duration::from_millis(20));
+        }
         drop(input);
         fs::remove_dir_all(root).unwrap();
     }

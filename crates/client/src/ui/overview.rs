@@ -129,7 +129,7 @@ impl App {
     }
 
     /// Headline and explanation for the current state.
-    fn replay_words(&self, capacity: u64) -> (&'static str, String) {
+    pub(super) fn replay_words(&self, capacity: u64) -> (&'static str, String) {
         let shown = &self.shown;
         let last = style::last(capacity);
         match self.engine() {
@@ -158,8 +158,22 @@ impl App {
             ),
             Engine::Recording => (
                 "Instant replay is on",
-                self.problem()
-                    .unwrap_or_else(|| format!("A full line is the {last}.")),
+                self.problem().unwrap_or_else(|| {
+                    match &shown.hotkeys[hotkey::SAVE].problem {
+                        // Better to know now than after pressing it in a game.
+                        // On Linux people can set a key for Lith themselves, which it cannot see.
+                        Some(_) => format!(
+                            "{} could not be set up for games. {} Settings, Shortcuts.",
+                            self.prefs.settings.shortcut,
+                            if cfg!(windows) {
+                                "See"
+                            } else {
+                                "Unless you added a key in your desktop, see"
+                            }
+                        ),
+                        None => format!("A full line is the {last}."),
+                    }
+                }),
             ),
             Engine::Failed if shown.available_seconds > 0.0 => (
                 "Recording stopped",
