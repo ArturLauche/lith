@@ -190,14 +190,23 @@ impl SampleClock {
 
     /// Start time of a block of `frames` that seems to have started at `observed`.
     pub fn stamp(&mut self, observed: Instant, frames: usize) -> Instant {
+        self.stamp_with_limit(observed, frames, self.limit)
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn stamp_after_xrun(&mut self, observed: Instant, frames: usize) -> Instant {
+        self.stamp_with_limit(observed, frames, Duration::from_millis(2))
+    }
+
+    fn stamp_with_limit(&mut self, observed: Instant, frames: usize, limit: Duration) -> Instant {
         let expected = self.stretch.map(|(began, count)| {
             // Counted from the start each time, so nothing adds up.
             let nanos = u128::from(count) * 1_000_000_000 / u128::from(self.rate);
             began + Duration::from_nanos(nanos as u64)
         });
         let near = expected.filter(|expected| {
-            expected.saturating_duration_since(observed) <= self.limit
-                && observed.saturating_duration_since(*expected) <= self.limit
+            expected.saturating_duration_since(observed) <= limit
+                && observed.saturating_duration_since(*expected) <= limit
         });
         if near.is_none() {
             self.stretch = Some((observed, 0));
@@ -329,6 +338,22 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xrun_preserves_holes_but_not_small_timestamp_jitter() {
+        let origin = Instant::now();
+        let mut clock = SampleClock::new(1_000, DEVICE_JITTER);
+        assert_eq!(clock.stamp(origin, 10), origin);
+        let after_hole = origin + Duration::from_millis(30);
+        assert_eq!(clock.stamp_after_xrun(after_hole, 10), after_hole);
+        for block in 1..100 {
+            let expected = after_hole + Duration::from_millis(block * 10);
+            assert_eq!(
+                clock.stamp_after_xrun(expected + Duration::from_micros(500), 10),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn microphone_mute_waits_for_a_complete_block_before_confirmation() {

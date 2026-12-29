@@ -174,6 +174,8 @@ impl AudioInput {
         let mut quiet_until = None;
         let device_clock = device_clock()?;
         let mut sample_clock = SampleClock::new(rate, DEVICE_JITTER);
+        let xrun = Arc::new(AtomicBool::new(false));
+        let capture_xrun = xrun.clone();
         let (capture_health, device_health) = (health.clone(), health.clone());
         let stream = device
             .build_input_stream_raw(
@@ -195,7 +197,11 @@ impl AudioInput {
                         let now = Instant::now();
                         let arrival = now.checked_sub(length).unwrap_or(now);
                         let time = device_clock.instant(captured, arrival);
-                        let time = sample_clock.stamp(time, frames);
+                        let time = if capture_xrun.swap(false, Ordering::Relaxed) {
+                            sample_clock.stamp_after_xrun(time, frames)
+                        } else {
+                            sample_clock.stamp(time, frames)
+                        };
                         let mut data_bytes = bytes.to_vec();
                         if data.sample_format() == cpal::SampleFormat::I24 {
                             // CPAL right-aligns I24 in an i32. FFmpeg's s32 expects full-scale samples.
@@ -216,6 +222,7 @@ impl AudioInput {
                 },
                 move |error| {
                     if error.kind() == cpal::ErrorKind::Xrun {
+                        xrun.store(true, Ordering::Relaxed);
                         device_health.device_glitch();
                     } else {
                         let source = if microphone { "microphone" } else { "playback" };
