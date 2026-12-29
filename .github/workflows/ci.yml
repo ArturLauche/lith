@@ -1,23 +1,47 @@
 name: CI
 on:
-  push:
   pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+permissions:
+  contents: read
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev pkg-config ffmpeg
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev pkg-config ffmpeg desktop-file-utils
       - run: rustup component add clippy rustfmt
       - run: cargo fmt --all -- --check
-      - run: cargo check --workspace
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo check --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: desktop-file-validate packaging/lith.desktop
+      - run: cargo install --locked --version 0.9.3 --features cli cargo-about
+      - run: cargo about generate --fail --locked --manifest-path crates/client/Cargo.toml --config packaging/about.toml --output-file target/THIRD-PARTY-LICENSES.txt packaging/licenses.hbs
+      - run: cargo build --locked --release -p lith-client
+      - name: Report Linux runtime requirements
+        run: |
+          required=$(objdump -T target/release/lith-client | sed -n 's/.*GLIBC_\([0-9.]*\).*/\1/p' | sort -Vu | tail -n 1)
+          echo "Highest required glibc symbol: $required"
+          ldd target/release/lith-client
+      - run: packaging/package-linux.sh
+      - run: packaging/test-linux.sh
+      - run: cd target && sha256sum lith-linux-*.tar.gz > SHA256SUMS-linux.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: lith-linux-x64
+          path: |
+            target/lith-linux-*.tar.gz
+            target/SHA256SUMS-linux.txt
 
   windows:
     runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - run: choco install ffmpeg --yes --no-progress
       - name: Check media tools on PATH
         run: |
@@ -30,15 +54,52 @@ jobs:
       - run: cargo check --locked --workspace --all-targets
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - run: cargo install --locked --version 0.9.3 --features cli cargo-about
+      - run: cargo about generate --fail --locked --manifest-path crates/client/Cargo.toml --config packaging/about.toml --output-file target/THIRD-PARTY-LICENSES.txt packaging/licenses.hbs
       - run: cargo build --locked --release -p lith-client
-      # Kept between runs. The script checks the file before every use.
-      - uses: actions/cache@v4
-        with:
-          path: target/ffmpeg-windows/*.zip
-          key: ffmpeg-windows-${{ hashFiles('packaging/package-windows.ps1') }}
+      # The crate's default MSVC build can use a machine-installed VC runtime.
       - run: ./packaging/package-windows.ps1
       - run: ./packaging/test-windows.ps1
-      - uses: actions/upload-artifact@v4
+      - run: (Get-FileHash target/lith-windows-x64.zip -Algorithm SHA256).Hash.ToLower() + '  lith-windows-x64.zip' | Set-Content target/SHA256SUMS-windows.txt
+        shell: pwsh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: lith-windows-x64
-          path: target/lith-windows-x64.zip
+          path: |
+            target/lith-windows-x64.zip
+            target/SHA256SUMS-windows.txt
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [rust, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Check tag version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/client/Cargo.toml | head -n 1)
+          test "$GITHUB_REF_NAME" = "v$version" || {
+            echo "Tag $GITHUB_REF_NAME does not match lith-client version $version" >&2
+            exit 1
+          }
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Attach source archives
+        shell: bash
+        run: |
+          git archive --format=tar.gz --prefix="lith-$GITHUB_REF_NAME/" "$GITHUB_SHA" > "dist/lith-source-$GITHUB_REF_NAME.tar.gz"
+          sources=$(find packaging/ffmpeg-source -type f ! -name README.txt -print -quit)
+          if [ -z "$sources" ]; then
+            echo 'Add the matching FFmpeg source bundle and build files under packaging/ffmpeg-source before making a release.' >&2
+            exit 1
+          fi
+          tar -czf "dist/ffmpeg-corresponding-source-$GITHUB_REF_NAME.tar.gz" -C packaging ffmpeg-source
+      - name: Create draft prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --draft --prerelease --verify-tag --title "$GITHUB_REF_NAME" --notes 'Draft prerelease. Review the attached archives and SHA-256 files before publishing.' dist/*

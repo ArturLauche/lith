@@ -1,0 +1,9 @@
+Third-party Rust dependency licences used by Lith.
+
+{{#each licenses}}
+===============================================================================
+{{id}} — {{name}}
+Used by: {{#each used_by}}{{crate.name}} {{crate.version}}{{#unless @last}}, {{/unless}}{{/each}}
+===============================================================================
+{{{text}}}
+{{/each}}

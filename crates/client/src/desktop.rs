@@ -35,12 +35,7 @@ impl Behavior {
     /// Report a saved or failed replay to someone who cannot see the window.
     pub async fn report_save(self, result: Result<String, String>) {
         if self.sound {
-            let ok = result.is_ok();
-            std::thread::spawn(move || {
-                if let Err(error) = play(ok) {
-                    eprintln!("Lith: could not play the save sound: {error}");
-                }
-            });
+            sound(result.is_ok());
         }
         if self.notify {
             match result {
@@ -49,6 +44,14 @@ impl Behavior {
             }
         }
     }
+}
+
+pub fn sound(ok: bool) {
+    std::thread::spawn(move || {
+        if let Err(error) = play(ok) {
+            eprintln!("Lith: could not play the sound: {error}");
+        }
+    });
 }
 
 #[cfg(target_os = "linux")]

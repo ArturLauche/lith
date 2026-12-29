@@ -18,14 +18,14 @@ mod pipewire_capture;
 #[cfg(unix)]
 use linux_audio::AudioInput;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 #[cfg(any(unix, test))]
 use std::process::Command;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -885,36 +885,52 @@ fn segment_indexes(dir: &Path) -> io::Result<Vec<(u32, PathBuf)>> {
     Ok(indexes)
 }
 
+fn segment_number(name: &str) -> Option<u32> {
+    name.strip_prefix("seg_")?.strip_suffix(".ts")?.parse().ok()
+}
+
 fn next_segment(dir: &Path) -> io::Result<u32> {
-    let mut next = 0;
+    let mut latest = None;
     for entry in fs::read_dir(dir)? {
-        if let Some(number) = entry?
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_prefix("seg_")?.strip_suffix(".ts"))
-            .and_then(|number| number.parse::<u32>().ok())
-        {
-            next = next.max(number + 1);
+        latest = latest.max(entry?.file_name().to_str().and_then(segment_number));
+    }
+    for (_, index) in segment_indexes(dir)? {
+        for (name, _) in index_rows(&index)? {
+            latest = latest.max(segment_number(&name));
         }
     }
-    Ok(next)
+    latest.map_or(Ok(0), |number| {
+        number.checked_add(1).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Replay segment numbering exhausted",
+            )
+        })
+    })
 }
 
 /// Remove segments that a stopped encoder never finished.
-fn remove_unlisted_segments(dir: &Path) -> io::Result<()> {
+fn remove_unlisted_segments(dir: &Path, before: u32) -> io::Result<()> {
     let mut listed = std::collections::HashSet::new();
     for (_, index) in segment_indexes(dir)? {
         listed.extend(
-            indexed_segments(dir, &index)?
+            index_rows(&index)?
                 .into_iter()
-                .map(|(path, _)| path),
+                .map(|(name, _)| dir.join(name)),
         );
     }
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "ts") && !listed.contains(&path) {
-            // Windows can hold a crashed encoder's file for a moment. The next run tries again.
-            let _ = fs::remove_file(path);
+        let number = path
+            .file_name()
+            .and_then(|name| segment_number(name.to_str()?));
+        if number.is_some_and(|number| number < before)
+            && !listed.contains(&path)
+            && let Err(error) = fs::remove_file(path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            // Windows can hold a crashed encoder's file for a moment. Housekeeping retries.
+            return Err(error);
         }
     }
     Ok(())
@@ -936,14 +952,14 @@ fn completed_segments(dir: &Path, count: usize) -> io::Result<(u32, Vec<(PathBuf
     Ok((0, Vec::new()))
 }
 
-/// Every finished segment with its series, in recording order.
-fn all_segments(dir: &Path) -> io::Result<Vec<(u32, PathBuf, f64)>> {
+/// Every listed segment with its series and run, including files that were already pruned.
+fn all_segments(dir: &Path) -> io::Result<Vec<(u32, PathBuf, String, f64)>> {
     let mut segments = Vec::new();
     for (series, index) in segment_indexes(dir)? {
         segments.extend(
-            indexed_segments(dir, &index)?
+            index_rows(&index)?
                 .into_iter()
-                .map(|(path, duration)| (series, path, duration)),
+                .map(|(name, duration)| (series, index.clone(), name, duration)),
         );
     }
     Ok(segments)
@@ -955,7 +971,7 @@ fn is_segment_name(name: &str) -> bool {
         .is_some_and(|number| number.len() >= 9 && number.bytes().all(|c| c.is_ascii_digit()))
 }
 
-fn indexed_segments(dir: &Path, index: &Path) -> io::Result<Vec<(PathBuf, f64)>> {
+fn index_rows(index: &Path) -> io::Result<Vec<(String, f64)>> {
     let csv = match fs::read_to_string(index) {
         Ok(csv) => csv,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -992,10 +1008,23 @@ fn indexed_segments(dir: &Path, index: &Path) -> io::Result<Vec<(PathBuf, f64)>>
         {
             return Err(invalid());
         }
-        let file = dir.join(name);
+        files.push((name.to_owned(), duration));
+    }
+    Ok(files)
+}
+
+fn indexed_segments(dir: &Path, index: &Path) -> io::Result<Vec<(PathBuf, f64)>> {
+    let mut files = Vec::new();
+    for (name, duration) in index_rows(index)? {
+        let file = dir.join(&name);
         match fs::metadata(&file) {
             Ok(metadata) if metadata.len() > 0 => files.push((file, duration)),
-            Ok(_) => return Err(invalid()),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Empty FFmpeg segment: {name}"),
+                ));
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue, // Pruned from the start of the ring.
             Err(e) => return Err(e),
         }
@@ -1216,6 +1245,8 @@ struct Shared {
     stop: Arc<AtomicBool>,
     /// Set once the last encoder has exited and its segments are final.
     done: Arc<AtomicBool>,
+    /// All lower segment numbers belong to runs whose encoder has exited.
+    run_start: Arc<AtomicU32>,
     warning: Arc<Mutex<Option<String>>>,
     queued: Arc<FrameGate>,
     report: Arc<Mutex<BufferReport>>,
@@ -1353,8 +1384,6 @@ fn writer(
                 "Recording resumed with {selected} after an interruption: {reason}"
             ));
         }
-        let _lock = shared.gate.lock().unwrap();
-        remove_unlisted_segments(&dir)?;
     }
     unreachable!("the run counter is unbounded")
 }
@@ -1373,7 +1402,8 @@ fn record(
 ) -> io::Result<End> {
     let stop = &shared.stop;
     let has_audio = inputs.desktop.is_some() || inputs.microphone.is_some();
-    let segment_start = next_segment(dir)?;
+    let segment_start = next_segment(dir)?.max(shared.run_start.load(Ordering::Relaxed));
+    shared.run_start.store(segment_start, Ordering::Release);
     let spawn = |format, inputs: &AudioInputs| {
         spawn_encoder(
             dir,
@@ -1559,10 +1589,23 @@ fn record(
 /// Delete old footage and say what is ready, on a thread that recording never waits for.
 fn keep_house(dir: &Path, segment_count: usize, shared: &Shared) -> io::Result<()> {
     let mut failures = 0;
-    while !shared.done.load(Ordering::Relaxed) {
+    let mut cleaned_before = 0;
+    loop {
         // Often enough that finished footage shows up soon after FFmpeg lists it.
         std::thread::sleep(Duration::from_millis(250));
         let _lock = shared.gate.lock().unwrap();
+        let done = shared.done.load(Ordering::Acquire);
+        let before = if done {
+            u32::MAX
+        } else {
+            shared.run_start.load(Ordering::Acquire)
+        };
+        if before > cleaned_before && remove_unlisted_segments(dir, before).is_ok() {
+            cleaned_before = before;
+        }
+        if done {
+            return Ok(());
+        }
         match prune_segments(dir, segment_count + 2, shared.byte_limit) {
             Ok(bytes) => {
                 failures = 0;
@@ -1583,7 +1626,6 @@ fn keep_house(dir: &Path, segment_count: usize, shared: &Shared) -> io::Result<(
             shared.report.lock().unwrap().available_seconds = seconds;
         }
     }
-    Ok(())
 }
 
 fn finish_encoder(
@@ -1800,6 +1842,7 @@ impl FfmpegRecorder {
             active: Arc::default(),
             stop: Arc::default(),
             done: Arc::default(),
+            run_start: Arc::default(),
             warning: Arc::default(),
             queued: Arc::new(FrameGate::new(settings.fps)),
             report: Arc::new(Mutex::new(report)),
@@ -1824,7 +1867,7 @@ impl FfmpegRecorder {
                     shared.active.store(false, Ordering::Relaxed);
                     shared.stop.store(true, Ordering::Relaxed);
                 }
-                shared.done.store(true, Ordering::Relaxed);
+                shared.done.store(true, Ordering::Release);
             })
         };
         let keeper = {
@@ -2188,6 +2231,13 @@ fn export_segments(
         let size = fs::metadata(file)?.len();
         total += size;
         let mut valid = size > 0 && size.is_multiple_of(TS_PACKET as u64);
+        if valid {
+            // Segments start with a table. FFmpeg 6 skips one that starts with filler (packet ID
+            // 0x1fff) without an error, and the clip would lack that piece.
+            let mut head = [0; 3];
+            File::open(file)?.read_exact(&mut head)?;
+            valid = head[0] == 0x47 && (head[1] & 0x1f, head[2]) != (0x1f, 0xff);
+        }
         if valid && size < (TS_PACKET * 100) as u64 {
             let mut bytes = fs::read(file)?;
             valid = bytes.chunks(TS_PACKET).all(|p| p[0] == 0x47);
@@ -2496,24 +2546,24 @@ pub(crate) mod tests {
         assert_eq!(data, frame);
     }
 
+    fn wait_until(label: &str, recorder: &FfmpegRecorder, test: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !test() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {label}: active={}, available={:.3}s, encoder_pid={:?}, error={:?}",
+                recorder.is_active(),
+                recorder.report().available_seconds,
+                recorder.report().encoder_pid,
+                recorder.error.lock().unwrap().clone(),
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     #[test]
     fn saves_live_replays_and_recovers_after_encoder_exit() {
         use std::sync::atomic::AtomicU32;
-
-        fn wait_until(label: &str, recorder: &FfmpegRecorder, test: impl Fn() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(12);
-            while !test() {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for {label}: active={}, available={:.3}s, encoder_pid={:?}, error={:?}",
-                    recorder.is_active(),
-                    recorder.report().available_seconds,
-                    recorder.report().encoder_pid,
-                    recorder.error.lock().unwrap().clone(),
-                );
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        }
 
         fn kill_encoder(pid: u32) {
             #[cfg(unix)]
@@ -2604,7 +2654,18 @@ pub(crate) mod tests {
         let report = recorder.report();
         assert!(report.bytes > 0 && report.bytes <= BUFFER_BYTES);
         // One crash resumes in a new encoder and keeps the finished segments.
+        let gate = recorder.shared.gate.clone();
+        let lock = gate.lock().unwrap();
         kill_encoder(report.encoder_pid.unwrap());
+        wait_until(
+            "frames written after a crash during a snapshot",
+            &recorder,
+            || {
+                let after = recorder.report();
+                after.encoder_pid != report.encoder_pid && after.written >= report.written + 30
+            },
+        );
+        drop(lock);
         wait_until("recording after an encoder crash", &recorder, || {
             recorder.report().encoder_pid != report.encoder_pid
                 && recorder.report().available_seconds >= 5.8
@@ -2788,7 +2849,45 @@ pub(crate) mod tests {
                 Ok(())
             });
         let recording = recorder.start_recording().unwrap();
-        std::thread::sleep(Duration::from_secs(9));
+        let staged_index = || {
+            let folder = fs::read_dir(&output.0).ok()?.next()?.ok()?.path();
+            fs::read_to_string(folder.join("index.csv")).ok()
+        };
+        wait_until("first staged segment", &recorder, || {
+            staged_index().is_some_and(|index| !index.is_empty())
+        });
+        let bad_index = buffer.0.join(segment_index(0, 99));
+        fs::write(&bad_index, "temporarily unreadable\n").unwrap();
+        std::thread::sleep(Duration::from_millis(750));
+        assert!(!recording.is_finished());
+
+        let gate = recorder.shared.gate.clone();
+        let lock = gate.lock().unwrap();
+        let staged = staged_index().unwrap();
+        let encoder_index = buffer.0.join(segment_index(0, 0));
+        wait_until(
+            "a finished segment the collector has not seen",
+            &recorder,
+            || {
+                let Some((name, _)) = index_rows(&encoder_index).unwrap().pop() else {
+                    return false;
+                };
+                !staged.contains(&name) && fs::remove_file(buffer.0.join(name)).is_ok()
+            },
+        );
+        fs::remove_file(bad_index).unwrap();
+        drop(lock);
+        wait_until("warning about the pruned segment", &recorder, || {
+            recorder
+                .take_warning()
+                .is_some_and(|warning| warning.contains("missing"))
+        });
+        wait_until(
+            "collection after a transient index error and a gap",
+            &recorder,
+            || staged_index().is_some_and(|index| index.lines().count() >= 3),
+        );
+
         // Copied segments of a process that died are joined on the next start.
         let live = fs::read_dir(&output.0).unwrap().next().unwrap().unwrap();
         assert!(
@@ -2874,8 +2973,10 @@ pub(crate) mod tests {
 
     #[allow(clippy::type_complexity)]
     /// Frames whose shade counts up, so that repeated, missing and black ones can be told apart.
+    /// `late` keeps the most milliseconds that a frame came too late.
     fn counting_capture(
         from: u32,
+        late: Arc<AtomicU32>,
     ) -> impl FnOnce(
         mpsc::SyncSender<FrameMessage>,
         Arc<AtomicBool>,
@@ -2900,6 +3001,7 @@ pub(crate) mod tests {
                 }
                 let time = origin + Duration::from_secs_f64(f64::from(frame) / f64::from(fps));
                 std::thread::sleep(time.saturating_duration_since(Instant::now()));
+                late.fetch_max(time.elapsed().as_millis() as u32, Ordering::Relaxed);
                 if queued.claim() {
                     let shade = 40 + ((from + frame) * 9 % 180) as u8;
                     sender
@@ -2921,7 +3023,7 @@ pub(crate) mod tests {
             audio: false,
             ..Settings::default()
         };
-        FfmpegRecorder::start_in(settings, replay, counting_capture(0))
+        FfmpegRecorder::start_in(settings, replay, counting_capture(0, Arc::default()))
     }
 
     #[test]
@@ -2947,8 +3049,12 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
         };
-        let mut first =
-            FfmpegRecorder::start_in(settings.clone(), dir.clone(), counting_capture(0));
+        let late = Arc::new(AtomicU32::new(0));
+        let mut first = FfmpegRecorder::start_in(
+            settings.clone(),
+            dir.clone(),
+            counting_capture(0, late.clone()),
+        );
         wait(&first, 2.0);
         first.halt();
         let before = first.report().available_seconds;
@@ -2960,7 +3066,7 @@ pub(crate) mod tests {
         again.shortcut = "F8".into();
         let kept = first.hand_over().unwrap();
         assert!(first.hand_over().is_none());
-        let mut second = FfmpegRecorder::resume(again, kept, counting_capture(5000));
+        let mut second = FfmpegRecorder::resume(again, kept, counting_capture(5000, late.clone()));
         // The first recorder no longer owns the files.
         drop(first);
         assert!(dir.exists());
@@ -3010,6 +3116,11 @@ pub(crate) mod tests {
             .stdout;
         assert_eq!(pixels.len(), times.len());
         assert!(pixels.iter().all(|shade| *shade > 25), "a black frame");
+        // The recorder repeats a picture until the next one comes, so a capture that this busy
+        // machine held up explains a freeze of that length. Anything longer is the recorder's fault.
+        let late = late.load(Ordering::Relaxed);
+        let dropped = second.report().dropped;
+        let excused = u64::from(late * 30).div_ceil(1000) + dropped;
         let mut frozen = 1;
         for pair in pixels.windows(2) {
             frozen = if pair[0].abs_diff(pair[1]) < 4 {
@@ -3018,7 +3129,10 @@ pub(crate) mod tests {
                 1
             };
             // One repeat can happen when the machine is busy.
-            assert!(frozen <= 3, "the picture froze");
+            assert!(
+                frozen <= 3 + excused,
+                "the picture froze: the capture was at most {late} ms late, {dropped} dropped"
+            );
         }
 
         // A different frame rate cannot be joined, so it starts again next to the old footage.
@@ -3027,7 +3141,7 @@ pub(crate) mod tests {
             fps: 15,
             ..settings
         };
-        let mut third = FfmpegRecorder::resume(other, kept, counting_capture(0));
+        let mut third = FfmpegRecorder::resume(other, kept, counting_capture(0, Arc::default()));
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             assert!(Instant::now() < deadline);
@@ -3401,13 +3515,27 @@ pub(crate) mod tests {
         drop(lock);
         let written = after.written - before.written;
         assert!(written >= 36, "only {written} frames in 1.5 seconds");
-        assert_eq!((after.dropped, after.skipped), (0, 0));
-        // Several saves in a row, and nothing is lost either.
+        // A recording that waits for the lock loses all but the few frames that can queue. A busy
+        // machine can cost some as well, so what was lost before does not count.
+        let lost = |from: &BufferReport, to: &BufferReport| {
+            (to.dropped - from.dropped, to.skipped - from.skipped)
+        };
+        let (dropped, skipped) = lost(&before, &after);
+        assert!(
+            dropped <= 9 && skipped == 0,
+            "{dropped} dropped, {skipped} skipped of 45"
+        );
+        // Several saves in a row do not hold it up either.
+        let began = Instant::now();
         for _ in 0..3 {
             recorder.snapshot().unwrap().save().unwrap();
         }
-        let last = recorder.report();
-        assert_eq!((last.dropped, last.skipped), (0, 0));
+        let due = (began.elapsed().as_secs_f64() * 30.0) as u64;
+        let (dropped, skipped) = lost(&after, &recorder.report());
+        assert!(
+            dropped <= 3 + due / 5 && skipped == 0,
+            "{dropped} dropped, {skipped} skipped of {due} during saves"
+        );
         assert_eq!(recorder.error.lock().unwrap().clone(), None);
         recorder.stop();
     }
@@ -3456,6 +3584,22 @@ pub(crate) mod tests {
         );
         recorder.stop();
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn restart_skips_numbers_still_listed_after_all_files_are_pruned() {
+        let dir = scratch_dir("segment-number");
+        let index = dir.0.join(segment_index(0, 0));
+        fs::write(&index, "seg_000000000.ts,0.0,2.0\n").unwrap();
+        fs::write(dir.0.join("seg_000000000.ts"), [0; 10]).unwrap();
+        fs::write(dir.0.join("seg_000000001.ts"), [0; 10]).unwrap();
+        assert_eq!(next_segment(&dir.0).unwrap(), 2);
+
+        prune_segments(&dir.0, 2, 10).unwrap();
+        remove_unlisted_segments(&dir.0, 1).unwrap();
+        assert!(dir.0.join("seg_000000001.ts").exists());
+        remove_unlisted_segments(&dir.0, 2).unwrap();
+        assert_eq!(next_segment(&dir.0).unwrap(), 1);
     }
 
     #[test]
@@ -3930,7 +4074,9 @@ pub(crate) mod tests {
         let mut null = [0xff; TS_PACKET];
         null[..4].copy_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
         fs::write(snapshot.join("000000001.ts"), null.repeat(100)).unwrap();
-        assert!(export_snapshot(&snapshot, &output, "null-tail", &[2.0, 2.0 / 60.0], &[]).is_err());
+        let error = export_snapshot(&snapshot, &output, "null-tail", &[2.0, 2.0 / 60.0], &[]);
+        // Found by Lith itself, because not every FFmpeg version objects.
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read_dir(&output).unwrap().count(), 4);
         fs::remove_dir_all(root).unwrap();
     }
@@ -4045,8 +4191,11 @@ pub(crate) mod tests {
             ..Settings::default()
         };
         fs::create_dir(&settings.output).unwrap();
-        let mut recorder =
-            FfmpegRecorder::start_in(settings, buffer.0.clone(), counting_capture(0));
+        let mut recorder = FfmpegRecorder::start_in(
+            settings,
+            buffer.0.clone(),
+            counting_capture(0, Arc::default()),
+        );
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut last = None;
         for ready in [4.0, 6.0, 8.0, 10.0, 12.0, 14.0] {

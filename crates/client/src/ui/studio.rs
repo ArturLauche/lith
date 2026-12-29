@@ -117,6 +117,17 @@ pub(super) type Opened = (
 /// A clip with its film and the loudness of each sound track.
 pub(super) type Loaded = (PathBuf, (Vec<Handle>, Vec<(u32, Vec<f32>)>));
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SaveBarrier {
+    Written,
+    Finished,
+}
+
+type AfterSave = (
+    SaveBarrier,
+    Box<dyn FnOnce(&mut App) -> Task<Message> + Send>,
+);
+
 /// Everything Studio keeps while a clip is open.
 pub(super) struct Studio {
     pub project: Option<Project>,
@@ -164,9 +175,13 @@ pub(super) struct Studio {
     pub preparing: bool,
     prepare_again: bool,
     history: History<(Selected, std::mem::Discriminant<Change>)>,
-    /// The project as it was last written, or last failed to be written.
+    /// The project last written successfully, and the single write in flight.
     kept: Option<Project>,
-    pub kept_at: Instant,
+    saving: Option<Project>,
+    after_save: Option<AfterSave>,
+    quitting: bool,
+    pub(super) trashing: bool,
+    pub save_started: Instant,
     save_error: Option<String>,
     pub progress: Option<Arc<Mutex<u32>>>,
     exported: Option<PathBuf>,
@@ -208,7 +223,11 @@ impl Default for Studio {
             prepare_again: false,
             history: History::default(),
             kept: None,
-            kept_at: Instant::now(),
+            saving: None,
+            after_save: None,
+            quitting: false,
+            trashing: false,
+            save_started: Instant::now(),
             save_error: None,
             progress: None,
             exported: None,
@@ -310,10 +329,31 @@ impl Studio {
         self.player_status = None;
     }
 
+    pub(super) fn close(&mut self) {
+        self.stop();
+        self.project = None;
+        self.kept = None;
+        self.opened += 1;
+    }
+
+    pub(super) fn finishing_save(&self) -> bool {
+        self.after_save.is_some() || self.quitting || self.trashing
+    }
+
+    pub(super) fn defer_quit(&mut self) -> bool {
+        if self.saving.is_none() && !self.trashing {
+            return false;
+        }
+        self.after_save = None;
+        self.quitting = true;
+        true
+    }
+
     /// Whether edits or an export need another look soon.
     pub fn waiting(&self) -> bool {
         self.progress.is_some()
             || self.cut.is_some()
+            || self.saving.is_some()
             || (self.project.is_some() && self.kept != self.project)
     }
 
@@ -427,12 +467,33 @@ fn load_picture(path: PathBuf) -> Task<Message> {
 impl App {
     /// Write Studio edits in the background if there are any.
     pub(super) fn keep_project(&mut self) -> Task<Message> {
+        if self.studio.saving.is_some() || self.studio.trashing {
+            return Task::none();
+        }
         let Some(project) = self.studio.unsaved() else {
             return Task::none();
         };
-        self.studio.kept = Some(project.clone());
-        self.studio.kept_at = Instant::now();
+        self.studio.saving = Some(project.clone());
+        self.studio.save_started = Instant::now();
         blocking(move || project.save(), Message::StudioSaved)
+    }
+
+    /// Wait for the write before a clip operation, and flush edits if the operation keeps them.
+    pub(super) fn after_project_write(
+        &mut self,
+        barrier: SaveBarrier,
+        action: impl FnOnce(&mut App) -> Task<Message> + Send + 'static,
+    ) -> Task<Message> {
+        if self.studio.finishing_save() {
+            return Task::none();
+        }
+        if self.studio.saving.is_none()
+            && (barrier == SaveBarrier::Finished || self.studio.project == self.studio.kept)
+        {
+            return action(self);
+        }
+        self.studio.after_save = Some((barrier, Box::new(action)));
+        self.keep_project()
     }
 
     /// Apply an edit that can be undone, then show its result.
@@ -544,6 +605,7 @@ impl App {
         place: Option<(u16, u16)>,
     ) -> Task<Message> {
         let mut tasks = Vec::new();
+        let opened = self.studio.opened;
         for path in files {
             match FileKind::of(&path) {
                 Some(FileKind::Video) => {
@@ -553,15 +615,18 @@ impl App {
                             let duration = library::duration_ns(&path)?;
                             Extra::open(path, duration)
                         },
-                        move |result| Message::StudioVideo(at, result),
+                        move |result| Message::StudioVideo(opened, at, result),
                     ));
                 }
                 Some(FileKind::Picture) => {
                     let at = time.unwrap_or(self.studio.playhead);
                     tasks.push(self.add_picture(path, at, place.unwrap_or((500, 500))));
                 }
-                Some(FileKind::Music) => tasks
-                    .push(self.update_studio(Message::StudioPicked(Adding::Music, Ok(Some(path))))),
+                Some(FileKind::Music) => tasks.push(self.update_studio(Message::StudioPicked(
+                    opened,
+                    Adding::Music,
+                    Ok(Some(path)),
+                ))),
                 None => {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     self.notice =
@@ -581,8 +646,9 @@ impl App {
     ) -> Task<Message> {
         // Without a point nothing contains it, and files go to the playhead.
         let point = point.unwrap_or(Point::new(-1.0, -1.0));
+        let opened = self.studio.opened;
         iced::advanced::widget::operate(Places::default())
-            .map(move |places| Message::FilesAt(dropped, files.clone(), point, places))
+            .map(move |places| Message::FilesAt(opened, dropped, files.clone(), point, places))
     }
 
     fn add_picture(&mut self, path: PathBuf, at: u64, (x, y): (u16, u16)) -> Task<Message> {
@@ -637,20 +703,20 @@ impl App {
 
     pub(super) fn update_studio(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::EditClip(path) if !self.acting && !self.loading => {
-                let keep = self.keep_project();
-                self.studio.stop();
-                // Results that belong to the last clip must not arrive in this one.
-                self.studio = Studio {
-                    loading: true,
-                    opened: self.studio.opened + 1,
-                    generation: self.studio.generation + 1,
-                    player_generation: self.studio.player_generation,
-                    ..Studio::default()
-                };
-                self.show_tab(Tab::Studio);
-                let load = blocking(move || open_clip(path), Message::ProjectLoaded);
-                return Task::batch([keep, load]);
+            Message::EditClip(path) if !self.acting && !self.loading && !self.studio.loading => {
+                return self.after_project_write(SaveBarrier::Written, move |app| {
+                    app.studio.stop();
+                    // Results that belong to the last clip must not arrive in this one.
+                    app.studio = Studio {
+                        loading: true,
+                        opened: app.studio.opened + 1,
+                        generation: app.studio.generation + 1,
+                        player_generation: app.studio.player_generation,
+                        ..Studio::default()
+                    };
+                    app.show_tab(Tab::Studio);
+                    blocking(move || open_clip(path), Message::ProjectLoaded)
+                });
             }
             Message::ProjectLoaded(result) => {
                 self.studio.loading = false;
@@ -681,7 +747,7 @@ impl App {
                             let path = audio.path.clone();
                             tasks.push(blocking(
                                 move || library::duration_ns(&path),
-                                |result| Message::StudioMusic(None, result),
+                                move |result| Message::StudioMusic(opened, None, result),
                             ));
                         }
                         self.studio.kept = Some(project.clone());
@@ -842,7 +908,9 @@ impl App {
                 }
                 return self.find_places(true, files, point);
             }
-            Message::FilesAt(dropped, files, point, places) if self.takes_files() => {
+            Message::FilesAt(opened, dropped, files, point, places)
+                if opened == self.studio.opened && self.takes_files() =>
+            {
                 let Some(project) = &self.studio.project else {
                     return Task::none();
                 };
@@ -885,30 +953,33 @@ impl App {
                     time: time.filter(|_| first.is_some()),
                 });
             }
-            Message::StudioVideo(at, result) => match result {
-                Ok(extra) => {
-                    let same = |one: &std::path::Path, two: &std::path::Path| {
-                        std::fs::canonicalize(one)
-                            .is_ok_and(|one| std::fs::canonicalize(two).is_ok_and(|two| one == two))
-                    };
-                    let mut start = None;
-                    let shown = self.edit_project(|project| {
-                        let extra = (!same(&extra.path, &project.media)).then_some(extra);
-                        let index = crate::studio::edit::insert(project, extra, at)?;
-                        start = Some(project.clips[index].position_ns);
-                        Ok(Selected::Part(index))
-                    });
-                    if let Some(start) = start {
-                        self.studio.playhead = start;
-                        return Task::batch([
-                            shown,
-                            self.update_studio(Message::StudioSeekReleased),
-                        ]);
+            Message::StudioVideo(opened, at, result) if opened == self.studio.opened => {
+                match result {
+                    Ok(extra) => {
+                        let same = |one: &std::path::Path, two: &std::path::Path| {
+                            std::fs::canonicalize(one).is_ok_and(|one| {
+                                std::fs::canonicalize(two).is_ok_and(|two| one == two)
+                            })
+                        };
+                        let mut start = None;
+                        let shown = self.edit_project(|project| {
+                            let extra = (!same(&extra.path, &project.media)).then_some(extra);
+                            let index = crate::studio::edit::insert(project, extra, at)?;
+                            start = Some(project.clips[index].position_ns);
+                            Ok(Selected::Part(index))
+                        });
+                        if let Some(start) = start {
+                            self.studio.playhead = start;
+                            return Task::batch([
+                                shown,
+                                self.update_studio(Message::StudioSeekReleased),
+                            ]);
+                        }
+                        return shown;
                     }
-                    return shown;
+                    Err(error) => self.notice = format!("Could not add the video: {error}"),
                 }
-                Err(error) => self.notice = format!("Could not add the video: {error}"),
-            },
+            }
             Message::StudioExtra(path, result) => match result {
                 Ok(footage) => {
                     self.studio.extras.insert(path, footage);
@@ -1291,43 +1362,82 @@ impl App {
                     Adding::Picture => FileKind::Picture,
                     _ => FileKind::Music,
                 };
+                let opened = self.studio.opened;
                 return Task::perform(desktop::pick_file(kind), move |result| {
-                    Message::StudioPicked(adding, result)
+                    Message::StudioPicked(opened, adding, result)
                 });
             }
-            Message::StudioPicked(adding, result) => match result {
-                Ok(None) => {}
-                Ok(Some(path)) if adding == Adding::Music => {
-                    let file = path.clone();
-                    return blocking(
-                        move || library::duration_ns(&file),
-                        move |result| Message::StudioMusic(Some(path), result),
-                    );
+            Message::StudioPicked(opened, adding, result) if opened == self.studio.opened => {
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(path)) if adding == Adding::Music => {
+                        let file = path.clone();
+                        return blocking(
+                            move || library::duration_ns(&file),
+                            move |result| Message::StudioMusic(opened, Some(path), result),
+                        );
+                    }
+                    Ok(Some(path)) => return self.add_files(vec![path], None, None),
+                    Err(error) => self.notice = format!("Could not open the file: {error}"),
                 }
-                Ok(Some(path)) => return self.add_files(vec![path], None, None),
-                Err(error) => self.notice = format!("Could not open the file: {error}"),
-            },
-            Message::StudioMusic(add, result) => match result {
-                Ok(length) => {
-                    self.studio.music_ns = Some(length);
-                    if let Some(path) = add {
-                        return self.edit_project(|project| {
-                            project.creative.background_audio = Some(BackgroundAudio {
-                                path,
-                                position_ns: 0,
-                                source_in_ns: 0,
-                                source_out_ns: length.min(project.timeline_duration_ns()),
-                                fade_in_ns: 0,
-                                fade_out_ns: 0,
+            }
+            Message::StudioMusic(opened, add, result) if opened == self.studio.opened => {
+                match result {
+                    Ok(length) => {
+                        self.studio.music_ns = Some(length);
+                        if let Some(path) = add {
+                            return self.edit_project(|project| {
+                                project.creative.background_audio = Some(BackgroundAudio {
+                                    path,
+                                    position_ns: 0,
+                                    source_in_ns: 0,
+                                    source_out_ns: length.min(project.timeline_duration_ns()),
+                                    fade_in_ns: 0,
+                                    fade_out_ns: 0,
+                                });
+                                Ok(Selected::Music)
                             });
-                            Ok(Selected::Music)
-                        });
+                        }
+                    }
+                    Err(error) => self.notice = format!("Could not read the music: {error}"),
+                }
+            }
+            Message::StudioZoom(zoom) => self.studio.zoom = zoom,
+            Message::StudioSaved(result) => {
+                let Some(project) = self.studio.saving.take() else {
+                    return Task::none();
+                };
+                self.studio.save_error = result.err();
+                if self.studio.save_error.is_none() {
+                    self.studio.kept = Some(project);
+                }
+                if self.studio.quitting {
+                    return self.quit();
+                }
+                if let Some((barrier, action)) = self.studio.after_save.take() {
+                    if barrier == SaveBarrier::Finished {
+                        return action(self);
+                    }
+                    if let Some(error) = &self.studio.save_error {
+                        self.notice = format!("Could not save Studio edits: {error}");
+                    } else if self.studio.project == self.studio.kept {
+                        return action(self);
+                    } else {
+                        self.studio.after_save = Some((barrier, action));
+                        return self.keep_project();
                     }
                 }
-                Err(error) => self.notice = format!("Could not read the music: {error}"),
-            },
-            Message::StudioZoom(zoom) => self.studio.zoom = zoom,
-            Message::StudioSaved(result) => self.studio.save_error = result.err(),
+            }
+            Message::ClipsTrashed(result, removed_open_clip) => {
+                self.studio.trashing = false;
+                if removed_open_clip {
+                    self.studio.close();
+                }
+                if self.studio.quitting {
+                    return self.quit();
+                }
+                return self.update(Message::ActionDone(result));
+            }
             Message::StudioRender if self.studio.progress.is_none() => {
                 let Some(project) = self.studio.project.clone() else {
                     return Task::none();
@@ -1355,12 +1465,12 @@ impl App {
                     Err(error) => self.notice = format!("Could not export the video: {error}"),
                 }
             }
-            Message::StudioBack => {
-                let keep = self.keep_project();
-                self.studio.stop();
-                self.studio.project = None;
-                self.show_tab(Tab::Clips);
-                return keep;
+            Message::StudioBack if !self.studio.loading => {
+                return self.after_project_write(SaveBarrier::Written, |app| {
+                    app.studio.close();
+                    app.show_tab(Tab::Clips);
+                    Task::none()
+                });
             }
             _ => {}
         }
@@ -2252,6 +2362,74 @@ fn apply(project: &mut Project, selected: Selected, change: Change, video_height
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_operations_wait_for_autosave_and_handle_failed_writes() {
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(sender, Arc::default(), super::super::Preferences::default());
+        app.loading = false;
+        let dir = std::env::temp_dir().join(format!("lith-studio-save-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let other = dir.join("other.mp4");
+        let media = dir.join("clip.mp4");
+        for clip in [&other, &media] {
+            std::fs::write(clip, b"clip").unwrap();
+        }
+        app.clips = library::scan(&dir).unwrap();
+
+        let mut original = Project::of_track(media.clone(), 1_000_000_000, 0);
+        original.clips.push(TimelineClip {
+            position_ns: 0,
+            source_in_ns: 0,
+            source_out_ns: original.duration_ns,
+            extra: None,
+        });
+        let mut edited = original.clone();
+        edited.master_volume = 110;
+        for path in [media.clone(), other.clone()] {
+            app.acting = false;
+            app.studio.kept = Some(original.clone());
+            app.studio.project = Some(edited.clone());
+            let _ = app.keep_project();
+
+            app.selected = Some(path.clone());
+            app.confirm_delete = true;
+            let _ = app.update(Message::Delete);
+            assert!(!app.acting);
+            let _ = app.update(Message::StudioSaved(Err("disk full".into())));
+            assert!(app.acting);
+            assert_eq!(app.studio.trashing, path == media);
+            if path == media {
+                let _ = app.keep_project();
+                assert!(app.studio.saving.is_none());
+                let _ = app.update(Message::ClipsTrashed(
+                    Err("trash unavailable".into()),
+                    false,
+                ));
+            } else {
+                let _ = app.update(Message::ClipsTrashed(Ok(()), false));
+            }
+            assert_eq!(app.studio.kept.as_ref(), Some(&original));
+            assert_eq!(app.studio.unsaved().as_ref(), Some(&edited));
+            app.loading = false;
+        }
+
+        let _ = app.keep_project();
+        app.studio.project = Some(original.clone());
+        let _ = app.update(Message::EditClip(original.media.clone()));
+        assert!(!app.studio.loading);
+        assert_eq!(app.studio.saving.as_ref(), Some(&edited));
+
+        let _ = app.update(Message::StudioSaved(Ok(())));
+        assert!(!app.studio.loading);
+        assert_eq!(app.studio.kept.as_ref(), Some(&edited));
+        assert_eq!(app.studio.saving.as_ref(), Some(&original));
+
+        let _ = app.update(Message::StudioSaved(Ok(())));
+        assert!(app.studio.loading);
+        assert!(app.studio.saving.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn times_are_read_as_people_type_them() {

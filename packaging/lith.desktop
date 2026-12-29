@@ -5,4 +5,4 @@ Comment=Save instant replay clips
 Exec=lith-client
 Icon=video-display
 Terminal=false
-Categories=AudioVideo;Recorder;
+Categories=AudioVideo;Audio;Video;

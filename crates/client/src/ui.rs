@@ -28,6 +28,7 @@ use motion::slide;
 use preferences::Preferences;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use studio::Studio;
@@ -366,6 +367,7 @@ enum Message {
     Open(PathBuf),
     Opened(Result<(), String>),
     ActionDone(Result<(), String>),
+    ClipsTrashed(Result<(), String>, bool),
     ExportTarget(String),
     ExportEncoder(&'static str),
     Compress,
@@ -401,9 +403,9 @@ enum Message {
     FilesLeft,
     FilesDropped(Vec<PathBuf>, Option<Point>),
     /// Where the parts of Studio were when files were held over them, or dropped.
-    FilesAt(bool, Vec<PathBuf>, Point, studio::Places),
+    FilesAt(u64, bool, Vec<PathBuf>, Point, studio::Places),
     /// Put another video at a time.
-    StudioVideo(u64, Result<Extra, String>),
+    StudioVideo(u64, u64, Result<Extra, String>),
     /// Say where a missing video is now.
     StudioFind(PathBuf),
     StudioFound(PathBuf, Result<Option<PathBuf>, String>),
@@ -436,9 +438,9 @@ enum Message {
     StudioChange(studio::Change),
     StudioTrackMute(u32, bool),
     StudioAdd(studio::Adding),
-    StudioPicked(studio::Adding, Result<Option<PathBuf>, String>),
+    StudioPicked(u64, studio::Adding, Result<Option<PathBuf>, String>),
     /// The length of a music file, and its path if it is to be added.
-    StudioMusic(Option<PathBuf>, Result<u64, String>),
+    StudioMusic(u64, Option<PathBuf>, Result<u64, String>),
     StudioZoom(f32),
     StudioSaved(Result<(), String>),
     StudioRender,
@@ -638,6 +640,9 @@ impl App {
     }
 
     fn quit(&mut self) -> Task<Message> {
+        if self.studio.defer_quit() {
+            return Task::none();
+        }
         if let Some(project) = self.studio.unsaved()
             && let Err(error) = project.save()
         {
@@ -710,12 +715,17 @@ impl App {
             .collect()
     }
 
+    fn clip_action_idle(&self) -> bool {
+        !self.acting && !self.loading && !self.studio.finishing_save()
+    }
+
     /// Change every chosen clip, continuing past the ones that fail.
     fn change_clips(
         &mut self,
+        clips: Vec<Clip>,
         change: impl Fn(&std::path::Path, &Clip) -> Result<(), String> + Send + 'static,
+        done: impl FnOnce(Result<(), String>) -> Message + Send + 'static,
     ) -> Task<Message> {
-        let clips = self.chosen_clips();
         if clips.is_empty() {
             return Task::none();
         }
@@ -734,7 +744,7 @@ impl App {
                     [error, ..] => Err(format!("{} clips failed. First: {error}", errors.len())),
                 }
             },
-            Message::ActionDone,
+            done,
         )
     }
 
@@ -1027,7 +1037,7 @@ impl App {
                 if std::mem::take(&mut self.reopen) && self.window_id.is_none() {
                     tasks.push(self.open_window());
                 }
-                if self.studio.kept_at.elapsed() > Duration::from_secs(2) {
+                if self.studio.save_started.elapsed() > Duration::from_secs(2) {
                     tasks.push(self.keep_project());
                 }
                 return Task::batch(tasks);
@@ -1410,7 +1420,7 @@ impl App {
                 self.visible_clips = 50;
             }
             Message::CategoryText(value) => self.category = value,
-            Message::SetCategory(category) if !self.acting && !self.loading => {
+            Message::SetCategory(category) if self.clip_action_idle() => {
                 if let Some(clip) = self
                     .clips
                     .iter()
@@ -1425,11 +1435,14 @@ impl App {
                     );
                 }
             }
-            Message::Favorite(favorite) if !self.acting && !self.loading => {
-                return self
-                    .change_clips(move |dir, clip| library::set_favorite(dir, clip, favorite));
+            Message::Favorite(favorite) if self.clip_action_idle() => {
+                return self.change_clips(
+                    self.chosen_clips(),
+                    move |dir, clip| library::set_favorite(dir, clip, favorite),
+                    Message::ActionDone,
+                );
             }
-            Message::FavoriteClip(path, favorite) if !self.acting && !self.loading => {
+            Message::FavoriteClip(path, favorite) if self.clip_action_idle() => {
                 if let Some(clip) = self.clips.iter().find(|clip| clip.path == path).cloned() {
                     self.acting = true;
                     let dir = self.prefs.settings.output.clone();
@@ -1450,33 +1463,73 @@ impl App {
             }
             Message::MoreClips => self.visible_clips = self.visible_clips.saturating_add(50),
             Message::RenameText(s) => self.rename = s,
-            Message::Rename if !self.acting && !self.loading => {
+            Message::Rename if self.clip_action_idle() && !self.studio.loading => {
                 if let Some(clip) = self
                     .clips
                     .iter()
                     .find(|c| Some(&c.path) == self.selected.as_ref())
                     .cloned()
                 {
-                    self.acting = true;
-                    self.confirm_delete = false;
                     let dir = self.prefs.settings.output.clone();
                     let name = self.rename.clone();
-                    return blocking(
-                        move || library::rename(&dir, &clip, &name),
-                        Message::ActionDone,
-                    );
+                    return self.after_project_write(studio::SaveBarrier::Written, move |app| {
+                        if app
+                            .studio
+                            .project
+                            .as_ref()
+                            .is_some_and(|project| project.media == clip.path)
+                        {
+                            app.studio.close();
+                        }
+                        app.acting = true;
+                        app.confirm_delete = false;
+                        blocking(
+                            move || library::rename(&dir, &clip, &name),
+                            Message::ActionDone,
+                        )
+                    });
                 }
             }
-            Message::ConfirmDelete if !self.acting && !self.loading => self.confirm_delete = true,
+            Message::ConfirmDelete if self.clip_action_idle() => self.confirm_delete = true,
             Message::CancelDelete => self.confirm_delete = false,
-            Message::Delete if self.confirm_delete && !self.acting && !self.loading => {
+            Message::Delete
+                if self.confirm_delete && self.clip_action_idle() && !self.studio.loading =>
+            {
                 self.notice.clear();
-                return self
-                    .change_clips(|dir, clip| library::trash(dir, clip, crate::platform::trash));
+                let clips = self.chosen_clips();
+                return self.after_project_write(studio::SaveBarrier::Finished, move |app| {
+                    let open = app
+                        .studio
+                        .project
+                        .as_ref()
+                        .filter(|project| clips.iter().any(|clip| clip.path == project.media))
+                        .map(|project| project.media.clone());
+                    app.studio.trashing = open.is_some();
+                    if app.studio.trashing {
+                        app.studio.stop();
+                    }
+                    let removed = Arc::new(AtomicBool::new(false));
+                    let removed_by_worker = removed.clone();
+                    app.change_clips(
+                        clips,
+                        move |dir, clip| {
+                            library::trash(dir, clip, |path| {
+                                crate::platform::trash(path)?;
+                                if open.as_deref() == Some(path) {
+                                    removed_by_worker.store(true, Ordering::Relaxed);
+                                }
+                                Ok(())
+                            })
+                        },
+                        move |result| {
+                            Message::ClipsTrashed(result, removed.load(Ordering::Relaxed))
+                        },
+                    )
+                });
             }
             Message::ExportTarget(value) => self.export_target = value,
             Message::ExportEncoder(mode) => self.export_encoder = mode,
-            Message::Compress if !self.acting && !self.loading && !self.confirm_delete => {
+            Message::Compress if self.clip_action_idle() && !self.confirm_delete => {
                 let Some(clip) = self
                     .clips
                     .iter()
@@ -2062,14 +2115,25 @@ mod tests {
         let _ = app.update(Message::FilesDropped(vec!["a.png".into()], None));
         assert!(app.notice.contains("Open a clip"));
         app.tab = Tab::Studio;
-        app.studio.project = Some(project.clone());
+        let _ = app.update(Message::EditClip(project.media.clone()));
+        let _ = app.update(Message::ProjectLoaded(Ok((
+            project.clone(),
+            None,
+            None,
+            None,
+        ))));
         assert!(app.takes_files());
         let extra = Extra {
             path: "other.mp4".into(),
             duration_ns: 5 * S,
             sound: None,
         };
-        let _ = app.update(Message::StudioVideo(15 * S, Ok(extra)));
+        let _ = app.update(Message::StudioVideo(0, 15 * S, Ok(extra.clone())));
+        let _ = app.update(Message::StudioMusic(0, Some("old.mp3".into()), Ok(S)));
+        assert_eq!(app.studio.project.as_ref(), Some(&project));
+        assert_eq!(app.studio.music_ns, None);
+
+        let _ = app.update(Message::StudioVideo(1, 15 * S, Ok(extra)));
         let clips = |app: &App| app.studio.project.as_ref().unwrap().clips.clone();
         assert_eq!(clips(&app).len(), 2);
         assert_eq!(

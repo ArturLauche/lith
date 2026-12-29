@@ -1,0 +1,35 @@
+# Lith 0.1.0-alpha.1
+
+Lith is an instant replay recorder: press a key and the last moments of your game are saved as a video. Everything stays on your computer. It runs on Linux, with an early Windows version.
+
+This is a first alpha. Expect bugs, and do not rely on it for footage you cannot lose.
+
+## What it does
+
+- Instant replay of the last 2 seconds to 10 minutes (high quality settings can shorten long ones), and continuous recording.
+- Desktop sound and microphone.
+- A clip library with favorites and games, and smaller copies for sites with size limits.
+- Studio: cut clips and add text, pictures and music.
+
+## Downloads
+
+- **Linux:** needs a Wayland desktop with screen sharing, PipeWire, and FFmpeg with `libx264`. Built on Ubuntu 24.04, so older systems may not run it. Extract it and run `./lith/packaging/install.sh`.
+- **Windows:** extract the whole ZIP and run `lith-client.exe`. FFmpeg is included. Windows may warn that the publisher is unknown.
+
+Compare each download with its `SHA256SUMS` file.
+
+## Known limits
+
+- The Windows version is early and has no tray: closing the window quits Lith.
+- On Windows, AMD and Intel graphics cannot encode, so the processor does. NVIDIA encoding has not been tested on a real card.
+- Lith records one screen at a time. On Windows it is the main one.
+- Clip lengths are approximate, because footage is stored in pieces of about two seconds.
+- At very high resolutions memory use is high: at 8K and 60 FPS, the 12 uncompressed frames that may wait can take about 1.5 GB. A cap is planned after the alpha.
+- When a sound device's clock drifts, Lith corrects it now and then in small steps.
+- Quitting waits for a running Studio export.
+- Studio cannot yet point a missing picture or music file to its new place. It can for videos.
+- On Linux, GNOME, Sway and Hyprland are untested. The tray has been tested on KDE Plasma. Without a tray, as on standard GNOME, closing the window quits Lith.
+
+## Report a bug
+
+Open an [issue](https://github.com/ariisadev/lith/issues) and use the bug form. Include **Diagnostics → Copy report**. Check reports, logs and clips for private content first.
