@@ -317,7 +317,7 @@ impl Project {
             .or_else(|| self.audio_tracks.first())
     }
 
-    pub fn set_trim(
+    fn set_trim(
         &mut self,
         index: usize,
         source_in_ns: u64,
@@ -330,7 +330,7 @@ impl Project {
         let clip = self.clips.get_mut(index).ok_or("Select a timeline clip")?;
         clip.source_in_ns = source_in_ns;
         clip.source_out_ns = source_out_ns;
-        self.validate()
+        Ok(())
     }
 
     pub fn split(&mut self, index: usize, timeline_ns: u64) -> Result<usize, String> {
@@ -342,7 +342,7 @@ impl Project {
             .get(index)
             .ok_or("Select a timeline clip")?
             .clone();
-        let end = clip.position_ns + clip.source_out_ns - clip.source_in_ns;
+        let end = clip.end_ns();
         if timeline_ns <= clip.position_ns || timeline_ns >= end {
             return Err("Split point must be inside the selected clip".into());
         }
@@ -402,11 +402,7 @@ impl Project {
             end_ns = end_ns.min(after.saturating_sub(first).max(0) as u64);
             position_ns = (first + start_ns as i64) as u64;
         }
-        // Overlays are fitted to the new length before they are checked again.
-        let creative = std::mem::take(&mut self.creative);
-        let result = self.set_trim(index, start_ns, end_ns);
-        self.creative = creative;
-        result?;
+        self.set_trim(index, start_ns, end_ns)?;
         self.clips[index].position_ns = position_ns;
         self.settle()
     }
@@ -461,7 +457,7 @@ impl Project {
     pub fn timeline_duration_ns(&self) -> u64 {
         self.clips
             .iter()
-            .map(|clip| clip.position_ns + clip.source_out_ns - clip.source_in_ns)
+            .map(TimelineClip::end_ns)
             .max()
             .unwrap_or(0)
     }
@@ -470,7 +466,7 @@ impl Project {
         self.clips
             .iter()
             .filter_map(|clip| {
-                let end = clip.position_ns + clip.source_out_ns - clip.source_in_ns;
+                let end = clip.end_ns();
                 (timeline_ns >= clip.position_ns && timeline_ns < end).then(|| {
                     let source = clip.source_in_ns + timeline_ns - clip.position_ns;
                     (clip.position_ns, (self.source(clip).0, source))
@@ -493,6 +489,9 @@ impl Project {
         if self.media.as_os_str().is_empty() || self.duration_ns == 0 {
             return Err("Project needs media and a positive duration".into());
         }
+        if self.clips.is_empty() {
+            return Err("A video needs at least one clip".into());
+        }
         if self.clips.len() > MAX_TIMELINE_CLIPS {
             return Err("Project timelines are limited to 256 clips".into());
         }
@@ -503,6 +502,13 @@ impl Project {
             clip.position_ns
                 .checked_add(clip.source_out_ns - clip.source_in_ns)
                 .ok_or("Timeline clip position overflows")?;
+        }
+        if self
+            .ordered_clips()
+            .windows(2)
+            .any(|pair| pair[0].end_ns() > pair[1].position_ns)
+        {
+            return Err("Timeline clips overlap".into());
         }
         if self.master_volume > 200 || self.audio_tracks.iter().any(|track| track.volume > 200) {
             return Err("Audio volume must be between 0 and 200".into());
@@ -669,15 +675,7 @@ fn render_project(
     let preview = preview_dir.is_some();
     let project = project.clone().with_audio_tracks()?;
     project.validate()?;
-    if project.clips.is_empty() {
-        return Err("Timeline has no clips to render".into());
-    }
     let clips = project.ordered_clips();
-    if clips.windows(2).any(|pair| {
-        pair[0].position_ns + pair[0].source_out_ns - pair[0].source_in_ns > pair[1].position_ns
-    }) {
-        return Err("Overlapping timeline clips cannot be rendered".into());
-    }
     let source = fs::canonicalize(&project.media).map_err(|e| e.to_string())?;
     let folder = match preview_dir {
         Some(folder) => {
@@ -1998,6 +1996,24 @@ mod tests {
             fs::read_to_string(new.join(format!("one.lithproj{end}"))).unwrap()
         });
         assert_eq!(kept, ["broken .damaged", "broken .damaged-1"]);
+
+        // Invalid timelines go through the same recovery as damaged TOML.
+        let [empty, overlap] = [Vec::new(), vec![moved.clips[0].clone(); 2]];
+        for (clips, suffix) in [(empty, ".damaged-2"), (overlap, ".damaged-3")] {
+            let invalid = Project {
+                clips,
+                ..moved.clone()
+            };
+            let data = toml::to_string(&invalid).unwrap();
+            fs::write(&file, &data).unwrap();
+            let (fresh, note) = Project::open_or_create(media.clone(), S).unwrap();
+            assert_eq!(fresh.clips.len(), 1);
+            assert!(note.unwrap().contains(suffix));
+            assert_eq!(
+                fs::read_to_string(new.join(format!("one.lithproj{suffix}"))).unwrap(),
+                data,
+            );
+        }
 
         // Edits of a newer version stay where they are.
         fs::write(&file, "version = 99\nnew_things = true\n").unwrap();
