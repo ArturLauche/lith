@@ -1,7 +1,8 @@
-use super::audio_timeline::MicrophoneMute;
-use super::audio_timeline::{Packet, Timeline, TimelineEnd};
+use super::audio_timeline::{
+    DEVICE_JITTER, DeviceClock, MicrophoneMute, Packet, SampleClock, SoundHealth, Timeline,
+    TimelineEnd,
+};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -104,6 +105,7 @@ impl AudioInput {
         source: &str,
         microphone: bool,
         mute: Option<Arc<MicrophoneMute>>,
+        health: Arc<SoundHealth>,
     ) -> io::Result<Self> {
         let host = cpal::default_host();
         let default_source = if microphone {
@@ -170,18 +172,30 @@ impl AudioInput {
         let stream_error = send_error.clone();
         let capture_mute = if microphone { mute.clone() } else { None };
         let mut quiet_until = None;
+        let device_clock = device_clock()?;
+        let mut sample_clock = SampleClock::new(rate, DEVICE_JITTER);
+        let (capture_health, device_health) = (health.clone(), health.clone());
         let stream = device
             .build_input_stream_raw(
                 config,
                 native.sample_format(),
                 move |data, info| {
-                    let timestamp = info.timestamp();
-                    let delay = timestamp.callback.duration_since(timestamp.capture);
+                    // Windows stamps each block with the moment its first sample was played or
+                    // heard. The callback's own time is of no use: it is the age of the device's
+                    // position, not the present.
+                    let captured = info.timestamp().capture;
+                    let captured = captured.duration_since(cpal::StreamInstant::ZERO);
                     let bytes = data.bytes();
+                    let frames = bytes.len() / frame_bytes;
                     // Bound each callback as well as the queue. Missing intervals become silence.
-                    if bytes.len() <= rate as usize * frame_bytes / 2 {
+                    if frames > rate as usize / 2 {
+                        capture_health.lose_block();
+                    } else {
+                        let length = Duration::from_secs_f64(frames as f64 / f64::from(rate));
                         let now = Instant::now();
-                        let time = now.checked_sub(delay).unwrap_or(now);
+                        let arrival = now.checked_sub(length).unwrap_or(now);
+                        let time = device_clock.instant(captured, arrival);
+                        let time = sample_clock.stamp(time, frames);
                         let mut data_bytes = bytes.to_vec();
                         if data.sample_format() == cpal::SampleFormat::I24 {
                             // CPAL right-aligns I24 in an i32. FFmpeg's s32 expects full-scale samples.
@@ -193,14 +207,19 @@ impl AudioInput {
                         if let Some(mute) = &capture_mute {
                             mute.capture(&mut data_bytes, &mut quiet_until);
                         }
-                        let _ = packets.try_send(Packet {
+                        let packet = Packet {
                             time,
                             data: data_bytes,
-                        });
+                        };
+                        if packets.try_send(packet).is_err() {
+                            capture_health.lose_block();
+                        }
                     }
                 },
                 move |error| {
-                    if error.kind() != cpal::ErrorKind::Xrun {
+                    if error.kind() == cpal::ErrorKind::Xrun {
+                        device_health.device_glitch();
+                    } else {
                         let source = if microphone { "microphone" } else { "playback" };
                         let _ = stream_error
                             .try_send(format!("Windows {source} capture failed: {error}"));
@@ -223,35 +242,36 @@ impl AudioInput {
         let end = Arc::new(TimelineEnd::default());
         let worker_end = end.clone();
         let worker_mute = mute.clone();
+        if follow_default {
+            // Asking Windows can take long, so it must not hold up the sound.
+            let (stopped, changed) = (stop.clone(), send_error.clone());
+            thread::spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    let host = cpal::default_host();
+                    let current = if microphone {
+                        host.default_input_device()
+                    } else {
+                        host.default_output_device()
+                    };
+                    if current.and_then(|device| device.id().ok()).as_ref() != Some(&id) {
+                        let _ = changed.try_send("Default Windows audio device changed".into());
+                        break;
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
+            });
+        }
         let worker = thread::spawn(move || {
             let Ok(origin) = origin.recv() else { return };
-            let device_error = send_error.clone();
-            // Report a change but keep writing, so the current run still gets its last samples.
-            let check_device = || {
-                let current = if microphone {
-                    cpal::default_host().default_input_device()
-                } else {
-                    cpal::default_host().default_output_device()
-                };
-                if follow_default && current.and_then(|d| d.id().ok()).as_ref() != Some(&id) {
-                    let _ = device_error.try_send("Default Windows audio device changed".into());
-                }
-            };
-            let timeline = Timeline {
-                origin,
-                rate,
-                frame_bytes,
-                position: 0,
-                pending: VecDeque::new(),
-            };
+            let timeline = Timeline::new(origin, rate, frame_bytes, health.clone());
             if let Err(error) = send_audio(
                 pipe,
                 &stopped,
                 &worker_end,
                 input,
                 timeline,
-                check_device,
                 worker_mute,
+                &health,
             ) && !stopped.load(Ordering::Relaxed)
             {
                 let _ = send_error.try_send(error.to_string());
@@ -313,6 +333,30 @@ impl Drop for AudioInput {
     }
 }
 
+/// One moment on both the clock that Windows stamps sound with and the one video uses.
+fn device_clock() -> io::Result<DeviceClock> {
+    use windows_sys::Win32::System::Performance::{
+        QueryPerformanceCounter, QueryPerformanceFrequency,
+    };
+    let (mut counter, mut frequency) = (0, 0);
+    // Neither can fail since Windows XP, but a zero frequency must not divide.
+    if unsafe { QueryPerformanceFrequency(&mut frequency) } == 0 || frequency <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let instant = Instant::now();
+    if unsafe { QueryPerformanceCounter(&mut counter) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let nanos = counter as u128 * 1_000_000_000 / frequency as u128;
+    Ok(DeviceClock {
+        instant,
+        device: Duration::new(
+            (nanos / 1_000_000_000) as u64,
+            (nanos % 1_000_000_000) as u32,
+        ),
+    })
+}
+
 fn open_pipe(path: &str) -> io::Result<File> {
     let path = crate::platform::wide_path(Path::new(path))?;
     // The owner and SYSTEM can connect. Keep the stream private to this local user.
@@ -364,8 +408,8 @@ fn send_audio(
     end: &TimelineEnd,
     input: Receiver<Packet>,
     mut timeline: Timeline,
-    check_device: impl Fn(),
     mute: Option<Arc<MicrophoneMute>>,
+    health: &SoundHealth,
 ) -> io::Result<()> {
     while !stop.load(Ordering::Relaxed) {
         if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), null_mut()) } != 0 {
@@ -380,12 +424,7 @@ fn send_audio(
     }
     let frames = timeline.rate as usize / 50;
     let mut block = vec![0; frames * timeline.frame_bytes];
-    let mut checked = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        if checked.elapsed() >= Duration::from_secs(1) {
-            check_device();
-            checked = Instant::now();
-        }
         let due = timeline.origin
             + Duration::from_secs_f64(
                 (timeline.position as f64 + frames as f64) / f64::from(timeline.rate),
@@ -400,11 +439,13 @@ fn send_audio(
         if length == 0 {
             break;
         }
-        for packet in input.try_iter().take(QUEUE) {
-            if timeline.pending.len() < QUEUE {
-                timeline.pending.push_back(packet);
-            }
+        let late = Instant::now().saturating_duration_since(due);
+        while timeline.pending.len() < QUEUE
+            && let Ok(packet) = input.try_recv()
+        {
+            timeline.pending.push_back(packet);
         }
+        health.waited(timeline.pending.len(), late);
         timeline.render(&mut block);
         let applied_mute = mute.as_ref().map(|mute| mute.apply(&mut block));
         let mut bytes = &block[..length];
@@ -451,15 +492,9 @@ mod tests {
                     audio_stop,
                     &TimelineEnd::default(),
                     input,
-                    Timeline {
-                        origin,
-                        rate: 8000,
-                        frame_bytes: 2,
-                        position: 0,
-                        pending: VecDeque::new(),
-                    },
-                    || {},
+                    Timeline::new(origin, 8000, 2, Arc::default()),
                     None,
+                    &SoundHealth::default(),
                 )
             });
             let mut command = tokio::process::Command::new("ffmpeg");
@@ -498,6 +533,87 @@ mod tests {
         });
     }
 
+    /// The whole way of the sound on Windows but the device: stamped blocks, the queue, the pipe
+    /// and FFmpeg, while clips are being exported beside it.
+    #[test]
+    fn exports_do_not_tear_the_sound_that_is_recorded() {
+        const RATE: u32 = 48_000;
+        const BLOCK: usize = 480;
+        const SECONDS: u32 = 6;
+        let dir = std::env::temp_dir().join(format!("lith-sound-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = format!(r"\\.\pipe\lith-sound-test-{}", std::process::id());
+        let pipe = open_pipe(&path).unwrap();
+        let stop = AtomicBool::new(false);
+        let health = Arc::new(SoundHealth::default());
+        let (sender, input) = mpsc::sync_channel(QUEUE);
+        let clock = device_clock().unwrap();
+        let origin = clock.instant;
+        thread::scope(|scope| {
+            let (stop, health, clock) = (&stop, &health, &clock);
+            scope.spawn(move || {
+                let mut samples = SampleClock::new(RATE, DEVICE_JITTER);
+                for block in 0..(RATE * SECONDS) as usize / BLOCK {
+                    let played = Duration::from_millis(block as u64 * 10);
+                    let due = origin + played + Duration::from_millis(10);
+                    thread::sleep(due.saturating_duration_since(Instant::now()));
+                    let arrival = Instant::now() - Duration::from_millis(10);
+                    let time = clock.instant(clock.device + played, arrival);
+                    let data = vec![42; BLOCK * 2];
+                    let time = samples.stamp(time, BLOCK);
+                    if sender.try_send(Packet { time, data }).is_err() {
+                        health.lose_block();
+                    }
+                }
+            });
+            let worker = scope.spawn(move || {
+                let timeline = Timeline::new(origin, RATE, 2, health.clone());
+                send_audio(
+                    pipe,
+                    stop,
+                    &TimelineEnd::default(),
+                    input,
+                    timeline,
+                    None,
+                    health,
+                )
+            });
+            // Clips are joined and checked over and over, like quick saves in a row.
+            let exports = scope.spawn(|| {
+                let mut count = 0;
+                while origin.elapsed() < Duration::from_secs(u64::from(SECONDS)) {
+                    let mut export = crate::platform::background_tool("ffmpeg");
+                    export
+                        .args("-v error -f lavfi -i testsrc=s=1280x720:r=60:d=2".split(' '))
+                        .args("-c:v libx264 -preset ultrafast -y".split(' '))
+                        .arg(dir.join("export.mp4"));
+                    crate::platform::media_output(&mut export, Duration::from_secs(20)).unwrap();
+                    count += 1;
+                }
+                count
+            });
+            let seconds = (SECONDS - 1).to_string();
+            let mut encoder = crate::platform::background_tool("ffmpeg");
+            encoder
+                .args(
+                    "-v error -probesize 32 -analyzeduration 1 -f s16le -ar 48000 -ac 1".split(' '),
+                )
+                .args(["-i", &path, "-t", &seconds, "-f", "s16le", "-"]);
+            let recorded = crate::platform::media_output(&mut encoder, Duration::from_secs(30));
+            let exports = exports.join().unwrap();
+            stop.store(true, Ordering::Relaxed);
+            let _ = worker.join().unwrap();
+            let recorded = recorded.unwrap().stdout;
+            let report = health.report();
+            eprintln!("{exports} exports beside the recording: {report:?}");
+            assert!(exports > 0);
+            assert_eq!(recorded.len(), (RATE * (SECONDS - 1)) as usize * 2);
+            assert_eq!(recorded.iter().filter(|sample| **sample != 42).count(), 0);
+            assert_eq!((report.gaps, report.lost), (0, 0));
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn private_pipe_delivers_paced_bytes() {
         let path = format!(r"\\.\pipe\lith-audio-test-{}", std::process::id());
@@ -520,15 +636,9 @@ mod tests {
                     audio_stop,
                     &TimelineEnd::default(),
                     input,
-                    Timeline {
-                        origin,
-                        rate: 8000,
-                        frame_bytes: 2,
-                        position: 0,
-                        pending: VecDeque::new(),
-                    },
-                    || {},
+                    Timeline::new(origin, 8000, 2, Arc::default()),
                     None,
+                    &SoundHealth::default(),
                 )
             });
             let mut output = [0; 320];

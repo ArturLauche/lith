@@ -3,7 +3,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::process::Command;
 
 pub(crate) mod creative;
 pub(crate) mod edit;
@@ -546,7 +545,7 @@ impl Project {
 
 fn audio_tracks(media: &Path) -> Result<Vec<AudioTrack>, String> {
     let media = fs::canonicalize(media).map_err(|e| e.to_string())?;
-    let mut command = Command::new("ffprobe");
+    let mut command = crate::platform::background_tool("ffprobe");
     command
         .args([
             "-v",
@@ -625,7 +624,7 @@ pub(crate) fn waveform(project: &Project) -> Result<Option<Vec<u8>>, String> {
         tracks.len(),
         f64::from(project.master_volume) / 100.0,
     );
-    let mut command = Command::new("ffmpeg");
+    let mut command = crate::platform::background_tool("ffmpeg");
     command
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(source)
@@ -692,7 +691,7 @@ fn render_project(
     if preview && expected_duration > MAX_WAVEFORM_SECONDS as f64 {
         return Err("Timeline previews are limited to ten minutes".into());
     }
-    let mut source_probe = Command::new("ffprobe");
+    let mut source_probe = crate::platform::background_tool("ffprobe");
     source_probe
         .args([
             "-v",
@@ -742,7 +741,7 @@ fn render_project(
         return Err("Timeline rendering supports up to eight active audio tracks".into());
     }
     if let Some(path) = &background_path {
-        let mut probe = Command::new("ffprobe");
+        let mut probe = crate::platform::background_tool("ffprobe");
         probe
             .args([
                 "-v",
@@ -948,7 +947,7 @@ fn render_project(
         } else {
             ""
         };
-        let mut command = Command::new("ffmpeg");
+        let mut command = crate::platform::background_tool("ffmpeg");
         command
             .args(["-hide_banner", "-loglevel", "error", "-i"])
             .arg(&source);
@@ -1001,7 +1000,7 @@ fn render_project(
         if !status.success() || !fs::metadata(&temp).is_ok_and(|metadata| metadata.len() > 0) {
             return Err("FFmpeg could not render the trimmed clip".into());
         }
-        let mut probe = Command::new("ffprobe");
+        let mut probe = crate::platform::background_tool("ffprobe");
         probe
             .args([
                 "-v",
@@ -1031,7 +1030,7 @@ fn render_project(
         {
             return Err("Rendered clip failed stream or duration verification".into());
         }
-        let mut verify = Command::new("ffmpeg");
+        let mut verify = crate::platform::background_tool("ffmpeg");
         verify
             .args(["-v", "error", "-xerror", "-i"])
             .arg(&temp)
@@ -1069,7 +1068,7 @@ fn render_project(
 
 /// A filter that gives any video the size and frame rate of this one, with black borders.
 fn shape(media: &Path) -> Result<String, String> {
-    let mut command = Command::new("ffprobe");
+    let mut command = crate::platform::background_tool("ffprobe");
     command
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
         .args(["stream=width,height,avg_frame_rate", "-of", "csv=p=0"])
@@ -1130,6 +1129,7 @@ fn replace(source: &Path, destination: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::process::Command;
 
     fn model_project(clips: Vec<TimelineClip>) -> Project {
         Project {

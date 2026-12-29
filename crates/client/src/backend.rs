@@ -409,7 +409,9 @@ impl Backend {
                 let snapshot = FfmpegRecorder::snapshot_at(&recorder, pressed)
                     .map_err(|error| error.to_string())?;
                 drop(recorder);
+                let began = Instant::now();
                 let path = snapshot.save().map_err(|error| error.to_string())?;
+                let took = (pressed.elapsed(), began.elapsed());
                 let classification_error = detect
                     .then(|| {
                         let roots = game_detection::steam_library_roots();
@@ -418,7 +420,7 @@ impl Backend {
                         })
                     })
                     .flatten();
-                Ok::<_, String>((path, classification_error))
+                Ok::<_, String>((path, classification_error, took))
             })
             .await
             .map_err(|error| error.to_string())
@@ -427,7 +429,9 @@ impl Backend {
                 let mut status = board.lock();
                 status.exporting = false;
                 match &result {
-                    Ok((path, category_error)) => {
+                    Ok((path, category_error, (total, export))) => {
+                        let millis = |time: &Duration| time.as_millis() as u64;
+                        status.save_ms = Some((millis(total), millis(export)));
                         status.last_export = Some(path.clone());
                         status.export_revision = status.export_revision.wrapping_add(1);
                         match category_error {
@@ -441,7 +445,7 @@ impl Backend {
                     Err(error) => status.warn(format!("Export failed: {error}")),
                 }
             }
-            let result = result.map(|(path, _)| path);
+            let result = result.map(|(path, ..)| path);
             let report = result.clone().map(|path| {
                 path.file_name()
                     .unwrap_or_default()
@@ -583,6 +587,7 @@ impl Backend {
         status.frames_dropped = report.dropped;
         status.frames_skipped = report.skipped;
         status.storage_free = report.storage_free;
+        status.sound = report.sound;
         let captured = report.written + report.dropped;
         // More than one frame in fifty, once there are enough to judge.
         status.struggling = captured > 600 && report.dropped * 50 > captured;
@@ -660,6 +665,12 @@ pub async fn run(
         Ok(Err(e)) => eprintln!("Lith: desktop portal app registration unavailable: {e}"),
         Err(_) => eprintln!("Lith: desktop portal app registration timed out"),
     }
+    let checked = board.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = crate::platform::check_tools() {
+            checked.lock().warn(error);
+        }
+    });
     // A crash can leave footage behind, which nobody could save any more.
     tokio::task::spawn_blocking(recorder::remove_stale_buffers);
     #[cfg(target_os = "linux")]

@@ -1,7 +1,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -232,7 +232,7 @@ fn run(
         }
         clock.generation.store(generation, Ordering::Release);
         clock.samples.store(0, Ordering::Release);
-        let mut video = Command::new("ffmpeg");
+        let mut video = crate::platform::tool("ffmpeg");
         video
             .args(["-hide_banner", "-loglevel", "error", "-ss"])
             .arg(format!("{:.9}", at.as_secs_f64()))
@@ -292,7 +292,7 @@ fn run(
             }
         }));
         if audio_enabled {
-            let mut audio = Command::new("ffmpeg");
+            let mut audio = crate::platform::tool("ffmpeg");
             audio
                 .args(["-hide_banner", "-loglevel", "error", "-ss"])
                 .arg(format!("{:.9}", at.as_secs_f64()))
@@ -558,7 +558,7 @@ fn position(base: Duration, started: Instant, clock: &AudioClock, audio: bool) -
 }
 
 fn probe(file: &Path) -> Result<(u32, u32, bool, Duration), String> {
-    let output = Command::new("ffprobe")
+    let output = crate::platform::tool("ffprobe")
         .args([
             "-v",
             "error",

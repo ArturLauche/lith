@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::process::Command;
 
 const ATTEMPTS: u32 = 3;
 const AUDIO_BPS: f64 = 96_000.0;
@@ -19,7 +18,7 @@ pub fn target_bytes(value: &str) -> Result<u64, String> {
 }
 
 fn probe(path: &Path) -> Result<(f64, usize, bool), String> {
-    let mut command = Command::new("ffprobe");
+    let mut command = crate::platform::background_tool("ffprobe");
     command
         .args([
             "-v",
@@ -162,7 +161,7 @@ fn encode_to_target(
 ) -> Result<u64, String> {
     for attempt in 1..=ATTEMPTS {
         progress(name, attempt, 0);
-        let mut command = Command::new("ffmpeg");
+        let mut command = crate::platform::background_tool("ffmpeg");
         command
             .args([
                 "-v",

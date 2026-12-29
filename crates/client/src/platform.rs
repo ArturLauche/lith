@@ -17,11 +17,106 @@ pub fn private_dir_builder() -> fs::DirBuilder {
     builder
 }
 
+/// Where Lith's own copy of an FFmpeg program lies beside the program in `folder`, if it has one.
+fn bundled(folder: &Path, name: &str) -> Option<std::path::PathBuf> {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    [folder.join("ffmpeg").join(&file), folder.join(&file)]
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// An FFmpeg program: the copy that came with Lith on Windows, or the one that is installed.
+/// It does not depend on the folder that Lith was started in.
+pub fn tool_path(name: &str) -> std::path::PathBuf {
+    let program = cfg!(windows)
+        .then(std::env::current_exe)
+        .and_then(Result::ok);
+    program
+        .and_then(|program| bundled(program.parent()?, name))
+        .unwrap_or_else(|| name.into())
+}
+
+/// Start an FFmpeg program that takes part in recording or playback.
+pub fn tool(name: &str) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new(tool_path(name));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Start an FFmpeg program for work that can wait, such as an export. Windows gives it less
+/// processor time than the game and the recording.
+pub fn background_tool(name: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut command = tool(name);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
+        };
+        command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    command.into()
+}
+
+/// Where the encoder's messages go. A Windows program without a console has nowhere to print.
+pub fn encoder_messages() -> Stdio {
+    #[cfg(windows)]
+    if let Some(folder) = std::env::var_os("LOCALAPPDATA")
+        && let folder = Path::new(&folder).join("Lith")
+        && fs::create_dir_all(&folder).is_ok()
+        && let Ok(file) = fs::File::create(folder.join("ffmpeg.log"))
+    {
+        return file.into();
+    }
+    Stdio::inherit()
+}
+
+/// Whether both FFmpeg programs run and can write clips. Returns what was found.
+pub fn check_tools() -> Result<String, String> {
+    let limit = Duration::from_secs(20);
+    let mut found = String::new();
+    for name in ["ffmpeg", "ffprobe"] {
+        let output = media_output(background_tool(name).arg("-version"), limit)
+            .map_err(|error| error.to_string())?;
+        let version = String::from_utf8_lossy(&output.stdout);
+        let version = version.lines().next().unwrap_or("unknown version");
+        found += &format!("{}: {version}\n", tool_path(name).display());
+    }
+    let mut encoders = background_tool("ffmpeg");
+    let output = media_output(encoders.args(["-hide_banner", "-encoders"]), limit)
+        .map_err(|error| error.to_string())?;
+    let encoders = String::from_utf8_lossy(&output.stdout);
+    for needed in ["libx264", "aac"] {
+        if !encoders
+            .lines()
+            .any(|line| line.split_whitespace().nth(1) == Some(needed))
+        {
+            return Err(format!(
+                "This FFmpeg cannot encode {needed}, which Lith needs."
+            ));
+        }
+    }
+    Ok(found)
+}
+
 pub fn media_spawn_error(executable: &str, error: io::Error) -> io::Error {
     if error.kind() == io::ErrorKind::NotFound {
         io::Error::new(
             error.kind(),
-            format!("Could not find {executable}. Install FFmpeg and add its binaries to PATH."),
+            if cfg!(windows) {
+                format!(
+                    "Could not find {executable}. FFmpeg comes with Lith, so extract the whole ZIP file again, or install FFmpeg and add it to PATH."
+                )
+            } else {
+                format!("Could not find {executable}. Install FFmpeg and add its binaries to PATH.")
+            },
         )
     } else {
         error
@@ -260,6 +355,27 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(error.to_string().contains("FFmpeg"));
         assert!(error.to_string().contains("PATH"));
+    }
+
+    #[test]
+    fn a_bundled_program_is_found_beside_lith_only() {
+        let dir = std::env::temp_dir().join(format!("lith bundled {}", std::process::id()));
+        let file = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
+        fs::create_dir_all(dir.join("ffmpeg")).unwrap();
+        assert_eq!(bundled(&dir, "ffmpeg"), None, "a folder is no program");
+        fs::write(dir.join("ffmpeg").join(&file), "").unwrap();
+        assert_eq!(
+            bundled(&dir, "ffmpeg"),
+            Some(dir.join("ffmpeg").join(&file))
+        );
+        assert_eq!(bundled(&dir, "ffprobe"), None);
+        fs::remove_dir_all(dir).unwrap();
+        // Linux always uses what the system has.
+        if !cfg!(windows) {
+            assert_eq!(tool_path("ffmpeg"), Path::new("ffmpeg"));
+        }
+        let found = check_tools().unwrap();
+        assert!(found.contains("ffprobe version"), "{found}");
     }
 
     #[test]

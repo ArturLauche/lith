@@ -1,3 +1,6 @@
+// Without this, Windows opens a console beside the window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod backend;
 mod desktop;
 #[cfg(target_os = "linux")]
@@ -36,6 +39,9 @@ use tokio::sync::oneshot;
 fn main() -> iced::Result {
     let background =
         cfg!(target_os = "linux") && std::env::args().nth(1).as_deref() == Some("--background");
+    if std::env::args().nth(1).as_deref() == Some("--check") {
+        std::process::exit(check());
+    }
     #[cfg(unix)]
     if !background && std::env::args().nth(1).is_some() {
         let result = match std::env::args().nth(1).as_deref() {
@@ -43,7 +49,7 @@ fn main() -> iced::Result {
             Some("toggle") => ask_running(b"togl\n"),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "usage: lith-client [save | toggle | --background]",
+                "usage: lith-client [save | toggle | --background | --check]",
             )),
         };
         match result {
@@ -106,6 +112,28 @@ fn main() -> iced::Result {
     drop(sender);
     let _ = backend.join();
     result.unwrap_or(Ok(()))
+}
+
+/// Say which FFmpeg Lith uses and whether it can record with it. For support and for packaging.
+fn check() -> i32 {
+    let result = platform::check_tools().and_then(|found| {
+        let encode = |mode| encoder::detect(mode).map(|(name, _)| name);
+        let software = encode("Software").map_err(|error| error.to_string())?;
+        let automatic = encode("Auto").map_err(|error| error.to_string())?;
+        Ok(format!(
+            "{found}Encoders: {software} works, Automatic uses {automatic}"
+        ))
+    });
+    match result {
+        Ok(found) => {
+            println!("{found}");
+            0
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
 }
 
 /// Say that the window is gone, and let the recorder run until its work is done.

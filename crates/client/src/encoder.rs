@@ -1,10 +1,10 @@
 use std::fs;
 use std::io;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 fn ffmpeg_probe(args: &[&str]) -> io::Result<bool> {
-    let mut child = Command::new("ffmpeg")
+    let mut child = crate::platform::tool("ffmpeg")
         .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
