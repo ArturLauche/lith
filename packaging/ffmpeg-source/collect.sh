@@ -24,22 +24,28 @@ git -C "$work/ffmpeg" archive --prefix=ffmpeg/ HEAD | xz -T0 > "$out/ffmpeg.tar.
 # Ask the scripts which parts belong to this variant, and drop the others.
 cd "$work/scripts"
 stage() { # script, function
-    bash -c 'source util/vars.sh "$1" "$2" "$3" && source util/dl_functions.sh &&
-        source "variants/$1-$2.sh" && source "$4" && "$5"' \
-        _ "$TARGET" "$VARIANT" "$ADDIN" "$1" "$2" 2>/dev/null
+    bash -c 'arguments=("$@"); set -- "$1" "$2" "$3"
+        source util/vars.sh "$@" && source util/dl_functions.sh && source "variants/$1-$2.sh" &&
+        source "${arguments[3]}" && declare -F "${arguments[4]}" > /dev/null || exit 99
+        "${arguments[4]}"' _ "$TARGET" "$VARIANT" "$ADDIN" "$1" "$2"
 }
-printf 'Archive\tFetched with\n' > "$out/MANIFEST.tsv"
+printf 'Archive\tFetched with\tRevisions in it\n' > "$out/MANIFEST.tsv"
 printf 'build-scripts.tar.xz\thttps://github.com/BtbN/FFmpeg-Builds.git %s\n' "$SCRIPTS_COMMIT" >> "$out/MANIFEST.tsv"
 printf 'ffmpeg.tar.xz\thttps://github.com/FFmpeg/FFmpeg.git %s\n' "$FFMPEG_COMMIT" >> "$out/MANIFEST.tsv"
 declare -A wanted
 for script in scripts.d/*.sh scripts.d/*/*.sh; do
-    if ! stage "$script" ffbuild_enabled > /dev/null; then
+    status=0
+    stage "$script" ffbuild_enabled > /dev/null || status=$?
+    # A script that cannot be read is an error, not a part that is left out.
+    [ "$status" != 99 ] || { echo "Cannot read $script" >&2; exit 1; }
+    if [ "$status" != 0 ]; then
         rm "$script"
         continue
     fi
     commands=$(stage "$script" ffbuild_dockerdl)
     [ -n "$commands" ] || continue
     name=$(basename "$script" .sh)
+    [ -z "${wanted[$name]:-}" ] || { echo "Two scripts are called $name" >&2; exit 1; }
     wanted[$name]=$(tr '\n' ';' <<< "$commands")
 done
 [ -n "${wanted[50-x264]}" ]
@@ -51,8 +57,21 @@ for name in $(printf '%s\n' "${!wanted[@]}" | sort); do
     # A missing or empty archive ends the script here.
     [ -s ".cache/downloads/$file" ]
     cp ".cache/downloads/$file" "$out/"
-    xz -t "$out/$file"
-    printf '%s\t%s\n' "$file" "${wanted[$name]}" >> "$out/MANIFEST.tsv"
+    tar -tf "$out/$file" > "$work/list"
+    [ "$(wc -l < "$work/list")" -gt 5 ] || { echo "$name is empty" >&2; exit 1; }
+    # What was really fetched has to be what the script pins.
+    heads=
+    if grep -E '(^|/)\.git/HEAD$' "$work/list" > "$work/heads"; then
+        heads=$(tar -xOf "$out/$file" -T "$work/heads" | sort -u | tr '\n' ' ')
+        for commit in $(grep -oE '\b[0-9a-f]{40}\b' <<< "${wanted[$name]}"); do
+            [[ $heads == *$commit* ]] || { echo "$name lacks $commit" >&2; exit 1; }
+        done
+    fi
+    printf '%s\t%s\t%s\n' "$file" "${wanted[$name]}" "$heads" >> "$out/MANIFEST.tsv"
+done
+# The builder's script goes on if these cannot be fetched.
+for part in glslang spirv-headers spirv-tools; do
+    tar -tf "$out"/50-shaderc_*.tar.xz "./third_party/$part" > /dev/null
 done
 
 # rav1e fetches its Rust libraries while it is built, so they are not in its archive.
@@ -66,8 +85,10 @@ printf '50-rav1e-crates.tar.xz\tcargo vendor --locked, in the archive of 50-rav1
 declare -A seen
 for archive in "$out"/*.tar.xz; do
     folder=$(mktemp -d -p "$work")
-    tar -tf "$archive" | grep -E '^(\./)?([^/]+/){0,3}(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE)[^/]*$' |
-        grep -viE '/(tests?|fuzz(ing)?|docs?|examples?|python)/' > "$folder.list" || true
+    tar -tf "$archive" > "$work/list"
+    awk 'tolower($0) !~ /\/(tests?|fuzz(ing)?|docs?|examples?|python)\// &&
+        /^(\.\/)?([^\/]+\/)?([^\/]+\/)?([^\/]+\/)?(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE)[^\/]*$/' \
+        "$work/list" > "$folder.list"
     tar -xf "$archive" -C "$folder" -T "$folder.list"
     found=0
     while IFS= read -r file; do
