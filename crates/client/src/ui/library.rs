@@ -3,7 +3,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
-use tokio::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct Clip {
@@ -88,7 +87,7 @@ pub fn preview(path: &Path) -> Result<Preview, String> {
 
 pub fn duration_ns(path: &Path) -> Result<u64, String> {
     let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
-    let mut command = Command::new("ffprobe");
+    let mut command = crate::platform::background_tool("ffprobe");
     command
         .args([
             "-v",
@@ -125,7 +124,7 @@ pub fn filmstrip(path: &Path, duration_ns: u64) -> Result<Vec<Handle>, String> {
     let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
     let seconds = (duration_ns as f64 / 1e9).max(0.1);
     let (width, height) = SIZE;
-    let mut command = Command::new("ffmpeg");
+    let mut command = crate::platform::background_tool("ffmpeg");
     command
         // Decoding only key frames keeps this fast for long clips.
         .args(["-v", "error", "-skip_frame", "nokey", "-i"])
@@ -152,7 +151,7 @@ pub fn filmstrip(path: &Path, duration_ns: u64) -> Result<Vec<Handle>, String> {
 /// A picture file that is laid over a video, no wider than 640 pixels, and its original size.
 pub fn picture(path: &Path) -> Result<(Handle, u32, u32), String> {
     let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
-    let mut probe = Command::new("ffprobe");
+    let mut probe = crate::platform::background_tool("ffprobe");
     probe
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
         .args(["stream=width,height", "-of", "csv=p=0:s=x"])
@@ -170,7 +169,7 @@ pub fn picture(path: &Path) -> Result<(Handle, u32, u32), String> {
         .ok_or("This is not a picture that Lith can read")?;
     let shown = width.min(640);
     let tall = (u64::from(height) * u64::from(shown) / u64::from(width)).clamp(1, 4096) as u32;
-    let mut command = Command::new("ffmpeg");
+    let mut command = crate::platform::background_tool("ffmpeg");
     command
         .args(["-v", "error", "-i"])
         .arg(&path)
@@ -186,7 +185,7 @@ pub fn picture(path: &Path) -> Result<(Handle, u32, u32), String> {
 
 fn preview_frame(path: &Path, time_ns: u64, width: u32, height: u32) -> Result<Preview, String> {
     let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
-    let mut command = Command::new("ffprobe");
+    let mut command = crate::platform::background_tool("ffprobe");
     command
         .args([
             "-v",
@@ -202,7 +201,7 @@ fn preview_frame(path: &Path, time_ns: u64, width: u32, height: u32) -> Result<P
     if !probe.status.success() {
         return Err("Could not inspect clip".into());
     }
-    let mut command = Command::new("ffmpeg");
+    let mut command = crate::platform::background_tool("ffmpeg");
     let seek = format!("{:.9}", time_ns as f64 / 1_000_000_000.0);
     command
         .args(["-v", "error", "-ss", &seek, "-i"])
@@ -427,6 +426,7 @@ pub async fn open(path: PathBuf) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::process::Command;
     #[test]
     fn refuses_replaced_clips_and_existing_targets() {
         let dir = std::env::temp_dir().join(format!(

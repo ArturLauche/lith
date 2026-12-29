@@ -49,6 +49,9 @@ pub struct Status {
     pub microphone_for_now: bool,
     /// Free bytes on the filesystem that holds the replay buffer.
     pub storage_free: Option<u64>,
+    pub sound: crate::recorder::SoundReport,
+    /// How long the last save took from the key press, and the export alone.
+    pub save_ms: Option<(u64, u64)>,
     /// Recent notices as Unix seconds and text, oldest first.
     pub log: VecDeque<(u64, String)>,
     /// Whether a tray icon can bring the window back.
@@ -134,6 +137,7 @@ impl Board {
             status.frames_dropped = 0;
             status.buffer_bytes = 0;
             status.storage_free = None;
+            status.sound = Default::default();
         }
         status
     }

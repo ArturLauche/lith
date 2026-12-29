@@ -8,7 +8,8 @@ pub(crate) mod linux_audio;
 pub(crate) mod session;
 #[cfg(windows)]
 pub(crate) mod windows_audio;
-use audio_timeline::MicrophoneMute;
+pub use audio_timeline::SoundReport;
+use audio_timeline::{MicrophoneMute, SoundHealth};
 #[cfg(test)]
 use shared::capture::packed_frame;
 use shared::capture::{Format, FrameGate, FrameMessage};
@@ -21,7 +22,9 @@ use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(any(unix, test))]
+use std::process::Command;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -418,7 +421,7 @@ fn spawn_encoder(
     desktop: Option<&AudioInput>,
     microphone: Option<&AudioInput>,
 ) -> io::Result<Child> {
-    let mut command = Command::new("ffmpeg");
+    let mut command = crate::platform::tool("ffmpeg");
     command.args([
         "-hide_banner",
         "-loglevel",
@@ -497,8 +500,10 @@ fn spawn_encoder(
         .arg(dir.join("seg_%09d.ts"))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-    command.spawn()
+        .stderr(crate::platform::encoder_messages());
+    command
+        .spawn()
+        .map_err(|error| crate::platform::media_spawn_error("ffmpeg", error))
 }
 
 fn audio_output_args(
@@ -1021,7 +1026,8 @@ fn prune_segments(dir: &Path, max_completed: usize, byte_limit: u64) -> io::Resu
         }
     }
     if bytes > byte_limit {
-        return Err(io::Error::other(
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
             "Active recording segment exceeded the replay buffer storage limit",
         ));
     }
@@ -1057,14 +1063,19 @@ impl AudioInputs {
             if settings.linux_audio_mode == LinuxAudioMode::SelectedApplications {
                 let (capture, chunks, status) =
                     app_capture::Capture::start(settings.selected_audio_applications.clone())?;
-                let input = AudioInput::from_app_chunks(dir, chunks)?;
+                let input = AudioInput::from_app_chunks(dir, chunks, shared.sound.clone())?;
                 applications = Some((capture, status));
                 return Ok(input);
             }
             #[cfg(unix)]
-            return AudioInput::open(&settings.audio_source, dir, MicrophoneMute::new(false));
+            return AudioInput::open(
+                &settings.audio_source,
+                dir,
+                MicrophoneMute::new(false),
+                shared.sound.clone(),
+            );
             #[cfg(windows)]
-            return AudioInput::open(&settings.audio_source, false, None);
+            return AudioInput::open(&settings.audio_source, false, None, shared.sound.clone());
         });
         let desktop = desktop.and_then(|input: io::Result<AudioInput>| {
             input
@@ -1077,12 +1088,14 @@ impl AudioInputs {
                 &settings.microphone.source,
                 dir,
                 shared.microphone_mute.clone(),
+                shared.sound.clone(),
             );
             #[cfg(windows)]
             return AudioInput::open(
                 &settings.microphone.source,
                 true,
                 Some(shared.microphone_mute.clone()),
+                shared.sound.clone(),
             );
         });
         let microphone = microphone.and_then(|input| {
@@ -1207,6 +1220,7 @@ struct Shared {
     queued: Arc<FrameGate>,
     report: Arc<Mutex<BufferReport>>,
     microphone_mute: Arc<MicrophoneMute>,
+    sound: Arc<SoundHealth>,
     byte_limit: u64,
 }
 
@@ -1358,7 +1372,6 @@ fn record(
     shared: &Shared,
 ) -> io::Result<End> {
     let stop = &shared.stop;
-    let segment_count = settings.duration.div_ceil(SEGMENT_SECONDS) as usize;
     let has_audio = inputs.desktop.is_some() || inputs.microphone.is_some();
     let segment_start = next_segment(dir)?;
     let spawn = |format, inputs: &AudioInputs| {
@@ -1391,7 +1404,7 @@ fn record(
         }
     }
     let mut written = 0u64;
-    let mut last_cleanup = Instant::now();
+    let mut last_report = Instant::now();
     let first_frame_deadline = Instant::now() + Duration::from_secs(10);
     let fps = f64::from(settings.fps);
     let end = loop {
@@ -1513,20 +1526,13 @@ fn record(
                 shared.report.lock().unwrap().ignored = shared.queued.dropped();
             }
         }
-        // Often enough that finished footage shows up soon after FFmpeg lists it.
-        if last_cleanup.elapsed() >= Duration::from_millis(250) {
-            let _lock = shared.gate.lock().unwrap();
-            let bytes = prune_segments(dir, segment_count + 2, shared.byte_limit)?;
-            // An index that cannot be read now is no reason to stop recording; look again soon.
-            let ready = completed_segments(dir, segment_count).ok();
+        // Files are looked after elsewhere: waiting for a disk or for a save here would hold up
+        // the picture, and FFmpeg then stops taking sound as well.
+        if last_report.elapsed() >= Duration::from_millis(250) {
             let mut report = shared.report.lock().unwrap();
-            report.bytes = bytes;
-            if let Some((_, segments)) = ready {
-                report.available_seconds = segments.iter().map(|(_, duration)| duration).sum();
-            }
             report.written += written - report.run_written;
             report.run_written = written;
-            last_cleanup = Instant::now();
+            last_report = Instant::now();
         }
     };
     {
@@ -1548,6 +1554,36 @@ fn record(
         }
     }
     Ok(end)
+}
+
+/// Delete old footage and say what is ready, on a thread that recording never waits for.
+fn keep_house(dir: &Path, segment_count: usize, shared: &Shared) -> io::Result<()> {
+    let mut failures = 0;
+    while !shared.done.load(Ordering::Relaxed) {
+        // Often enough that finished footage shows up soon after FFmpeg lists it.
+        std::thread::sleep(Duration::from_millis(250));
+        let _lock = shared.gate.lock().unwrap();
+        match prune_segments(dir, segment_count + 2, shared.byte_limit) {
+            Ok(bytes) => {
+                failures = 0;
+                shared.report.lock().unwrap().bytes = bytes;
+            }
+            Err(error) if error.kind() == io::ErrorKind::StorageFull => return Err(error),
+            // A file can be out of reach for a moment, for example while it is scanned.
+            Err(error) => {
+                failures += 1;
+                if failures > 40 {
+                    return Err(error);
+                }
+            }
+        }
+        // An index that cannot be read now is no reason to stop recording either.
+        if let Ok((_, segments)) = completed_segments(dir, segment_count) {
+            let seconds = segments.iter().map(|(_, duration)| duration).sum();
+            shared.report.lock().unwrap().available_seconds = seconds;
+        }
+    }
+    Ok(())
 }
 
 fn finish_encoder(
@@ -1606,6 +1642,7 @@ pub struct BufferReport {
     /// Index file of the current encoder run and the time its first frame was captured.
     timeline: Option<(String, Instant)>,
     pub storage_free: Option<u64>,
+    pub sound: SoundReport,
 }
 
 pub struct FfmpegRecorder {
@@ -1614,6 +1651,7 @@ pub struct FfmpegRecorder {
     sender: mpsc::SyncSender<FrameMessage>,
     capture: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
+    keeper: Option<JoinHandle<()>>,
     pub error: Arc<Mutex<Option<String>>>,
     shared: Shared,
     /// Another recorder continues these files, so they are not deleted here.
@@ -1766,6 +1804,7 @@ impl FfmpegRecorder {
             queued: Arc::new(FrameGate::new(settings.fps)),
             report: Arc::new(Mutex::new(report)),
             microphone_mute: MicrophoneMute::new(settings.microphone.muted),
+            sound: Arc::default(),
             // Leave room for a snapshot, which keeps pruned segments alive during an export.
             byte_limit: free.map_or(BUFFER_BYTES, |free| BUFFER_BYTES.min(free / 2)),
         };
@@ -1786,6 +1825,19 @@ impl FfmpegRecorder {
                     shared.stop.store(true, Ordering::Relaxed);
                 }
                 shared.done.store(true, Ordering::Relaxed);
+            })
+        };
+        let keeper = {
+            let (dir, shared, error) = (dir.clone(), shared.clone(), error.clone());
+            let count = settings.duration.div_ceil(SEGMENT_SECONDS) as usize;
+            std::thread::spawn(move || {
+                if let Err(problem) = keep_house(&dir, count, &shared) {
+                    if !shared.stop.load(Ordering::Relaxed) {
+                        let mut error = error.lock().unwrap();
+                        error.get_or_insert_with(|| problem.to_string());
+                    }
+                    shared.stop.store(true, Ordering::Relaxed);
+                }
             })
         };
         let capture = {
@@ -1811,6 +1863,7 @@ impl FfmpegRecorder {
             sender,
             capture: Some(capture),
             writer: Some(writer),
+            keeper: Some(keeper),
             error,
             shared,
             handed_over: false,
@@ -1834,6 +1887,7 @@ impl FfmpegRecorder {
             0
         };
         report.storage_free = crate::platform::free_space(&self.dir);
+        report.sound = self.shared.sound.report();
         report
     }
 
@@ -1949,6 +2003,9 @@ impl FfmpegRecorder {
         }
         if let Some(thread) = self.writer.take() {
             let _ = thread.join();
+            if let Some(thread) = self.keeper.take() {
+                let _ = thread.join();
+            }
             if let Ok((_, segments)) = completed_segments(&self.dir, self.segment_count()) {
                 self.shared.report.lock().unwrap().available_seconds =
                     segments.iter().map(|(_, duration)| duration).sum();
@@ -2167,7 +2224,7 @@ fn export_segments(
     crate::platform::private_dir_builder().create(&temp_dir)?;
     let temp = temp_dir.join("clip.mp4");
     let result = (|| {
-        let mut command = tokio::process::Command::new("ffmpeg");
+        let mut command = crate::platform::background_tool("ffmpeg");
         command
             .args([
                 "-hide_banner",
@@ -2203,7 +2260,7 @@ fn export_segments(
         let mut expected: Vec<(String, u64)> = Vec::new();
         for batch in sources.chunks(200) {
             let streams = stream_packets(
-                tokio::process::Command::new("ffprobe")
+                crate::platform::background_tool("ffprobe")
                     .current_dir(snapshot)
                     .args(["-f", "mpegts"]),
                 format!("concat:{}", batch.join("|")),
@@ -2220,7 +2277,11 @@ fn export_segments(
                 sum.1 += count;
             }
         }
-        let staged = stream_packets(&mut tokio::process::Command::new("ffprobe"), &temp, limit)?;
+        let staged = stream_packets(
+            &mut crate::platform::background_tool("ffprobe"),
+            &temp,
+            limit,
+        )?;
         let audio = staged.iter().filter(|(kind, _)| kind == "audio").count();
         let video = staged
             .first()
@@ -3321,6 +3382,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_slow_save_never_holds_up_the_recording() {
+        let buffer = scratch_dir("slow-save");
+        fs::create_dir(buffer.0.join("clips")).unwrap();
+        let mut recorder = synthetic(&buffer.0);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while recorder.report().available_seconds == 0.0 {
+            assert!(Instant::now() < deadline, "no footage");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // A save holds this while it links the footage, which a virus scanner can slow down.
+        let held = recorder.shared.gate.clone();
+        let lock = held.lock().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let before = recorder.report();
+        std::thread::sleep(Duration::from_millis(1500));
+        let after = recorder.report();
+        drop(lock);
+        let written = after.written - before.written;
+        assert!(written >= 36, "only {written} frames in 1.5 seconds");
+        assert_eq!((after.dropped, after.skipped), (0, 0));
+        // Several saves in a row, and nothing is lost either.
+        for _ in 0..3 {
+            recorder.snapshot().unwrap().save().unwrap();
+        }
+        let last = recorder.report();
+        assert_eq!((last.dropped, last.skipped), (0, 0));
+        assert_eq!(recorder.error.lock().unwrap().clone(), None);
+        recorder.stop();
+    }
+
+    #[test]
     fn an_unreadable_index_does_not_end_the_recording() {
         let buffer = scratch_dir("unreadable-index");
         let mut recorder = synthetic(&buffer.0);
@@ -3920,6 +4012,97 @@ pub(crate) mod tests {
             }
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a private PipeWire graph with pipewire-pulse"]
+    fn isolated_saves_do_not_tear_the_sound() {
+        assert_eq!(std::env::var("LITH_ISOLATED_PIPEWIRE").as_deref(), Ok("1"));
+        assert!(
+            Command::new("pactl")
+                .args(["load-module", "module-null-sink", "sink_name=lith-saves"])
+                .stdout(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let player = EncoderProcess(
+            Command::new("ffmpeg")
+                .args(["-v", "quiet", "-nostdin", "-re", "-f", "lavfi", "-i"])
+                .args(["sine=f=440:r=48000", "-af", "volume=4", "-ac", "2"])
+                .args(["-f", "pulse", "-device", "lith-saves", "tone"])
+                .spawn()
+                .unwrap(),
+        );
+        std::thread::sleep(Duration::from_secs(1));
+        let buffer = scratch_dir("saves");
+        let settings = Settings {
+            output: buffer.0.join("clips"),
+            duration: 20,
+            encoder: "Software".into(),
+            audio_source: "lith-saves.monitor".into(),
+            ..Settings::default()
+        };
+        fs::create_dir(&settings.output).unwrap();
+        let mut recorder =
+            FfmpegRecorder::start_in(settings, buffer.0.clone(), counting_capture(0));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut last = None;
+        for ready in [4.0, 6.0, 8.0, 10.0, 12.0, 14.0] {
+            while recorder.report().available_seconds < ready {
+                assert_eq!(recorder.error.lock().unwrap().clone(), None);
+                assert!(Instant::now() < deadline, "no replay");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            last = Some(recorder.snapshot().unwrap().save().unwrap());
+        }
+        let report = recorder.report();
+        recorder.halt();
+        drop(player);
+        let decoded = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(last.unwrap())
+            .args(["-map", "0:a:0", "-ac", "1", "-ar", "48000"])
+            .args(["-f", "f32le", "-"])
+            .output()
+            .unwrap();
+        let problem = String::from_utf8_lossy(&decoded.stderr);
+        assert!(
+            decoded.status.success(),
+            "{:?}: {problem}",
+            recorder.take_warning()
+        );
+        let sound = decoded.stdout;
+        recorder.stop();
+        let samples: Vec<f64> = sound
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f64::from(f32::from_le_bytes(*bytes)))
+            .collect();
+        // A pure tone follows from its last two samples. Holes and jumps do not.
+        let step = 2.0 * (std::f64::consts::TAU * 440.0 / 48_000.0).cos();
+        let edge = 4800;
+        let loudest = samples
+            .iter()
+            .fold(0.0_f64, |most, sample| most.max(sample.abs()));
+        let torn = samples[edge..samples.len() - edge]
+            .windows(3)
+            .filter(|three| (step * three[1] - three[0] - three[2]).abs() > loudest * 0.02)
+            .count();
+        eprintln!(
+            "{:.1} s saved, {torn} torn samples, {:?}, {} frames dropped",
+            samples.len() as f64 / 48_000.0,
+            report.sound,
+            report.dropped
+        );
+        assert!(samples.len() > 13 * 48_000 && loudest > 0.1);
+        assert_eq!(torn, 0);
+        assert_eq!(
+            (report.sound.gaps, report.sound.lost, report.dropped),
+            (0, 0, 0)
+        );
     }
 
     #[cfg(target_os = "linux")]

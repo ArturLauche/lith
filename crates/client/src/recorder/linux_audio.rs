@@ -1,5 +1,6 @@
-use super::audio_timeline::{MicrophoneMute, Packet, SampleClock, Timeline, TimelineEnd};
-use std::collections::VecDeque;
+use super::audio_timeline::{
+    JITTER, MicrophoneMute, Packet, SampleClock, SoundHealth, Timeline, TimelineEnd,
+};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -41,8 +42,13 @@ pub(super) struct AudioInput {
 
 impl AudioInput {
     /// Capture a PulseAudio source: a microphone or a playback monitor.
-    pub fn open(source: &str, dir: &Path, mute: Arc<MicrophoneMute>) -> io::Result<Self> {
-        let mut command = Command::new("ffmpeg");
+    pub fn open(
+        source: &str,
+        dir: &Path,
+        mute: Arc<MicrophoneMute>,
+        health: Arc<SoundHealth>,
+    ) -> io::Result<Self> {
+        let mut command = crate::platform::tool("ffmpeg");
         command.args([
             "-hide_banner",
             "-loglevel",
@@ -68,13 +74,14 @@ impl AudioInput {
             &CHANNELS.to_string(),
             "pipe:1",
         ]);
-        Self::from_command(source, dir, mute, command)
+        Self::from_command(source, dir, mute, health, command)
     }
 
     fn from_command(
         name: &str,
         dir: &Path,
         mute: Arc<MicrophoneMute>,
+        health: Arc<SoundHealth>,
         mut command: Command,
     ) -> io::Result<Self> {
         command.stdout(Stdio::piped()).stderr(Stdio::inherit());
@@ -83,12 +90,14 @@ impl AudioInput {
         let source = child.clone();
         let reader_connected = connected.clone();
         let reader_mute = mute.clone();
+        let reader_health = health.clone();
         Self::from_reader(
             name,
             dir,
             mute,
             child,
             connected,
+            health,
             move |stop, packets, errors| {
                 loop {
                     let stdout = source
@@ -99,7 +108,14 @@ impl AudioInput {
                     let result = stdout.map_or_else(
                         || Err(io::Error::other("Audio capture has no output")),
                         |stdout| {
-                            read_source(stdout, stop, &reader_mute, &reader_connected, &packets)
+                            read_source(
+                                stdout,
+                                stop,
+                                &reader_mute,
+                                &reader_connected,
+                                &packets,
+                                &reader_health,
+                            )
                         },
                     );
                     reader_connected.store(false, Ordering::Relaxed);
@@ -132,15 +148,18 @@ impl AudioInput {
     pub fn from_app_chunks(
         dir: &Path,
         chunks: Receiver<super::app_capture::PcmChunk>,
+        health: Arc<SoundHealth>,
     ) -> io::Result<Self> {
+        let reader_health = health.clone();
         Self::from_reader(
             "Selected applications",
             dir,
             MicrophoneMute::new(false),
             Arc::default(),
             Arc::default(),
+            health,
             move |stop, packets, errors| {
-                if let Err(error) = read_app_chunks(chunks, stop, packets) {
+                if let Err(error) = read_app_chunks(chunks, stop, packets, &reader_health) {
                     let _ = errors.try_send(error.to_string());
                 }
             },
@@ -153,6 +172,7 @@ impl AudioInput {
         mute: Arc<MicrophoneMute>,
         child: Arc<Mutex<Option<Child>>>,
         connected: Arc<AtomicBool>,
+        health: Arc<SoundHealth>,
         read: impl FnOnce(&AtomicBool, SyncSender<Packet>, SyncSender<String>) + Send + 'static,
     ) -> io::Result<Self> {
         let (packets, input) = mpsc::sync_channel(QUEUE);
@@ -198,7 +218,8 @@ impl AudioInput {
                 .name("lith-audio-write".into())
                 .spawn(move || {
                     let Ok(origin) = origin.recv() else { return };
-                    if let Err(error) = send_audio(path, &stop, &end, input, initial, origin, &mute)
+                    if let Err(error) =
+                        send_audio(path, &stop, &end, input, initial, origin, &mute, health)
                         && !stop.load(Ordering::Relaxed)
                     {
                         let _ = writer_error.try_send(error.to_string());
@@ -263,6 +284,7 @@ fn read_app_chunks(
     chunks: Receiver<super::app_capture::PcmChunk>,
     stop: &AtomicBool,
     packets: SyncSender<Packet>,
+    health: &SoundHealth,
 ) -> io::Result<()> {
     while !stop.load(Ordering::Relaxed) {
         match chunks.recv_timeout(Duration::from_millis(100)) {
@@ -281,7 +303,8 @@ fn read_app_chunks(
                     time: chunk.timestamp,
                     data,
                 }) {
-                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => health.lose_block(),
                     Err(mpsc::TrySendError::Disconnected(_)) => return Ok(()),
                 }
             }
@@ -337,25 +360,25 @@ fn read_source(
     mute: &MicrophoneMute,
     connected: &AtomicBool,
     packets: &SyncSender<Packet>,
+    health: &SoundHealth,
 ) -> io::Result<()> {
     let mut block = vec![0; BLOCK_BYTES];
-    let mut clock = SampleClock::default();
+    let mut clock = SampleClock::new(RATE, JITTER);
     let mut quiet_until = None;
     while !stop.load(Ordering::Relaxed) {
         match source.read_exact(&mut block) {
             Ok(()) => {
                 mute.capture(&mut block, &mut quiet_until);
                 connected.store(true, Ordering::Relaxed);
-                let time = clock.stamp(Instant::now(), Duration::from_millis(20));
-                if packets
-                    .try_send(Packet {
+                let time = clock.stamp(Instant::now() - Duration::from_millis(20), FRAMES);
+                // Dropping a late packet leaves a timestamped gap for Timeline to pad.
+                health.hand_on(
+                    packets,
+                    Packet {
                         time,
                         data: block.clone(),
-                    })
-                    .is_err()
-                {
-                    // Dropping a late packet leaves a timestamped gap for Timeline to pad.
-                }
+                    },
+                );
             }
             Err(_error) if stop.load(Ordering::Relaxed) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
@@ -367,6 +390,7 @@ fn read_source(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_audio(
     path: PathBuf,
     stop: &AtomicBool,
@@ -375,6 +399,7 @@ fn send_audio(
     initial: Packet,
     origin: Instant,
     mute: &MicrophoneMute,
+    health: Arc<SoundHealth>,
 ) -> io::Result<()> {
     let mut pipe = loop {
         if stop.load(Ordering::Relaxed) {
@@ -388,13 +413,8 @@ fn send_audio(
             Err(error) => return Err(error),
         }
     };
-    let mut timeline = Timeline {
-        origin,
-        rate: RATE,
-        frame_bytes: FRAME_BYTES,
-        position: 0,
-        pending: VecDeque::from([initial]),
-    };
+    let mut timeline = Timeline::new(origin, RATE, FRAME_BYTES, health.clone());
+    timeline.pending.push_back(initial);
     let mut block = vec![0; BLOCK_BYTES];
     while !stop.load(Ordering::Relaxed) {
         let due = origin
@@ -409,11 +429,13 @@ fn send_audio(
         if length == 0 {
             break;
         }
-        for packet in input.try_iter().take(QUEUE) {
-            if timeline.pending.len() < QUEUE {
-                timeline.pending.push_back(packet);
-            }
+        let late = Instant::now().saturating_duration_since(due);
+        while timeline.pending.len() < QUEUE
+            && let Ok(packet) = input.try_recv()
+        {
+            timeline.pending.push_back(packet);
         }
+        health.waited(timeline.pending.len(), late);
         timeline.render(&mut block);
         let applied = mute.apply(&mut block);
         write_block(&mut pipe, &block[..length], stop)?;
@@ -518,6 +540,7 @@ mod tests {
             "Synthetic microphone",
             &root,
             mute.clone(),
+            Arc::default(),
             synthetic_source(5),
         )
         .unwrap();
@@ -573,7 +596,7 @@ mod tests {
         assert_eq!(std::env::var("LITH_ISOLATED_PIPEWIRE").as_deref(), Ok("1"));
         let root = root();
         let mute = MicrophoneMute::new(false);
-        let mut input = AudioInput::open("lith-test.monitor", &root, mute).unwrap();
+        let mut input = AudioInput::open("lith-test.monitor", &root, mute, Arc::default()).unwrap();
         let output = Command::new("ffmpeg")
             .args(["-v", "error", "-nostdin", "-f", input.format, "-ar"])
             .args([&input.rate.to_string(), "-ac", &input.channels.to_string()])
@@ -611,7 +634,14 @@ mod tests {
         let root = root();
         let open = || {
             let mute = MicrophoneMute::new(false);
-            AudioInput::from_command("Synthetic", &root, mute, synthetic_source(3)).unwrap()
+            AudioInput::from_command(
+                "Synthetic",
+                &root,
+                mute,
+                Arc::default(),
+                synthetic_source(3),
+            )
+            .unwrap()
         };
         let mut unread = open();
         unread.start(Instant::now());
@@ -646,9 +676,14 @@ mod tests {
     fn ended_source_streams_silence_until_it_returns() {
         let root = root();
         let mute = MicrophoneMute::new(false);
-        let mut input =
-            AudioInput::from_command("Synthetic microphone", &root, mute, synthetic_source(1))
-                .unwrap();
+        let mut input = AudioInput::from_command(
+            "Synthetic microphone",
+            &root,
+            mute,
+            Arc::default(),
+            synthetic_source(1),
+        )
+        .unwrap();
         let output = Command::new("ffmpeg")
             .args(["-v", "error", "-nostdin", "-f", input.format, "-ar"])
             .args([&input.rate.to_string(), "-ac", &input.channels.to_string()])

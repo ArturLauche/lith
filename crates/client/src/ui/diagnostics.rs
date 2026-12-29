@@ -110,6 +110,12 @@ impl App {
                         ),
                     ),
                     (
+                        "Last save took",
+                        shown.save_ms.map_or("—".into(), |(total, export)| {
+                            format!("{total} ms, {export} ms of it exporting")
+                        }),
+                    ),
+                    (
                         "Free storage",
                         shown.storage_free.map_or("—".into(), style::size),
                     ),
@@ -119,6 +125,24 @@ impl App {
                 "Inputs",
                 vec![
                     ("Audio", or_dash(&shown.audio)),
+                    (
+                        "Short gaps in sound",
+                        if captured {
+                            format!("{} ({} ms)", shown.sound.gaps, shown.sound.silent_ms)
+                        } else {
+                            "—".into()
+                        },
+                    ),
+                    ("Sound blocks lost", frames(shown.sound.lost)),
+                    ("Interruptions by the device", frames(shown.sound.device)),
+                    (
+                        "Most blocks waiting",
+                        if captured {
+                            format!("{}, {} ms late", shown.sound.queue, shown.sound.late_ms)
+                        } else {
+                            "—".into()
+                        },
+                    ),
                     (
                         "Microphone",
                         match shown.microphone_mute {

@@ -1,0 +1,21 @@
+FFmpeg in this folder
+
+Lith runs ffmpeg.exe and ffprobe.exe as separate programs. They are not part of Lith and are not
+changed by it. You can replace them with another build.
+
+Version:   FFmpeg @VERSION@, "essentials" build by Gyan Doshi (https://www.gyan.dev/ffmpeg/builds/)
+From:      @ADDRESS@
+SHA-256:   @CHECKSUM@ (of that archive)
+Licence:   GNU General Public License, version 3. The full text is in LICENSE.
+Contents:  README.txt lists how it was built and every library in it, among them x264 and x265.
+
+Source code
+
+FFmpeg:    https://github.com/FFmpeg/FFmpeg/commit/@COMMIT@
+           https://ffmpeg.org/releases/ffmpeg-@VERSION@.tar.xz
+Libraries: https://www.gyan.dev/ffmpeg/builds/#libraries
+
+Whoever gave you this copy of Lith has to make the source code of these programs available to you.
+If an address above no longer works, ask at https://github.com/ariisadev/lith/issues.
+
+FFmpeg is a trademark of Fabrice Bellard. H.264 may be covered by patents in some countries.
