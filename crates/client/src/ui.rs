@@ -7,14 +7,15 @@ mod settings;
 mod studio;
 mod style;
 
+use crate::desktop::Behavior;
 use crate::recorder::{AudioTrackMode, Settings};
 use crate::studio::creative::{BackgroundAudio, ImageOverlay, Overlay, TextOverlay};
-use crate::{Command, Status, smart_export, studio::Project};
+use crate::{Command, Request, Status, smart_export, studio::Project};
 use clips::GameFilter;
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
 use iced::widget::{column, container, image, row, space, text};
-use iced::{Alignment, Element, Length, Size, Subscription, Task, theme};
+use iced::{Alignment, Element, Length, Size, Subscription, Task, theme, window};
 use library::{Clip, Preview};
 use preferences::Preferences;
 use std::collections::HashMap;
@@ -22,12 +23,24 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
-pub fn run(sender: mpsc::UnboundedSender<Command>, status: Arc<Mutex<Status>>) -> iced::Result {
-    iced::application(
+pub fn run(
+    sender: mpsc::UnboundedSender<Command>,
+    status: Arc<Mutex<Status>>,
+    background: bool,
+) -> iced::Result {
+    // A daemon keeps running while its window is closed.
+    iced::daemon(
         move || {
+            let mut app = App::new(sender.clone(), status.clone());
+            let window = if background {
+                Task::none()
+            } else {
+                app.open_window()
+            };
             (
-                App::new(sender.clone(), status.clone()),
+                app,
                 Task::batch([
+                    window,
                     blocking(preferences::load, Message::Loaded),
                     iced::system::theme().map(Message::SystemTheme),
                 ]),
@@ -48,15 +61,10 @@ pub fn run(sender: mpsc::UnboundedSender<Command>, status: Arc<Mutex<Status>>) -
         App::view,
     )
     .subscription(App::subscription)
-    .theme(|app: &App| app.prefs.theme(app.system_dark))
+    .theme(|app: &App, _| app.prefs.theme(app.system_dark))
     .title("Lith")
     .settings(iced::Settings {
         default_text_size: style::BODY.into(),
-        ..Default::default()
-    })
-    .window(iced::window::Settings {
-        size: WINDOW,
-        min_size: Some(Size::new(640.0, 480.0)),
         ..Default::default()
     })
     .run()
@@ -131,6 +139,7 @@ struct Form {
     mode: String,
     accent: String,
     auto_game_detection: bool,
+    behavior: Behavior,
 }
 
 impl From<&Preferences> for Form {
@@ -161,6 +170,7 @@ impl From<&Preferences> for Form {
             mode: prefs.mode.clone(),
             accent: prefs.accent.clone(),
             auto_game_detection: prefs.auto_game_detection,
+            behavior: prefs.behavior,
         }
     }
 }
@@ -181,6 +191,7 @@ impl Form {
         };
         let prefs = Preferences {
             auto_game_detection: self.auto_game_detection,
+            behavior: self.behavior,
             settings: Settings {
                 output: self.output.clone().into(),
                 duration: self.duration.parse().map_err(|_| "Invalid duration")?,
@@ -223,6 +234,8 @@ impl Form {
 enum Message {
     Tick,
     Resized(Size),
+    CloseRequested(window::Id),
+    HideExplained,
     Key(keyboard::Event),
     Loaded(Result<Preferences, String>),
     SystemTheme(theme::Mode),
@@ -260,6 +273,7 @@ enum Message {
     Mode(String),
     Accent(String),
     AutoGameDetection(bool),
+    Behavior(Behavior),
     Apply,
     Applied(Result<Preferences, String>),
     Scanned(u64, Result<Vec<Clip>, String>),
@@ -371,6 +385,8 @@ struct App {
     preview_busy: bool,
     tab: Tab,
     window: Size,
+    /// The open window, or none while Lith is hidden in the tray.
+    window_id: Option<window::Id>,
     notice: String,
     clips: Vec<Clip>,
     previews: HashMap<PathBuf, Result<Preview, String>>,
@@ -445,6 +461,7 @@ impl App {
             preview_busy: false,
             tab: Tab::Overview,
             window: WINDOW,
+            window_id: None,
             notice: String::new(),
             clips: Vec::new(),
             previews: HashMap::new(),
@@ -497,6 +514,30 @@ impl App {
             pulse_microphones: None,
             #[cfg(unix)]
             audio_applications: None,
+        }
+    }
+
+    fn open_window(&mut self) -> Task<Message> {
+        let (id, open) = window::open(window::Settings {
+            size: self.window,
+            min_size: Some(Size::new(640.0, 480.0)),
+            // Closing hides Lith in the tray, so `CloseRequested` decides.
+            exit_on_close_request: false,
+            ..Default::default()
+        });
+        self.window_id = Some(id);
+        open.discard()
+    }
+
+    fn handle_request(&mut self, request: Request) -> Task<Message> {
+        match request {
+            Request::Show => {
+                // Wayland cannot raise a window, but a new one opens in front.
+                let close = self.window_id.take().map_or_else(Task::none, window::close);
+                Task::batch([self.open_window(), close])
+            }
+            Request::Start => self.update(Message::Start),
+            Request::Quit => iced::exit(),
         }
     }
 
@@ -590,10 +631,21 @@ impl App {
         )
     }
 
+    fn send_preferences(&self, prefs: &Preferences) {
+        let _ = self.sender.send(Command::SetPreferences {
+            auto_game_detection: prefs.auto_game_detection,
+            behavior: prefs.behavior,
+        });
+    }
+
     fn save_preferences(&mut self, prefs: Preferences) -> Task<Message> {
         self.saving = true;
+        let login_changed = self.prefs.behavior.start_at_login != prefs.behavior.start_at_login;
         blocking(
             move || {
+                if login_changed {
+                    crate::desktop::set_start_at_login(prefs.behavior.start_at_login)?;
+                }
                 preferences::save(&prefs)?;
                 Ok(prefs)
             },
@@ -697,25 +749,44 @@ impl App {
             }
             Message::Resized(size) => self.window = size,
             Message::Tick => {
-                let shown = self.status.lock().unwrap().clone();
+                let (shown, requests) = {
+                    let mut status = self.status.lock().unwrap();
+                    let requests = std::mem::take(&mut status.requests);
+                    (status.clone(), requests)
+                };
                 if shown.notice != self.shown.notice {
                     self.notice.clear();
                 }
                 self.shown = shown;
+                let mut tasks: Vec<_> = requests
+                    .into_iter()
+                    .map(|request| self.handle_request(request))
+                    .collect();
                 if self.shown.export_revision != self.revision {
                     self.revision = self.shown.export_revision;
-                    return self.scan();
+                    tasks.push(self.scan());
                 }
+                return Task::batch(tasks);
             }
+            Message::CloseRequested(id) if self.status.lock().unwrap().tray => {
+                self.window_id = None;
+                self.invalidate_studio_player();
+                return Task::batch([
+                    window::close(id),
+                    Task::perform(crate::explain_hiding(), |()| Message::HideExplained),
+                ]);
+            }
+            Message::CloseRequested(_) => return iced::exit(),
             Message::Loaded(result) => {
                 self.ready = true;
                 match result {
                     Ok(prefs) => {
                         self.form = Form::from(&prefs);
-                        let _ = self
-                            .sender
-                            .send(Command::SetAutoGameDetection(prefs.auto_game_detection));
+                        self.send_preferences(&prefs);
                         self.prefs = prefs;
+                        if self.prefs.behavior.start_buffer {
+                            let _ = self.update(Message::Start);
+                        }
                     }
                     Err(e) => self.notice = format!("Could not load preferences: {e}"),
                 }
@@ -1370,6 +1441,7 @@ impl App {
                 Field::Prefix => self.form.prefix = value,
                 Field::ExportPresets => self.form.export_presets = value,
             },
+            Message::Behavior(v) => self.form.behavior = v,
             Message::Audio(v) => self.form.audio = v,
             Message::Microphone(v) => self.form.microphone.enabled = v,
             Message::MicrophoneMute(v) => {
@@ -1466,9 +1538,7 @@ impl App {
                 match result {
                     Ok(prefs) => {
                         let changed = self.prefs.settings.output != prefs.settings.output;
-                        let _ = self
-                            .sender
-                            .send(Command::SetAutoGameDetection(prefs.auto_game_detection));
+                        self.send_preferences(&prefs);
                         self.form.auto_game_detection = prefs.auto_game_detection;
                         self.prefs = prefs;
                         self.notice =
@@ -1739,9 +1809,10 @@ impl App {
             iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::Tick),
             iced::system::theme_changes().map(Message::SystemTheme),
             keyboard::listen().map(Message::Key),
+            window::close_requests().map(Message::CloseRequested),
             iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Window(
-                    iced::window::Event::Opened { size, .. } | iced::window::Event::Resized(size),
+                    window::Event::Opened { size, .. } | window::Event::Resized(size),
                 ) => Some(Message::Resized(size)),
                 _ => None,
             }),
@@ -1773,7 +1844,7 @@ impl App {
         self.content_width() >= 620.0
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    fn view(&self, _window: window::Id) -> Element<'_, Message> {
         let page = match self.tab {
             Tab::Overview => self.overview(),
             Tab::Clips => self.clips_view(),

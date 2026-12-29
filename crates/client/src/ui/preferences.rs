@@ -1,3 +1,4 @@
+use crate::desktop::Behavior;
 use crate::recorder::Settings;
 use iced::theme::palette::{Background, Extended, Pair};
 use iced::{Color, Theme, theme::Palette};
@@ -16,6 +17,7 @@ pub struct Preferences {
     pub accent: String,
     pub export_presets: Vec<String>,
     pub auto_game_detection: bool,
+    pub behavior: Behavior,
 }
 
 impl Default for Preferences {
@@ -26,6 +28,7 @@ impl Default for Preferences {
             accent: "Lavender".into(),
             export_presets: ["8", "10", "25"].map(String::from).to_vec(),
             auto_game_detection: false,
+            behavior: Behavior::default(),
         }
     }
 }
@@ -164,6 +167,7 @@ mod tests {
         let mut prefs = Preferences::default();
         prefs.settings.microphone.source = "usb-mic-1".into();
         prefs.settings.audio_tracks = crate::recorder::AudioTrackMode::Separate;
+        prefs.behavior.start_at_login = true;
         let data = toml::to_string(&prefs).unwrap();
         let mut loaded: Preferences = toml::from_str(&data).unwrap();
         assert!(loaded.validate().is_ok());
@@ -172,6 +176,7 @@ mod tests {
             loaded.settings.audio_tracks,
             crate::recorder::AudioTrackMode::Separate
         );
+        assert_eq!(loaded.behavior, prefs.behavior);
         loaded.settings.filename_prefix = "../bad".into();
         assert!(loaded.validate().is_err());
     }

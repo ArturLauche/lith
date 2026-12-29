@@ -1,0 +1,191 @@
+//! How Lith behaves around its window: login start, notifications and sounds.
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Behavior {
+    pub start_at_login: bool,
+    pub start_buffer: bool,
+    pub notify: bool,
+    pub sound: bool,
+}
+
+impl Default for Behavior {
+    fn default() -> Self {
+        Self {
+            start_at_login: false,
+            start_buffer: false,
+            notify: true,
+            sound: true,
+        }
+    }
+}
+
+impl Behavior {
+    /// Report a saved or failed replay to someone who cannot see the window.
+    pub async fn report_save(self, result: Result<String, String>) {
+        if self.sound {
+            let ok = result.is_ok();
+            std::thread::spawn(move || {
+                if let Err(error) = play(ok) {
+                    eprintln!("Lith: could not play the save sound: {error}");
+                }
+            });
+        }
+        if self.notify {
+            match result {
+                Ok(name) => notify("Replay saved", &name).await,
+                Err(error) => notify("Replay not saved", &error).await,
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub async fn notify(title: &str, body: &str) {
+    use ashpd::desktop::notification::{Notification, NotificationProxy};
+    let send = async {
+        NotificationProxy::new()
+            .await?
+            .add_notification("lith", Notification::new(title).body(body))
+            .await
+    };
+    match tokio::time::timeout(Duration::from_secs(5), send).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("Lith: could not show a notification: {error}"),
+        Err(_) => eprintln!("Lith: could not show a notification: timed out"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn notify(_title: &str, _body: &str) {}
+
+const NOTE: f32 = 0.09;
+
+/// Two short notes, rising for success and falling for failure.
+fn tone(time: f32, ok: bool) -> f32 {
+    let second = time >= NOTE;
+    let frequency = if second == ok { 880.0 } else { 587.0 };
+    let place = (time % NOTE) / NOTE;
+    // The envelope reaches zero at both ends of a note, so it does not click.
+    (time * frequency * std::f32::consts::TAU).sin() * (place * std::f32::consts::PI).sin() * 0.15
+}
+
+fn play(ok: bool) -> Result<(), String> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or("no default audio output")?;
+    let config = device
+        .supported_output_configs()
+        .map_err(|error| error.to_string())?
+        .filter(|range| range.sample_format() == cpal::SampleFormat::F32 && range.channels() == 2)
+        .find_map(|range| range.try_with_standard_sample_rate())
+        .ok_or("no stereo float output")?;
+    let rate = config.sample_rate() as f32;
+    let mut sample = 0.0;
+    let stream = device
+        .build_output_stream(
+            config.config(),
+            move |output: &mut [f32], _| {
+                for frame in output.chunks_mut(2) {
+                    let time = sample / rate;
+                    frame.fill(if time < 2.0 * NOTE {
+                        tone(time, ok)
+                    } else {
+                        0.0
+                    });
+                    sample += 1.0;
+                }
+            },
+            |_| {},
+            None,
+        )
+        .map_err(|error| error.to_string())?;
+    stream.play().map_err(|error| error.to_string())?;
+    std::thread::sleep(Duration::from_millis(600));
+    Ok(())
+}
+
+/// Add or remove Lith's entry in the desktop's login programs.
+// shortcut: writes the file directly, use the Background portal when Lith ships as a Flatpak.
+#[cfg(target_os = "linux")]
+pub fn set_start_at_login(enabled: bool) -> Result<(), String> {
+    let path = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .ok_or("no configuration directory")?
+        .join("autostart/org.lith.Client.desktop");
+    let result = if enabled {
+        let program = std::env::current_exe().map_err(|error| error.to_string())?;
+        // A replaced binary reads as "lith-client (deleted)" until Lith restarts.
+        if !program.exists() {
+            return Err("Lith was updated; restart it first".into());
+        }
+        std::fs::create_dir_all(path.parent().unwrap())
+            .and_then(|()| std::fs::write(&path, login_entry(&program)?))
+    } else {
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    };
+    result.map_err(|error| error.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_start_at_login(_enabled: bool) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn login_entry(program: &Path) -> std::io::Result<String> {
+    let program = program
+        .to_str()
+        .filter(|path| !path.contains(['\n', '\r']))
+        .ok_or_else(|| std::io::Error::other("Lith's path cannot be written to a login entry"))?;
+    let mut quoted = String::new();
+    for character in program.chars() {
+        match character {
+            // Quoted once for the Exec key and once for the string value.
+            '\\' => quoted.push_str(r"\\\\"),
+            '"' | '`' | '$' => {
+                quoted.push_str(r"\\");
+                quoted.push(character);
+            }
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(character),
+        }
+    }
+    Ok(format!(
+        "[Desktop Entry]\nType=Application\nName=Lith\nComment=Save instant replay clips\nExec=\"{quoted}\" --background\nIcon=video-display\nTerminal=false\n"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn login_entry_quotes_the_program_path() {
+        let entry = login_entry(Path::new(r#"/opt/my "$apps"/100%/lith"#)).unwrap();
+        assert!(
+            entry.contains(r#"Exec="/opt/my \\"\\$apps\\"/100%%/lith" --background"#),
+            "{entry}"
+        );
+        assert!(login_entry(Path::new("/opt/a\nExec=evil")).is_err());
+    }
+
+    #[test]
+    fn save_sound_is_quiet_and_does_not_click() {
+        for ok in [true, false] {
+            assert!((0..8640).all(|i| tone(i as f32 / 48_000.0, ok).abs() <= 0.15));
+            assert!(tone(0.0, ok).abs() < 0.001 && tone(2.0 * NOTE - 0.00002, ok).abs() < 0.001);
+        }
+    }
+}

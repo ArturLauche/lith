@@ -15,6 +15,7 @@ ashpd = { version = "0.11", features = ["tokio"] }
 futures-util = "0.3"
 pipewire = "0.10.1"
 libc = "0.2"
+ksni = "0.3.1"
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 cpal = "0.18.2"

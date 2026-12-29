@@ -2,12 +2,15 @@
 mod hotkey;
 #[cfg(windows)]
 use hotkey::shortcut_task;
+mod desktop;
 mod encoder;
 mod game_detection;
 mod platform;
 mod recorder;
 mod smart_export;
 mod studio;
+#[cfg(target_os = "linux")]
+mod tray;
 mod ui;
 
 #[cfg(unix)]
@@ -16,6 +19,7 @@ use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 #[cfg(unix)]
 use ashpd::desktop::{PersistMode, Session, SessionPortal};
+use desktop::Behavior;
 #[cfg(unix)]
 use futures_util::StreamExt;
 use recorder::session::Recording;
@@ -65,6 +69,17 @@ pub struct Status {
     pub storage_free: Option<u64>,
     /// Recent notices as Unix seconds and text, oldest first.
     pub log: VecDeque<(u64, String)>,
+    /// Whether a tray icon can bring the window back.
+    pub tray: bool,
+    /// Asks from the tray or a second launch, waiting for the interface.
+    pub requests: Vec<Request>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    Show,
+    Start,
+    Quit,
 }
 
 const LOG_LIMIT: usize = 100;
@@ -94,7 +109,10 @@ pub enum Command {
     Start(Settings),
     Stop,
     SetMicrophoneMute(bool),
-    SetAutoGameDetection(bool),
+    SetPreferences {
+        auto_game_detection: bool,
+        behavior: Behavior,
+    },
     /// Start or finish a continuous recording of the running buffer.
     SetRecording(bool),
     /// Ask which screen to capture on the next start.
@@ -105,13 +123,15 @@ pub enum Command {
 }
 
 fn main() -> iced::Result {
+    let background =
+        cfg!(target_os = "linux") && std::env::args().nth(1).as_deref() == Some("--background");
     #[cfg(unix)]
-    if std::env::args().nth(1).is_some() {
+    if !background && std::env::args().nth(1).is_some() {
         let result = match std::env::args().nth(1).as_deref() {
-            Some("save") => cli_save(),
+            Some("save") => ask_running(b"save\n"),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "usage: lith-client [save]",
+                "usage: lith-client [save | --background]",
             )),
         };
         match result {
@@ -128,6 +148,11 @@ fn main() -> iced::Result {
         eprintln!("Windows replay is controlled from the Lith window");
         std::process::exit(1);
     }
+    // One copy runs at a time; opening Lith again brings its window back.
+    #[cfg(unix)]
+    if ask_running(b"show\n").is_ok() {
+        return Ok(());
+    }
     let (sender, receiver) = mpsc::unbounded_channel();
     let status = Arc::new(Mutex::new(Status {
         state: "Stopped".into(),
@@ -142,11 +167,12 @@ fn main() -> iced::Result {
             receiver,
             backend_sender,
             backend_status.clone(),
+            background,
         )) {
             backend_status.lock().unwrap().warn(e.to_string());
         }
     });
-    let result = ui::run(sender.clone(), status);
+    let result = ui::run(sender.clone(), status, background);
     let _ = sender.send(Command::Shutdown);
     drop(sender);
     let _ = backend.join();
@@ -154,7 +180,7 @@ fn main() -> iced::Result {
 }
 
 #[cfg(unix)]
-fn cli_save() -> io::Result<String> {
+fn ask_running(request: &[u8; 5]) -> io::Result<String> {
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
         let path = recorder::socket_path()?;
@@ -165,10 +191,10 @@ fn cli_save() -> io::Result<String> {
             ));
         }
         let mut stream = tokio::net::UnixStream::connect(path).await?;
-        stream.write_all(b"save\n").await?;
+        stream.write_all(request).await?;
         let mut response = String::new();
         tokio::time::timeout(
-            std::time::Duration::from_secs(70),
+            std::time::Duration::from_secs(if request == b"save\n" { 70 } else { 3 }),
             stream.read_to_string(&mut response),
         )
         .await
@@ -185,6 +211,7 @@ fn cli_save() -> io::Result<String> {
 async fn socket_server(
     sender: mpsc::UnboundedSender<Command>,
     mut stop: oneshot::Receiver<()>,
+    status: Arc<Mutex<Status>>,
 ) -> io::Result<()> {
     let path = recorder::socket_path()?;
     let lock = OpenOptions::new()
@@ -232,6 +259,7 @@ async fn socket_server(
             connection = listener.accept(), if clients.len() < 8 => connection?,
         };
         let sender = sender.clone();
+        let status = status.clone();
         clients.spawn(async move {
             let mut request = [0; 5];
             let response = match tokio::time::timeout(
@@ -251,6 +279,10 @@ async fn socket_server(
                             Err(_) => "ERR export cancelled\n".into(),
                         }
                     }
+                }
+                Ok(Ok(_)) if &request == b"show\n" => {
+                    status.lock().unwrap().requests.push(Request::Show);
+                    "OK shown\n".into()
                 }
                 _ => "ERR unknown command\n".into(),
             };
@@ -477,10 +509,58 @@ fn shortcut_status() -> &'static str {
     }
 }
 
+/// Say once where Lith went when its window first closes.
+async fn explain_hiding() {
+    #[cfg(unix)]
+    if let Some(marker) = screen_token_path().map(|path| path.with_file_name("tray-explained")) {
+        let _ = marker.parent().map(std::fs::create_dir_all);
+        if OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(marker)
+            .is_ok()
+        {
+            desktop::notify(
+                "Lith is still running",
+                "Click its tray icon to open it, or right-click to quit.",
+            )
+            .await;
+        }
+    }
+}
+
+/// Show the tray icon, waiting for a desktop that is still starting.
+#[cfg(target_os = "linux")]
+async fn start_tray(
+    sender: mpsc::UnboundedSender<Command>,
+    status: Arc<Mutex<Status>>,
+    background: bool,
+) -> Option<ksni::Handle<tray::Tray>> {
+    use ksni::TrayMethods;
+    for _ in 0..15 {
+        let tray = tray::Tray {
+            view: tray::View::from(&*status.lock().unwrap()),
+            status: status.clone(),
+            sender: sender.clone(),
+        };
+        if let Ok(handle) = tray.spawn().await {
+            status.lock().unwrap().tray = true;
+            return Some(handle);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    if background {
+        // Without a tray icon the window is the only way to reach Lith.
+        status.lock().unwrap().requests.push(Request::Show);
+    }
+    None
+}
+
 async fn run_backend(
     mut receiver: mpsc::UnboundedReceiver<Command>,
     sender: mpsc::UnboundedSender<Command>,
     status: Arc<Mutex<Status>>,
+    background: bool,
 ) -> io::Result<()> {
     #[cfg(unix)]
     let (socket_stop, socket_task) = {
@@ -488,7 +568,8 @@ async fn run_backend(
         let socket_status = status.clone();
         let (socket_stop, socket_cancel) = oneshot::channel();
         let socket_task = tokio::spawn(async move {
-            if let Err(e) = socket_server(socket_sender, socket_cancel).await {
+            if let Err(e) = socket_server(socket_sender, socket_cancel, socket_status.clone()).await
+            {
                 socket_status
                     .lock()
                     .unwrap()
@@ -501,6 +582,7 @@ async fn run_backend(
     let mut recording: Option<Recording> = None;
     let mut finishing: Option<tokio::task::JoinHandle<()>> = None;
     let mut auto_game_detection = false;
+    let mut behavior = Behavior::default();
     let mut failed = false;
     #[cfg(unix)]
     let mut screencast_session = None;
@@ -537,6 +619,18 @@ async fn run_backend(
             }
         });
     }
+    #[cfg(target_os = "linux")]
+    let mut tray_task = Some(tokio::spawn(start_tray(
+        sender.clone(),
+        status.clone(),
+        background,
+    )));
+    #[cfg(not(target_os = "linux"))]
+    let _ = background;
+    #[cfg(target_os = "linux")]
+    let mut tray: Option<ksni::Handle<tray::Tray>> = None;
+    #[cfg(target_os = "linux")]
+    let mut tray_view = tray::View::default();
     loop {
         tokio::select! {
                     command = receiver.recv() => match command {
@@ -628,8 +722,9 @@ async fn run_backend(
                                 finishing = Some(finish_recording(recording, None, finishing.take(), status.clone()));
                             }
                         }
-                        Some(Command::SetAutoGameDetection(enabled)) => {
-                            auto_game_detection = enabled;
+                        Some(Command::SetPreferences { auto_game_detection: detect, behavior: chosen }) => {
+                            auto_game_detection = detect;
+                            behavior = chosen;
                         }
                         #[cfg(unix)]
                         Some(Command::ForgetScreen) => {
@@ -688,10 +783,14 @@ async fn run_backend(
                                             status.warn(notice);
                                         }
                                     }
-                                    if let Some(reply) = reply { let _ = reply.send(result.map(|(path, _)| path)); }
+                                    let result = result.map(|(path, _)| path);
+                                    let report = result.clone().map(|path| path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                                    if let Some(reply) = reply { let _ = reply.send(result); }
+                                    behavior.report_save(report).await;
                                 }));
                             } else {
                                 status.lock().unwrap().note("Buffer is stopped");
+                                tokio::spawn(behavior.report_save(Err("The replay buffer is stopped.".into())));
                                 if let Some(reply) = reply { let _ = reply.send(Err("buffer is stopped".into())); }
                             }
                         }
@@ -767,6 +866,10 @@ async fn run_backend(
                                 let _ = tokio::task::spawn_blocking(move || rec.lock().unwrap().halt()).await;
                             }
                             failed = true;
+                            if behavior.notify {
+                                let message = error.clone();
+                                tokio::spawn(async move { desktop::notify("Recording stopped", &message).await });
+                            }
                             let mut state = status.lock().unwrap();
                             state.microphone_mute = MicrophoneMuteStatus::Unavailable;
                             state.warn(error);
@@ -789,6 +892,17 @@ async fn run_backend(
                             }
                             if !failed && rec.is_active() {
                                 state.state = "Recording".into();
+                            }
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            if let Some(task) = tray_task.take_if(|task| task.is_finished()) {
+                                tray = task.await.ok().flatten();
+                            }
+                            let view = tray::View::from(&*status.lock().unwrap());
+                            if let Some(tray) = &tray && view != tray_view {
+                                tray_view = view.clone();
+                                tray.update(|tray| tray.view = view).await;
                             }
                         }
                     }

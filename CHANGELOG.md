@@ -7,6 +7,9 @@
 - New interface with a sidebar, clip grid, favorites, game pages and diagnostics.
 - Continuous recording beside the replay buffer, recovered on the next start after a crash.
 - Diagnostics for capture size, encoder, frame counts, buffer use, free storage and recent notices.
+- Tray icon on Linux: closing the window keeps the buffer running, and opening Lith again brings the window back.
+- A sound and a notification when a replay is saved or cannot be saved.
+- Options to open Lith at login and start the buffer when it opens.
 - RGBx and RGBA screen capture, and a remembered screen choice on Linux.
 
 ### Changed
@@ -26,4 +29,5 @@
 - HD clips showed shifted colours.
 - 60 FPS capture of a 60 Hz display repeated frames.
 - Mixing halved the volume of each source.
+- On Windows, a file still held by a crashed encoder ended the recording instead of being cleaned up later.
 - Studio previews stopped when background audio ended early.

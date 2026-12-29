@@ -29,6 +29,7 @@ Everything stays on your computer. Lith records the screen through your desktop'
 - **Clip library:** search, sort, rename, favorite and group clips by game.
 - **Smart Export:** make a copy that fits under a file size limit, such as 10 MB.
 - **Studio:** trim, split and join clips, and add text, images or music.
+- **Out of the way:** on Linux, Lith runs from the tray with its window closed, can open at login, and tells you when a replay is saved.
 - **Crash recovery:** if the encoder fails, Lith restarts it and keeps the finished footage.
 
 ## Quick start on Linux
@@ -61,7 +62,7 @@ Then save your first clip:
 3. Wait for the replay meter to fill a little, then press **F9** or choose **Save replay**. Your desktop may ask you to confirm the shortcut or give it a different key.
 4. Find the video under **Clips**, or in `~/Videos/Lith`.
 
-Keep the Lith window open while you play. Closing it stops the buffer.
+You can close the window while you play. Lith keeps running in the tray; right-click its icon and choose **Quit Lith** to stop it. On desktops without a tray, such as standard GNOME, closing the window quits Lith and stops the buffer.
 
 ### If the shortcut does not work
 
@@ -84,6 +85,7 @@ The Windows version compiles, but nobody has tested its screen and sound capture
 
 3. Extract `target/lith-windows-x64.zip` and run `lith-client.exe`.
 4. For the first test, choose the **Software** encoder under **Recording**. Lith records the primary display.
+5. Keep the window open. The tray icon is not available on Windows yet, so closing the window quits Lith.
 
 <details>
 <summary>Windows details</summary>
@@ -111,6 +113,8 @@ The defaults are 30 seconds at 30 FPS. Changes under **Recording** apply the nex
 
 The microphone is off until you enable it.
 
+Under **Settings → Background**, Lith can open at login, start the buffer when it opens, and play a sound or show a notification for each saved replay. The sound also ends up in recordings of desktop audio.
+
 **Keyboard shortcuts inside Lith:** Ctrl+1 to Ctrl+6 switch pages, Ctrl+R starts or stops the buffer on Overview, Ctrl+S saves a clip or applies settings, and Ctrl+F searches clips.
 
 ## Troubleshooting
@@ -133,8 +137,9 @@ Open **Diagnostics** first. It shows the encoder in use, dropped frames and rece
 | Automated tests on Linux | Pass |
 | 1080p at 60 FPS for 60 seconds, generated video | Passes with VAAPI on an RX 9060 XT and with software encoding on a Ryzen 5 5600 |
 | Sound in time with video | Within 0.1 s in a test audio setup |
+| Tray icon, closing and reopening the window | Tested on KDE Plasma (Wayland) |
 | Real screen, game and microphone capture | Not tested yet |
-| KDE, GNOME, Sway, Hyprland | Not tested individually yet |
+| GNOME, Sway, Hyprland | Not tested yet |
 | NVENC | Implemented, not tested on a real card |
 | Effect on game FPS | Not measured yet |
 | Windows | Compiles, capture not tested |

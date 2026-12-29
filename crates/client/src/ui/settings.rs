@@ -1,4 +1,5 @@
 use super::{App, Field, Message, style};
+use crate::desktop::Behavior;
 use crate::recorder::{AudioTrackMode, BUFFER_BYTES};
 use iced::widget::{column, row, text};
 use iced::{Alignment, Element, Length};
@@ -463,6 +464,58 @@ impl App {
                 wide,
             ));
         }
+        let behavior = form.behavior;
+        let mut feedback = column![
+            style::check(behavior.sound, "Play a short sound")
+                .on_toggle(move |sound| Message::Behavior(Behavior { sound, ..behavior })),
+        ]
+        .spacing(10);
+        let mut startup = column![].spacing(10);
+        if cfg!(target_os = "linux") {
+            feedback = feedback.push(
+                style::check(behavior.notify, "Show a notification")
+                    .on_toggle(move |notify| Message::Behavior(Behavior { notify, ..behavior })),
+            );
+            startup = startup.push(
+                style::check(behavior.start_at_login, "Open Lith at login").on_toggle(
+                    move |start_at_login| {
+                        Message::Behavior(Behavior {
+                            start_at_login,
+                            ..behavior
+                        })
+                    },
+                ),
+            );
+        }
+        startup = startup.push(
+            style::check(behavior.start_buffer, "Start the buffer when Lith opens").on_toggle(
+                move |start_buffer| {
+                    Message::Behavior(Behavior {
+                        start_buffer,
+                        ..behavior
+                    })
+                },
+            ),
+        );
+        let background = column![
+            style::section("Background"),
+            style::setting(
+                "Startup",
+                if cfg!(target_os = "linux") {
+                    "At login, Lith opens in the tray without its window."
+                } else {
+                    ""
+                },
+                startup,
+                wide,
+            ),
+            style::setting(
+                "When a replay is saved",
+                "The sound is also heard in recordings of desktop audio.",
+                feedback,
+                wide,
+            ),
+        ];
         let appearance = column![
             style::section("Appearance"),
             style::setting(
@@ -491,11 +544,12 @@ impl App {
         column![
             style::header(
                 "Settings",
-                "Storage, shortcuts and appearance.",
+                "Storage, shortcuts, background and appearance.",
                 self.save_button(),
             ),
             storage,
             shortcuts,
+            background,
             appearance,
         ]
         .spacing(28)
