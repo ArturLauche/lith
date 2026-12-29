@@ -31,6 +31,9 @@
 
 ### Fixed
 
+- Studio edits open again after the clip folder was moved, and other videos that moved along are found.
+- A missing video no longer keeps a whole Studio project from opening. You can say where the video is now.
+- Damaged settings and Studio edits are kept as `.damaged` files instead of being lost, and valid settings still apply.
 - Software-encoded recordings had a gap of two frames, two seconds after they started.
 - Games running through Proton were not detected.
 - Recording lost nearly all audio with FFmpeg 9, and microphones failed to open.

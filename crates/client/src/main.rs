@@ -32,7 +32,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 #[cfg(unix)]
 use tokio::sync::oneshot;
-use ui::preferences::Preferences;
 
 fn main() -> iced::Result {
     let background =
@@ -71,13 +70,13 @@ fn main() -> iced::Result {
         state: "Stopped".into(),
         ..Status::default()
     }));
-    let preferences = ui::preferences::load().unwrap_or_else(|error| {
+    let (preferences, problem) = ui::preferences::load();
+    if let Some(problem) = problem {
         let mut status = board.lock();
-        status.warn(format!("Could not load your settings: {error}"));
-        // Defaults are in use, so do not stay hidden.
+        status.warn(problem);
+        // Settings may have changed, so do not stay hidden.
         status.requests.push(Request::Reveal);
-        Preferences::default()
-    });
+    }
     let backend = {
         let (sender, board, preferences) = (sender.clone(), board.clone(), preferences.clone());
         std::thread::spawn(move || {

@@ -404,6 +404,10 @@ enum Message {
     FilesAt(bool, Vec<PathBuf>, Point, studio::Places),
     /// Put another video at a time.
     StudioVideo(u64, Result<Extra, String>),
+    /// Say where a missing video is now.
+    StudioFind(PathBuf),
+    StudioFound(PathBuf, Result<Option<PathBuf>, String>),
+    StudioReplace(PathBuf, Result<Extra, String>),
     StudioExtra(PathBuf, Result<studio::Footage, String>),
     /// A start or end that is being typed.
     StudioType(bool, String),
@@ -2087,6 +2091,43 @@ mod tests {
         let _ = app.update(Message::StudioTyped);
         assert!(app.notice.contains("nonsense"));
         assert_eq!(app.studio.project, Some(project));
+    }
+
+    #[test]
+    fn a_missing_video_can_be_pointed_to() {
+        let mut app = app();
+        let extra = |path: &str| Extra {
+            path: path.into(),
+            duration_ns: 5 * S,
+            sound: None,
+        };
+        let clip = |position_ns, extra| TimelineClip {
+            position_ns,
+            source_in_ns: 0,
+            source_out_ns: 5 * S,
+            extra,
+        };
+        app.tab = Tab::Studio;
+        app.studio.project = Some(Project {
+            version: 1,
+            media: "clip.mp4".into(),
+            duration_ns: 5 * S,
+            clips: vec![clip(0, None), clip(5 * S, Some(extra("/nowhere/old.mp4")))],
+            magnet: true,
+            snap: true,
+            master_volume: 100,
+            audio_tracks: Vec::new(),
+            creative: Default::default(),
+        });
+        let old = PathBuf::from("/nowhere/old.mp4");
+        let _ = app.update(Message::StudioExtra(old.clone(), Err("gone".into())));
+        assert!(app.notice.contains("old.mp4 is missing"));
+        let _ = app.update(Message::StudioReplace(old, Ok(extra("/somewhere/new.mp4"))));
+        let project = app.studio.project.as_ref().unwrap();
+        assert_eq!(project.extras(), [&extra("/somewhere/new.mp4")]);
+        let _ = app.update(Message::StudioUndo);
+        let project = app.studio.project.as_ref().unwrap();
+        assert_eq!(project.extras(), [&extra("/nowhere/old.mp4")]);
     }
 
     #[test]
