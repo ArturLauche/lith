@@ -67,7 +67,6 @@ fn main() -> iced::Result {
         std::process::exit(1);
     }
     // One copy runs at a time; opening Lith again brings its window back.
-    #[cfg(unix)]
     let Some(lock) = claim_instance() else {
         return Ok(());
     };
@@ -95,7 +94,6 @@ fn main() -> iced::Result {
                 background,
             ));
             // Held until every recording is finished, so a new copy cannot start before that.
-            #[cfg(unix)]
             drop(lock);
         })
     };
@@ -148,6 +146,43 @@ fn lose_window(board: &Board) {
             "Lith's window crashed",
             "Instant replay still runs and your shortcuts work. Turn replay off to close Lith, then open it again.",
         ));
+    }
+}
+
+#[cfg(windows)]
+fn claim_instance() -> Option<Option<std::fs::File>> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MessageBoxW};
+    let open = || {
+        let folder = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Lith");
+        std::fs::create_dir_all(&folder).ok()?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(folder.join("instance.lock"))
+            .ok()
+    };
+    let Some(lock) = open() else {
+        return Some(None);
+    };
+    match lock.try_lock() {
+        Ok(()) => Some(Some(lock)),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let message: Vec<u16> = "Lith is already open or still finishing a recording.\0"
+                .encode_utf16()
+                .collect();
+            let title: Vec<u16> = "Lith\0".encode_utf16().collect();
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    message.as_ptr(),
+                    title.as_ptr(),
+                    MB_ICONINFORMATION,
+                );
+            }
+            None
+        }
+        Err(_) => Some(None),
     }
 }
 
