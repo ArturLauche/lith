@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.1 (not released yet)
 
 ### Added
 
@@ -10,16 +10,18 @@
 - Continuous recording beside the replay buffer, recovered on the next start after a crash.
 - Diagnostics for capture size, encoder, frame counts, buffer use, free storage and recent notices.
 - Tray icon on Linux: closing the window keeps the buffer running, and opening Lith again brings the window back.
-- A sound and a notification when a replay is saved or cannot be saved.
+- A sound when a replay is saved or cannot be saved, and on Linux a notification too.
 - Options to open Lith at login and start the buffer when it opens.
 - RGBx and RGBA screen capture, and a remembered screen choice on Linux.
-
 - Alt+F9 turns instant replay on or off from anywhere, and `lith-client toggle` does the same. Both shortcuts work as long as Lith runs, and Settings shows what the desktop really assigned.
 - After replay is turned off, its footage can still be saved for a minute. Turning it on again within that time continues the same footage. The time can be changed.
 - Every button and switch can be reached with Tab and used with Enter or Space.
-
 - The Windows package brings FFmpeg along, so nothing has to be installed.
 - Diagnostics counts gaps in sound, lost blocks and interruptions by the sound device, and shows how long the last save took. `lith-client --check` says which FFmpeg is used and whether it works.
+- A failure sound when recording cannot start or stops by itself, if alert sounds are on.
+- On Windows, Lith's own crashes are written to `crash.log`, and `ffmpeg.log` keeps its messages across encoder restarts.
+- Studio accepts GIF pictures.
+- Download archives for Linux, with an install and uninstall script, and for Windows, each with a SHA-256 file.
 
 ### Changed
 
@@ -31,6 +33,8 @@
 - VAAPI converts colour on the GPU. FFmpeg's CPU use at 1080p60 fell from 73% to 20% of one Ryzen 5 5600 core.
 - An encoder crash, long stall or resolution change starts a new encoder and recording continues.
 - Audio sources reconnect after a device or audio server restart.
+- On Windows, the settings say that only NVIDIA cards can encode; other cards use the processor.
+- Studio parts have a minimum length. Projects with no parts or overlapping parts are treated as damaged.
 - The replay buffer moves to disk when runtime memory is too small for it.
 
 ### Fixed
@@ -55,3 +59,12 @@
 - One damaged piece no longer blocks recovering the rest of a recording, and recordings that cannot be recovered are reported.
 - Opening Lith twice at once could start two copies or crash.
 - Studio previews stopped when background audio ended early.
+- Sound missing after a device interruption could be closed up instead of staying silent.
+- Restarting the encoder could reuse a file number that the replay buffer still listed.
+- A replay buffer index that could not be read for a moment stopped a continuous recording from collecting footage.
+- Trimming the last part in Studio with Magnet off could crash.
+- A video or music file that was still loading could change the next Studio project you opened.
+- Renaming a clip could leave its Studio edits under the old name.
+- An older autosave could overwrite newer Studio edits, and a failed one counted as saved.
+- Pictures with `%` in their name did not open in Studio.
+- On Windows, two copies of Lith could run at once. A second one now shows a message.
