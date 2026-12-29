@@ -68,10 +68,27 @@ You can close the window while you play. Lith keeps running in the tray; right-c
 
 Some desktops do not let applications register global shortcuts. Add shortcuts in your desktop's keyboard settings that run `lith-client save` and `lith-client toggle`. For example:
 
-- **Sway:** `bindsym F9 exec lith-client save`
-- **Hyprland:** `bind = , F9, exec, lith-client save`
+- **Sway:**
+  ```text
+  bindsym F9 exec lith-client save
+  bindsym Alt+F9 exec lith-client toggle
+  ```
+- **Hyprland:**
+  ```text
+  bind = , F9, exec, lith-client save
+  bind = ALT, F9, exec, lith-client toggle
+  ```
 
 **Alt+F9** turns instant replay on or off, also inside a game. If that was a slip, you have a minute: **F9** still saves the footage, and Alt+F9 again continues it.
+
+### Command line
+
+On Linux, `lith-client` also accepts:
+
+- `lith-client save` — save the current replay buffer and print the clip path
+- `lith-client toggle` — turn instant replay on or off
+- `lith-client --background` — start hidden in the tray (used by login autostart)
+- `lith-client --check` — verify `ffmpeg`, `ffprobe`, and available H.264 encoders
 
 ## Windows preview
 
@@ -109,10 +126,10 @@ The defaults are 30 seconds at 30 FPS. Changes under **Recording** apply the nex
 
 | Setting | What it means | Good starting point |
 | --- | --- | --- |
-| Replay length | How far back a saved clip goes | 30–60 seconds |
-| Frame rate | How smooth the video looks | 60 for games, 30 for slower PCs |
-| Quality | Video detail per second. Higher makes larger files | **Balanced**, or **High** for fast games |
-| Resolution | Size of the video | **Same as the screen** (under Advanced) |
+| Replay length | How far back a saved clip goes (2–600 s) | 30–60 seconds |
+| Frame rate | How smooth the video looks (1–120 FPS) | 60 for games, 30 for slower PCs |
+| Quality | Video detail per second (500–100,000 kbps in Advanced) | **Balanced** (6 Mbps), or **High** (12 Mbps) for fast games |
+| Resolution | Size of the video (under Advanced, even sizes up to 7680×4320) | **Same as the screen** |
 | Record with | The hardware that compresses the video (under Advanced) | **Automatic** |
 | Sound tracks | Whether sounds are combined or kept apart for editing | **Mixed** |
 
@@ -120,7 +137,23 @@ The microphone is off until you enable it.
 
 Under **Settings → Startup and alerts**, Lith can open at login, turn on instant replay when it opens, and play a sound or show a notification for each saved replay. The sound also ends up in recordings of desktop audio.
 
-**Keyboard shortcuts inside Lith:** Ctrl+1 to Ctrl+6 switch pages, Ctrl+R turns instant replay on or off on Overview, Ctrl+S saves a replay or your settings, and Ctrl+F searches clips. In Clips, Ctrl+click selects several. In Studio, Space plays, S splits, I and O set the start and end, and Ctrl+Z undoes.
+### Keyboard shortcuts inside Lith
+
+| Where | Shortcut | Action |
+| --- | --- | --- |
+| Anywhere | `Ctrl+1`–`Ctrl+6` | Switch pages (Overview, Clips, Games, Recording, Settings, Diagnostics) |
+| Anywhere | `Ctrl+S` | Save changes on Recording/Settings, or save a replay when ready |
+| Overview | `Ctrl+R` | Turn instant replay on or off |
+| Clips | `Ctrl+F` | Focus the search box |
+| Clips | `Ctrl+A` / `Ctrl+click` | Select all matching clips / toggle individual clips |
+| Clips | Arrow keys / `Enter` / `Delete` / `Esc` | Move selection, open, move to trash (with confirmation), or cancel |
+| Studio | `Space` | Play or pause |
+| Studio | `S` / `I` / `O` | Split, set start, or set end at the playhead |
+| Studio | `M` / `N` | Toggle magnet (ripple edits) / snapping |
+| Studio | `Left` / `Right` (`+ Shift`) | Step playhead by 0.1 s (1 s with `Shift`) |
+| Studio | `Alt` + drag | Temporarily pause snapping |
+| Studio | `Delete` / `Backspace` | Remove selected part, overlay, or music |
+| Studio | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
 
 Deleted clips go to your desktop's trash, where you can restore them.
 
@@ -131,6 +164,7 @@ Open **Diagnostics** first. It shows the encoder in use, dropped frames and rece
 | Problem | What to try |
 | --- | --- |
 | The wrong screen is recorded | Use **Recording → Choose another screen**, then turn on instant replay again. |
+| FFmpeg or encoder errors | Run `lith-client --check` to see which `ffmpeg`/`ffprobe` binaries and H.264 encoders Lith detects. |
 | No desktop audio | Run `pactl info`. Lith needs `pipewire-pulse` or PulseAudio, and an FFmpeg with the `pulse` input. |
 | The encoder keeps failing | Choose **Processor** under **Recording → Advanced**. If that works, check the graphics driver with `vainfo` or `nvidia-smi`. |
 | Dropped frames keep rising | Use VAAPI or NVENC, then lower the frame rate or resolution. |
@@ -200,6 +234,8 @@ Smart Export writes an H.264 copy beside the original and keeps every audio trac
 
 ## Development
 
+Running the full test suite requires `ffmpeg` (with `libx264`) and `ffprobe` on `PATH`, plus the Linux build packages listed above.
+
 ```sh
 cargo fmt --all -- --check
 cargo check --workspace
@@ -207,7 +243,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-`crates/client` is the application and `crates/shared` holds the screen capture code. `crates/server` is an unused scaffold. The interface uses the [Rubik](https://github.com/googlefonts/rubik) font under the SIL Open Font License, included in `crates/client/assets/fonts`.
+Workspace layout:
+
+- `crates/client` — desktop interface, recorder, Studio editor, Smart Export, tray, and global shortcuts
+- `crates/shared` — frame pacing, frame gate, and Windows capture helpers
+- `crates/server` — unused scaffold
+
+The interface uses the [Rubik](https://github.com/googlefonts/rubik) font under the SIL Open Font License, included in `crates/client/assets/fonts`.
 
 Tests marked `ignored` need a private PipeWire setup (`LITH_ISOLATED_PIPEWIRE=1`) or run for a minute, for example:
 
