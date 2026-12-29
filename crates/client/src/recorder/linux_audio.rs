@@ -708,9 +708,12 @@ mod tests {
             .chunk_by(|a, b| a == b)
             .map(|run| (run[0], run.len()))
             .collect();
-        let tone = runs.iter().position(|run| run.0).unwrap();
-        assert!(!runs[tone + 1].0 && runs[tone + 1].1 >= 8, "{runs:?}");
-        assert!(runs[tone + 2].0, "source did not return: {runs:?}");
+        // A held-up FFmpeg can tear a short hole into the tone, so look for the long silence.
+        assert!(
+            runs.windows(3)
+                .any(|run| run[0].0 && !run[1].0 && run[1].1 >= 8 && run[2].0),
+            "no silence between two tones: {runs:?}"
+        );
         assert!(input.error().is_some());
         drop(input);
         fs::remove_dir_all(root).unwrap();

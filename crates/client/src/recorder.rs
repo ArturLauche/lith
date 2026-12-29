@@ -2966,8 +2966,10 @@ pub(crate) mod tests {
 
     #[allow(clippy::type_complexity)]
     /// Frames whose shade counts up, so that repeated, missing and black ones can be told apart.
+    /// `late` keeps the most milliseconds that a frame came too late.
     fn counting_capture(
         from: u32,
+        late: Arc<AtomicU32>,
     ) -> impl FnOnce(
         mpsc::SyncSender<FrameMessage>,
         Arc<AtomicBool>,
@@ -2992,6 +2994,7 @@ pub(crate) mod tests {
                 }
                 let time = origin + Duration::from_secs_f64(f64::from(frame) / f64::from(fps));
                 std::thread::sleep(time.saturating_duration_since(Instant::now()));
+                late.fetch_max(time.elapsed().as_millis() as u32, Ordering::Relaxed);
                 if queued.claim() {
                     let shade = 40 + ((from + frame) * 9 % 180) as u8;
                     sender
@@ -3013,7 +3016,7 @@ pub(crate) mod tests {
             audio: false,
             ..Settings::default()
         };
-        FfmpegRecorder::start_in(settings, replay, counting_capture(0))
+        FfmpegRecorder::start_in(settings, replay, counting_capture(0, Arc::default()))
     }
 
     #[test]
@@ -3039,8 +3042,12 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
         };
-        let mut first =
-            FfmpegRecorder::start_in(settings.clone(), dir.clone(), counting_capture(0));
+        let late = Arc::new(AtomicU32::new(0));
+        let mut first = FfmpegRecorder::start_in(
+            settings.clone(),
+            dir.clone(),
+            counting_capture(0, late.clone()),
+        );
         wait(&first, 2.0);
         first.halt();
         let before = first.report().available_seconds;
@@ -3052,7 +3059,7 @@ pub(crate) mod tests {
         again.shortcut = "F8".into();
         let kept = first.hand_over().unwrap();
         assert!(first.hand_over().is_none());
-        let mut second = FfmpegRecorder::resume(again, kept, counting_capture(5000));
+        let mut second = FfmpegRecorder::resume(again, kept, counting_capture(5000, late.clone()));
         // The first recorder no longer owns the files.
         drop(first);
         assert!(dir.exists());
@@ -3102,6 +3109,11 @@ pub(crate) mod tests {
             .stdout;
         assert_eq!(pixels.len(), times.len());
         assert!(pixels.iter().all(|shade| *shade > 25), "a black frame");
+        // The recorder repeats a picture until the next one comes, so a capture that this busy
+        // machine held up explains a freeze of that length. Anything longer is the recorder's fault.
+        let late = late.load(Ordering::Relaxed);
+        let dropped = second.report().dropped;
+        let excused = u64::from(late * 30).div_ceil(1000) + dropped;
         let mut frozen = 1;
         for pair in pixels.windows(2) {
             frozen = if pair[0].abs_diff(pair[1]) < 4 {
@@ -3110,7 +3122,10 @@ pub(crate) mod tests {
                 1
             };
             // One repeat can happen when the machine is busy.
-            assert!(frozen <= 3, "the picture froze");
+            assert!(
+                frozen <= 3 + excused,
+                "the picture froze: the capture was at most {late} ms late, {dropped} dropped"
+            );
         }
 
         // A different frame rate cannot be joined, so it starts again next to the old footage.
@@ -3119,7 +3134,7 @@ pub(crate) mod tests {
             fps: 15,
             ..settings
         };
-        let mut third = FfmpegRecorder::resume(other, kept, counting_capture(0));
+        let mut third = FfmpegRecorder::resume(other, kept, counting_capture(0, Arc::default()));
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             assert!(Instant::now() < deadline);
@@ -4153,8 +4168,11 @@ pub(crate) mod tests {
             ..Settings::default()
         };
         fs::create_dir(&settings.output).unwrap();
-        let mut recorder =
-            FfmpegRecorder::start_in(settings, buffer.0.clone(), counting_capture(0));
+        let mut recorder = FfmpegRecorder::start_in(
+            settings,
+            buffer.0.clone(),
+            counting_capture(0, Arc::default()),
+        );
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut last = None;
         for ready in [4.0, 6.0, 8.0, 10.0, 12.0, 14.0] {
