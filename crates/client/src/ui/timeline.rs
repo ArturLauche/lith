@@ -1,15 +1,22 @@
 //! Studio's timeline: film, sound, titles and music over one ruler, edited by dragging.
 
+use super::motion::{Glide, SMOOTH};
 use super::{Message, style};
-use crate::studio::Project;
 use crate::studio::creative::Overlay;
+use crate::studio::edit::{self, Draft, Edge, Grip, Rules, span};
+use crate::studio::{Project, TimelineClip};
+use iced::advanced::text::Paragraph as _;
 use iced::alignment::Vertical;
+use iced::keyboard::{self, key::Named};
 use iced::mouse;
 use iced::widget::canvas::{self, Event, Frame, Geometry, Image, Path, Stroke, Text};
 use iced::widget::image::Handle;
 use iced::widget::text::Alignment;
 use iced::widget::{column, stack};
-use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, Vector, window};
+use std::time::Instant;
+
+pub use crate::studio::edit::{LAST_FRAME, Selected};
 
 pub const RULER: f32 = 30.0;
 pub const FILM: f32 = 66.0;
@@ -19,19 +26,13 @@ pub const LANE_GAP: f32 = 8.0;
 /// Space before zero, so that the first handle and the playhead can be grabbed.
 const EDGE: f32 = 16.0;
 const HANDLE: f32 = 13.0;
-/// The shortest part or title that dragging can leave.
-const SHORTEST: u64 = 100_000_000;
-/// The last frame lies just before the end.
-pub const LAST_FRAME: u64 = 34_000_000;
-
-/// What the inspector shows and the keys act on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Selected {
-    Part(usize),
-    Sound(u32),
-    Overlay(usize),
-    Music,
-}
+/// How far the pointer travels before a press becomes a drag.
+const DRAG: f32 = 5.0;
+/// How close to something an edge snaps to it.
+const REACH: f32 = 8.0;
+/// Near the sides of the timeline a drag scrolls it, at most this many pixels per second.
+const MARGIN: f32 = 32.0;
+const SCROLL: f32 = 1100.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneKind {
@@ -81,39 +82,140 @@ pub fn height(project: &Project) -> f32 {
 
 #[derive(Clone, Copy)]
 pub struct Timeline<'a> {
+    /// The project as it was before anything was dragged.
     pub project: &'a Project,
+    /// What it becomes if the pointer lets go now.
+    pub draft: Option<&'a Draft>,
+    /// Counts drags that were kept, with the order that the last one gave the parts.
+    pub landed: &'a (u64, Vec<usize>),
     /// Pictures spread evenly over the source clip.
     pub film: &'a [Handle],
     /// Loudness of each sound track over the source, 0 to 1.
     pub waves: &'a [(u32, Vec<f32>)],
     pub selected: Selected,
+    /// More things that move and go together with the selected one.
+    pub also: &'a [Selected],
     pub playhead: u64,
+    pub music_ns: u64,
     pub editable: bool,
+    pub modifiers: keyboard::Modifiers,
+    /// How far the timeline is scrolled, and how much of it can be seen.
+    pub view: (f32, f32),
+}
+
+/// Times to pixels and back.
+#[derive(Clone, Copy)]
+struct Scale {
+    span: f64,
+    width: f32,
+}
+
+impl Scale {
+    fn factor(self) -> f64 {
+        f64::from(self.width - 2.0 * EDGE) / self.span.max(1.0)
+    }
+
+    fn x(self, time: f64) -> f32 {
+        EDGE + (time * self.factor()) as f32
+    }
+
+    /// May lie before zero, because a part can be extended beyond the left edge.
+    fn time(self, x: f32) -> i64 {
+        (f64::from(x - EDGE) / self.factor()) as i64
+    }
+}
+
+/// Where parts are on their way to their places. Both layers of the timeline follow the same
+/// clock, so they always agree.
+#[derive(Default)]
+pub struct Motion {
+    /// The start of each part in seconds, in the order of the project before the drag.
+    starts: Vec<Glide>,
+    span: Option<Glide>,
+    landed: u64,
+}
+
+impl Motion {
+    /// Move everything until `now`. Returns whether it needs another frame.
+    fn follow(&mut self, line: &Timeline<'_>, now: Instant) -> bool {
+        let seconds = |ns: i64| ns as f32 / 1e9;
+        let (landed, order) = line.landed;
+        if std::mem::replace(&mut self.landed, *landed) != *landed {
+            // The project now has the order of the draft, so keep each part's own movement.
+            self.starts = order
+                .iter()
+                .filter_map(|before| self.starts.get(*before).copied())
+                .collect();
+        }
+        let clips = &line.shown().clips;
+        let still = self.starts.len() != clips.len();
+        self.starts.resize(clips.len(), Glide::default());
+        let mut moving = false;
+        for (index, clip) in clips.iter().enumerate() {
+            let mut target = clip.position_ns as i64;
+            let (mut before, mut held) = (index, false);
+            if let Some(draft) = line.draft {
+                before = draft.order[index];
+                target += draft.shift;
+                held = draft.frame.is_some();
+                if draft.carried.contains(&index) {
+                    held = true;
+                    target = line.project.clips[before].position_ns as i64 + draft.carry;
+                }
+            }
+            let start = &mut self.starts[before];
+            if held || still {
+                *start = Glide::new(seconds(target));
+            } else {
+                moving |= start.toward(seconds(target), SMOOTH, now);
+            }
+        }
+        // The scale stays while something is dragged, or it would slip from under the pointer.
+        let target = seconds(line.duration() as i64);
+        moving
+            | self
+                .span
+                .get_or_insert(Glide::new(target))
+                .toward(target, SMOOTH, now)
+    }
+
+    fn scale(&self, line: &Timeline<'_>, width: f32) -> Scale {
+        let span = self
+            .span
+            .map_or(line.duration() as f64, |span| f64::from(span.value) * 1e9);
+        Scale { span, width }
+    }
+
+    /// Left and right side of a part, by its place in what is shown.
+    fn part(&self, line: &Timeline<'_>, index: usize, scale: Scale) -> Option<(f32, f32)> {
+        let clip = line.shown().clips.get(index)?;
+        let before = line.draft.map_or(index, |draft| draft.order[index]);
+        let start = self
+            .starts
+            .get(before)
+            .map_or(clip.position_ns as f64, |start| {
+                f64::from(start.value) * 1e9
+            });
+        Some((scale.x(start), scale.x(start + clip.length_ns() as f64)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Drag {
+enum Held {
     Playhead,
-    /// A new start or end of a part, in time of the source.
-    TrimStart(usize, u64),
-    TrimEnd(usize, u64),
-    /// A block's new start and end; `grip` is where in it the pointer holds.
-    Move {
-        target: Selected,
-        start: u64,
-        end: u64,
-        grip: u64,
-    },
-    Start {
-        target: Selected,
-        start: u64,
-        end: u64,
-    },
-    End {
-        target: Selected,
-        start: u64,
-        end: u64,
-    },
+    /// Pressed, but not yet moved far enough to be a drag.
+    Pressed(Grip, Point),
+    Dragged(Grip),
+}
+
+#[derive(Default)]
+pub struct Touch {
+    held: Option<Held>,
+    motion: Motion,
+    /// When a drag near the side last scrolled the timeline.
+    scrolled: Option<Instant>,
+    /// Where on the timeline the drag was worked out last.
+    at: f32,
 }
 
 impl<'a> Timeline<'a> {
@@ -127,174 +229,167 @@ impl<'a> Timeline<'a> {
         .into()
     }
 
+    fn shown(&self) -> &'a Project {
+        self.draft.map_or(self.project, |draft| &draft.project)
+    }
+
     fn duration(&self) -> u64 {
         self.project.timeline_duration_ns().max(1)
     }
 
-    fn scale(&self, width: f32) -> f64 {
-        f64::from(width - 2.0 * EDGE) / self.duration() as f64
-    }
-
-    fn x(&self, time: u64, width: f32) -> f32 {
-        EDGE + (time as f64 * self.scale(width)) as f32
-    }
-
-    fn time(&self, x: f32, width: f32) -> u64 {
-        (f64::from(x - EDGE) / self.scale(width)).max(0.0) as u64
-    }
-
-    /// Start and end of a block that is not part of the film.
-    fn block(&self, target: Selected) -> Option<(u64, u64)> {
-        let creative = &self.project.creative;
-        match target {
-            Selected::Overlay(index) => creative.overlays.get(index).map(|overlay| match overlay {
-                Overlay::Image(image) => (image.start_ns, image.end_ns),
-                Overlay::Text(text) => (text.start_ns, text.end_ns),
-            }),
-            Selected::Music => creative.background_audio.as_ref().map(|audio| {
-                let length = audio.source_out_ns - audio.source_in_ns;
-                (audio.position_ns, audio.position_ns + length)
-            }),
-            _ => None,
+    fn selection(&self) -> Vec<Selected> {
+        match self.draft {
+            Some(draft) => draft.selected.clone(),
+            None => [&[self.selected], self.also].concat(),
         }
     }
 
-    /// What the pointer would pick up at a position.
-    fn grab(&self, at: Point, width: f32) -> (Drag, Option<Selected>) {
-        let time = self.time(at.x, width);
+    /// What the pointer would pick up at a position, if it is not the playhead, and what a press
+    /// there selects.
+    fn grab(&self, at: Point, scale: Scale) -> (Option<Grip>, Option<Selected>) {
+        let time = scale.time(at.x).max(0) as u64;
         let lane = lanes(self.project)
             .into_iter()
             .find(|lane| (lane.top..lane.top + lane.height).contains(&at.y));
-        let Some(lane) = lane else {
-            return (Drag::Playhead, None);
+        let target = match lane.map(|lane| lane.kind) {
+            None => return (None, None),
+            Some(LaneKind::Sound(stream)) => return (None, Some(Selected::Sound(stream))),
+            Some(LaneKind::Overlay(index)) => Selected::Overlay(index),
+            Some(LaneKind::Music) => Selected::Music,
+            Some(LaneKind::Film) => {
+                let selected = matches!(self.selected, Selected::Part(_)) && self.also.is_empty();
+                // Handles reach a little beyond the part they belong to.
+                if selected && self.edge(self.selected, at.x, scale).is_some() {
+                    self.selected
+                } else {
+                    let clips = &self.project.clips;
+                    let part = clips
+                        .iter()
+                        .position(|clip| (clip.position_ns..clip.end_ns()).contains(&time));
+                    match part {
+                        Some(part) => Selected::Part(part),
+                        None => return (None, None),
+                    }
+                }
+            }
         };
+        let trimmable = self.also.is_empty()
+            && (self.selected == target || !matches!(target, Selected::Part(_)));
+        let edge = self.edge(target, at.x, scale).filter(|_| trimmable);
+        let inside =
+            span(self.project, target).is_some_and(|(from, to)| (from..to).contains(&time));
+        let edge = match edge {
+            Some(edge) => edge,
+            None if inside => Edge::Whole,
+            None => return (None, None),
+        };
+        let grip = Grip {
+            target,
+            edge,
+            at: time,
+        };
+        (self.editable.then_some(grip), Some(target))
+    }
+
+    /// The end of something that the pointer is on.
+    fn edge(&self, target: Selected, x: f32, scale: Scale) -> Option<Edge> {
+        let (start, end) = span(self.project, target)?;
         let near = |edge: u64, inward: f32| {
-            let offset = (at.x - self.x(edge, width)) * inward;
+            let offset = (x - scale.x(edge as f64)) * inward;
             (-6.0..HANDLE + 3.0).contains(&offset)
         };
-        match lane.kind {
-            LaneKind::Sound(stream) => (Drag::Playhead, Some(Selected::Sound(stream))),
-            LaneKind::Film => {
-                let clips = &self.project.clips;
-                if let Selected::Part(index) = self.selected
-                    && self.editable
-                    && let Some(clip) = clips.get(index)
-                {
-                    let end = clip.position_ns + clip.source_out_ns - clip.source_in_ns;
-                    if near(clip.position_ns, 1.0) {
-                        return (Drag::TrimStart(index, clip.source_in_ns), None);
-                    }
-                    if near(end, -1.0) {
-                        return (Drag::TrimEnd(index, clip.source_out_ns), None);
-                    }
-                }
-                let part = clips.iter().position(|clip| {
-                    let end = clip.position_ns + clip.source_out_ns - clip.source_in_ns;
-                    (clip.position_ns..end).contains(&time)
-                });
-                (Drag::Playhead, part.map(Selected::Part))
-            }
-            LaneKind::Overlay(_) | LaneKind::Music => {
-                let target = match lane.kind {
-                    LaneKind::Overlay(index) => Selected::Overlay(index),
-                    _ => Selected::Music,
-                };
-                let Some((start, end)) = self.block(target) else {
-                    return (Drag::Playhead, None);
-                };
-                let drag = if !self.editable {
-                    Drag::Playhead
-                } else if near(start, 1.0) {
-                    Drag::Start { target, start, end }
-                } else if near(end, -1.0) {
-                    Drag::End { target, start, end }
-                } else if (start..end).contains(&time) {
-                    let grip = time - start;
-                    Drag::Move {
-                        target,
-                        start,
-                        end,
-                        grip,
-                    }
-                } else {
-                    return (Drag::Playhead, None);
-                };
-                (drag, Some(target))
-            }
+        if near(start, 1.0) {
+            Some(Edge::Start)
+        } else if near(end, -1.0) {
+            Some(Edge::End)
+        } else {
+            None
         }
     }
 
-    fn moved(&self, drag: Drag, x: f32, width: f32) -> Drag {
-        let limit = self.duration();
-        // Beyond the left edge a part can still be extended, so time may be negative here.
-        let time = (f64::from(x - EDGE) / self.scale(width)) as i64;
-        let inside = |time: i64| time.clamp(0, limit as i64) as u64;
-        match drag {
-            Drag::Playhead => Drag::Playhead,
-            Drag::TrimStart(index, start) => {
-                let Some(clip) = self.project.clips.get(index) else {
-                    return drag;
-                };
-                let source = clip.source_in_ns as i64 + time - clip.position_ns as i64;
-                let last = (clip.source_out_ns - SHORTEST.min(clip.source_out_ns)) as i64;
-                let _ = start;
-                Drag::TrimStart(index, source.clamp(0, last.max(0)) as u64)
-            }
-            Drag::TrimEnd(index, _) => {
-                let Some(clip) = self.project.clips.get(index) else {
-                    return drag;
-                };
-                let source = clip.source_in_ns as i64 + time - clip.position_ns as i64;
-                let first = (clip.source_in_ns + SHORTEST).min(self.project.duration_ns) as i64;
-                Drag::TrimEnd(
-                    index,
-                    source.clamp(first, self.project.duration_ns as i64) as u64,
-                )
-            }
-            Drag::Move {
-                target,
-                start,
-                end,
-                grip,
-            } => {
-                let length = end - start;
-                let start =
-                    (time - grip as i64).clamp(0, limit.saturating_sub(length) as i64) as u64;
-                Drag::Move {
-                    target,
-                    start,
-                    end: start + length,
-                    grip,
-                }
-            }
-            Drag::Start { target, end, .. } => Drag::Start {
-                target,
-                start: inside(time).min(end.saturating_sub(SHORTEST)),
-                end,
-            },
-            Drag::End { target, start, .. } => Drag::End {
-                target,
-                start,
-                end: inside(time)
-                    .max(start + SHORTEST)
-                    .min(limit.max(start + SHORTEST)),
-            },
-        }
+    /// Footage beyond the edge that is being trimmed, which dragging outwards brings back.
+    fn hidden(&self, motion: &Motion, scale: Scale) -> Option<((f32, f32), TimelineClip)> {
+        let draft = self.draft?;
+        let (Selected::Part(index), Some(frame)) = (*draft.selected.first()?, draft.frame) else {
+            return None;
+        };
+        let clip = draft.project.clips.get(index)?;
+        let (left, right) = motion.part(self, index, scale)?;
+        let (from, to) = if frame == clip.source_in_ns {
+            (0, clip.source_in_ns)
+        } else {
+            (clip.source_out_ns, self.project.duration_ns)
+        };
+        let start = frame == clip.source_in_ns;
+        let neighbour = if start {
+            index > 0
+        } else {
+            index + 1 < draft.project.clips.len()
+        };
+        // Beside another part a glimpse is enough, or it would cover the whole part.
+        let most = if neighbour { 96.0 } else { f32::INFINITY };
+        let size = (((to - from) as f64 * scale.factor()) as f32).min(most);
+        let length = (f64::from(size) / scale.factor()) as u64;
+        let (from, to) = if start {
+            (to.saturating_sub(length), to)
+        } else {
+            (from, (from + length).min(to))
+        };
+        let sides = if start {
+            (left - size, left)
+        } else {
+            (right, right + size)
+        };
+        let hidden = TimelineClip {
+            position_ns: 0,
+            source_in_ns: from,
+            source_out_ns: to,
+        };
+        Some((sides, hidden))
     }
 
-    /// Where a part is drawn, following its handle while that is dragged.
-    fn part(&self, index: usize, drag: Option<Drag>, width: f32) -> Option<(f32, f32)> {
-        let clip = self.project.clips.get(index)?;
-        let place = |source: u64| {
-            let offset = source as f64 - clip.source_in_ns as f64 + clip.position_ns as f64;
-            EDGE + (offset * self.scale(width)) as f32
+    /// The time of the source at the edge that is being trimmed, and where to write it.
+    fn bubble(&self, motion: &Motion, scale: Scale) -> Option<(f32, u64)> {
+        let draft = self.draft?;
+        let (Selected::Part(index), Some(frame)) = (*draft.selected.first()?, draft.frame) else {
+            return None;
         };
-        let (start, end) = match drag {
-            Some(Drag::TrimStart(part, start)) if part == index => (start, clip.source_out_ns),
-            Some(Drag::TrimEnd(part, end)) if part == index => (clip.source_in_ns, end),
-            _ => (clip.source_in_ns, clip.source_out_ns),
+        let clip = draft.project.clips.get(index)?;
+        let (left, right) = motion.part(self, index, scale)?;
+        let (edge, at) = if frame == clip.source_in_ns {
+            (left, clip.source_in_ns)
+        } else {
+            (right, clip.source_out_ns)
         };
-        Some((place(start), place(end)))
+        Some((edge.clamp(44.0, (scale.width - 44.0).max(44.0)), at))
+    }
+
+    fn dragged(&self, grip: Grip, x: f32, scale: Scale) -> Draft {
+        let snaps = self.project.snap && !self.modifiers.alt();
+        let rules = Rules {
+            reach: if snaps {
+                (f64::from(REACH) / scale.factor()) as u64
+            } else {
+                0
+            },
+            playhead: self.playhead,
+            music_ns: self.music_ns,
+        };
+        let selected = [&[self.selected], self.also].concat();
+        edit::drag(self.project, &selected, grip, scale.time(x), &rules)
+    }
+
+    /// How fast a drag at this place scrolls the timeline, in pixels per second.
+    fn pull(&self, x: f32, width: f32) -> f32 {
+        let (offset, visible) = self.view;
+        let (left, right) = (x - offset, offset + visible - x);
+        if left < MARGIN && offset > 0.5 {
+            -SCROLL * ((MARGIN - left) / MARGIN).min(1.0)
+        } else if right < MARGIN && offset + visible < width - 0.5 {
+            SCROLL * ((MARGIN - right) / MARGIN).min(1.0)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -322,12 +417,132 @@ fn label(content: String, position: Point, align_x: Alignment, color: Color) -> 
 /// Everything under the handles: film frames and sound.
 struct Media<'a>(Timeline<'a>);
 
+impl Media<'_> {
+    /// Footage of the source between two sides of a lane.
+    fn film(
+        &self,
+        frame: &mut Frame,
+        lane: &Lane,
+        sides: (f32, f32),
+        clip: &TimelineClip,
+        opacity: f32,
+    ) {
+        let ((left, right), film) = (sides, self.0.film);
+        if film.is_empty() || right <= left {
+            return;
+        }
+        let duration = self.0.project.duration_ns.max(1) as f64;
+        // Pictures are only clipped to this area, so it must not reach beyond the timeline.
+        let (from, to) = (left.max(0.0), right.min(frame.width()));
+        if to <= from {
+            return;
+        }
+        let area = Rectangle::new(
+            Point::new(from, lane.top),
+            Size::new((to - from).max(1.0), lane.height),
+        );
+        frame.with_clip(area, |frame| {
+            let tile = lane.height * 16.0 / 9.0;
+            let mut x = left;
+            while x < right {
+                let part = f64::from(((x + tile / 2.0).min(right) - left) / (right - left));
+                let at = clip.source_in_ns as f64 + part * clip.length_ns() as f64;
+                let picture = (at / duration * film.len() as f64) as usize;
+                let mut picture =
+                    Image::new(film[picture.min(film.len() - 1)].clone()).opacity(opacity);
+                // Applied to the clip region, which rounds the whole part.
+                picture.border_radius = style::RADIUS.into();
+                let size = Size::new(tile, lane.height);
+                frame.draw_image(Rectangle::new(Point::new(x, lane.top), size), picture);
+                x += tile;
+            }
+        });
+    }
+
+    fn part(
+        &self,
+        frame: &mut Frame,
+        theme: &Theme,
+        lane: &Lane,
+        sides: (f32, f32),
+        clip: &TimelineClip,
+        opacity: f32,
+    ) {
+        let line = &self.0;
+        let background = theme.extended_palette().background;
+        // A hairline of air between parts.
+        let (left, right) = (sides.0 + 1.0, sides.1 - 1.0);
+        let shape = rounded(left, lane.top, right - left, lane.height, style::RADIUS);
+        let LaneKind::Sound(stream) = lane.kind else {
+            frame.fill(&shape, background.strong.color.scale_alpha(opacity));
+            self.film(frame, lane, (left, right), clip, opacity);
+            return;
+        };
+        let track = line
+            .project
+            .audio_tracks
+            .iter()
+            .find(|track| track.stream == stream);
+        let muted = track.is_none_or(|track| track.muted || track.volume == 0);
+        let volume = track.map_or(1.0, |track| f32::from(track.volume) / 100.0);
+        let (fill, ink) = if muted {
+            (
+                background.neutral.color,
+                style::muted(theme).scale_alpha(0.4),
+            )
+        } else {
+            (style::accent(theme).scale_alpha(0.2), style::accent(theme))
+        };
+        frame.fill(&shape, fill.scale_alpha(opacity));
+        let Some((_, peaks)) = line
+            .waves
+            .iter()
+            .find(|(wave, peaks)| *wave == stream && !peaks.is_empty())
+        else {
+            return;
+        };
+        let duration = line.project.duration_ns.max(1) as f64;
+        let place = |x: f32| {
+            let part = f64::from((x - left) / (right - left));
+            let at = clip.source_in_ns as f64 + part * clip.length_ns() as f64;
+            (at / duration * peaks.len() as f64) as usize
+        };
+        let last = peaks.len();
+        let mut x = left + 6.0;
+        while x < right - 6.0 {
+            let (from, to) = (place(x), place(x + 5.0));
+            let peak = peaks[from.min(last - 1)..to.clamp(from + 1, last.max(from + 1)).min(last)]
+                .iter()
+                .fold(0.0_f32, |loudest, peak| loudest.max(*peak));
+            let size = (peak * volume * (lane.height - 12.0)).clamp(3.0, lane.height - 10.0);
+            let y = lane.top + (lane.height - size) / 2.0;
+            frame.fill(&rounded(x, y, 3.0, size, 1.5), ink.scale_alpha(opacity));
+            x += 5.0;
+        }
+    }
+}
+
 impl<M> canvas::Program<M> for Media<'_> {
-    type State = ();
+    type State = Motion;
+
+    fn update(
+        &self,
+        motion: &mut Motion,
+        event: &Event,
+        _: Rectangle,
+        _: mouse::Cursor,
+    ) -> Option<canvas::Action<M>> {
+        let Event::Window(window::Event::RedrawRequested(now)) = event else {
+            return None;
+        };
+        motion
+            .follow(&self.0, *now)
+            .then(canvas::Action::request_redraw)
+    }
 
     fn draw(
         &self,
-        _: &(),
+        motion: &Motion,
         renderer: &Renderer,
         theme: &Theme,
         bounds: Rectangle,
@@ -335,106 +550,42 @@ impl<M> canvas::Program<M> for Media<'_> {
     ) -> Vec<Geometry> {
         let line = &self.0;
         let mut frame = Frame::new(renderer, bounds.size());
-        let background = theme.extended_palette().background;
         let width = bounds.width;
-        let duration = line.project.duration_ns.max(1) as f64;
+        let scale = motion.scale(line, width);
+        let clips = &line.shown().clips;
+        let carried = |index: &usize| {
+            line.draft
+                .is_some_and(|draft| draft.carried.contains(index))
+        };
         for lane in lanes(line.project) {
             if matches!(lane.kind, LaneKind::Overlay(_) | LaneKind::Music) {
+                let background = theme.extended_palette().background.base.color;
+                let size = width - 2.0 * EDGE;
                 frame.fill(
-                    &rounded(
-                        EDGE,
-                        lane.top,
-                        width - 2.0 * EDGE,
-                        lane.height,
-                        style::RADIUS,
-                    ),
-                    background.base.color.scale_alpha(0.5),
+                    &rounded(EDGE, lane.top, size, lane.height, style::RADIUS),
+                    background.scale_alpha(0.5),
                 );
                 continue;
             }
-            for (index, clip) in line.project.clips.iter().enumerate() {
-                let Some((left, right)) = line.part(index, None, width) else {
-                    continue;
-                };
-                // A hairline of air between parts.
-                let (left, right) = (left + 1.0, right - 1.0);
-                let area = Rectangle::new(
-                    Point::new(left, lane.top),
-                    Size::new((right - left).max(1.0), lane.height),
-                );
-                let span = (clip.source_out_ns - clip.source_in_ns) as f64;
-                let source = |x: f32| {
-                    clip.source_in_ns as f64 + f64::from((x - left) / (right - left)) * span
-                };
-                let shape = rounded(left, lane.top, area.width, lane.height, style::RADIUS);
-                match lane.kind {
-                    LaneKind::Film => {
-                        frame.fill(&shape, background.strong.color);
-                        if line.film.is_empty() {
-                            continue;
-                        }
-                        frame.with_clip(area, |frame| {
-                            let tile = lane.height * 16.0 / 9.0;
-                            let mut x = left;
-                            while x < right {
-                                let at = source((x + tile / 2.0).min(right)) / duration;
-                                let picture = (at * line.film.len() as f64) as usize;
-                                let picture = &line.film[picture.min(line.film.len() - 1)];
-                                let mut picture = Image::new(picture.clone());
-                                // Applied to the clip region, which rounds the whole part.
-                                picture.border_radius = style::RADIUS.into();
-                                frame.draw_image(
-                                    Rectangle::new(
-                                        Point::new(x, lane.top),
-                                        Size::new(tile, lane.height),
-                                    ),
-                                    picture,
-                                );
-                                x += tile;
-                            }
-                        });
-                    }
-                    LaneKind::Sound(stream) => {
-                        let track = line
-                            .project
-                            .audio_tracks
-                            .iter()
-                            .find(|track| track.stream == stream);
-                        let muted = track.is_none_or(|track| track.muted || track.volume == 0);
-                        let volume = track.map_or(1.0, |track| f32::from(track.volume) / 100.0);
-                        let (fill, ink) = if muted {
-                            (
-                                background.neutral.color,
-                                style::muted(theme).scale_alpha(0.4),
-                            )
-                        } else {
-                            (style::accent(theme).scale_alpha(0.2), style::accent(theme))
-                        };
-                        frame.fill(&shape, fill);
-                        let Some((_, peaks)) = line
-                            .waves
-                            .iter()
-                            .find(|(wave, peaks)| *wave == stream && !peaks.is_empty())
-                        else {
-                            continue;
-                        };
-                        let mut x = left + 6.0;
-                        while x < right - 6.0 {
-                            let from = (source(x) / duration * peaks.len() as f64) as usize;
-                            let to = (source(x + 5.0) / duration * peaks.len() as f64) as usize;
-                            let last = peaks.len();
-                            let peak = peaks[from.min(last - 1)
-                                ..to.clamp(from + 1, last.max(from + 1)).min(last)]
-                                .iter()
-                                .fold(0.0_f32, |loudest, peak| loudest.max(*peak));
-                            let size = (peak * volume * (lane.height - 12.0))
-                                .clamp(3.0, lane.height - 10.0);
-                            let y = lane.top + (lane.height - size) / 2.0;
-                            frame.fill(&rounded(x, y, 3.0, size, 1.5), ink);
-                            x += 5.0;
-                        }
-                    }
-                    _ => {}
+            for (index, clip) in clips.iter().enumerate() {
+                if carried(&index) {
+                    // The place it would take, under the copy that follows the pointer.
+                    let start = scale.x(clip.position_ns as f64);
+                    let sides = (start, scale.x(clip.end_ns() as f64));
+                    self.part(&mut frame, theme, &lane, sides, clip, 0.25);
+                } else if let Some(sides) = motion.part(line, index, scale) {
+                    self.part(&mut frame, theme, &lane, sides, clip, 1.0);
+                }
+            }
+            if lane.kind == LaneKind::Film
+                && let Some((sides, hidden)) = line.hidden(motion, scale)
+            {
+                // The layer above shades it.
+                self.film(&mut frame, &lane, sides, &hidden, 1.0);
+            }
+            for index in (0..clips.len()).filter(carried) {
+                if let Some(sides) = motion.part(line, index, scale) {
+                    self.part(&mut frame, theme, &lane, sides, &clips[index], 0.8);
                 }
             }
         }
@@ -443,59 +594,108 @@ impl<M> canvas::Program<M> for Media<'_> {
 }
 
 impl canvas::Program<Message> for Timeline<'_> {
-    type State = Option<Drag>;
+    type State = Touch;
 
     fn update(
         &self,
-        drag: &mut Option<Drag>,
+        touch: &mut Touch,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
+        let scale = touch.motion.scale(self, bounds.width);
+        let drag = |touch: &mut Touch, grip: Grip, x: f32| {
+            touch.at = x;
+            let draft = self.dragged(grip, x, scale);
+            canvas::Action::publish(Message::StudioDrag(Some(Box::new(draft))))
+        };
+        let scrub = |x: f32, select| Message::StudioScrub(scale.time(x).max(0) as u64, select);
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let at = cursor.position_in(bounds)?;
-                let (grabbed, select) = self.grab(at, bounds.width);
-                *drag = Some(grabbed);
-                let message = match (grabbed, select) {
-                    (Drag::Playhead, select) => {
-                        Message::StudioScrub(self.time(at.x, bounds.width), select)
+                let (grip, select) = self.grab(at, scale);
+                let message = match (grip, select) {
+                    (Some(grip), Some(target))
+                        if self.modifiers.command() && grip.edge == Edge::Whole =>
+                    {
+                        touch.held = None;
+                        Message::StudioAlso(target)
                     }
-                    (_, Some(target)) => Message::StudioSelect(target),
-                    _ => return Some(canvas::Action::request_redraw().and_capture()),
+                    (Some(grip), Some(target)) => {
+                        touch.held = Some(if grip.edge == Edge::Whole {
+                            Held::Pressed(grip, at)
+                        } else {
+                            Held::Dragged(grip)
+                        });
+                        if self.selection().contains(&target) {
+                            return Some(canvas::Action::request_redraw().and_capture());
+                        }
+                        Message::StudioSelect(target)
+                    }
+                    (_, select) => {
+                        touch.held = Some(Held::Playhead);
+                        scrub(at.x, select)
+                    }
                 };
                 Some(canvas::Action::publish(message).and_capture())
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                let grabbed = (*drag)?;
-                let x = cursor.position()?.x - bounds.x;
-                let moved = self.moved(grabbed, x, bounds.width);
-                *drag = Some(moved);
-                Some(if moved == Drag::Playhead {
-                    let time = self.time(x, bounds.width);
-                    canvas::Action::publish(Message::StudioScrub(time, None)).and_capture()
-                } else {
-                    canvas::Action::request_redraw().and_capture()
-                })
+                let at = cursor.position()? - Vector::new(bounds.x, bounds.y);
+                let action = match touch.held? {
+                    Held::Playhead => {
+                        touch.at = at.x;
+                        canvas::Action::publish(scrub(at.x, None))
+                    }
+                    Held::Pressed(grip, from) if from.distance(at) > DRAG => {
+                        touch.held = Some(Held::Dragged(grip));
+                        drag(touch, grip, at.x)
+                    }
+                    Held::Pressed(..) => return Some(canvas::Action::capture()),
+                    Held::Dragged(grip) => drag(touch, grip, at.x),
+                };
+                Some(action.and_capture())
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                let message = match drag.take()? {
-                    Drag::Playhead => Message::StudioSeekReleased,
-                    Drag::TrimStart(index, start) => {
-                        let end = self.project.clips.get(index)?.source_out_ns;
-                        Message::StudioTrim(index, start, end)
-                    }
-                    Drag::TrimEnd(index, end) => {
-                        let start = self.project.clips.get(index)?.source_in_ns;
-                        Message::StudioTrim(index, start, end)
-                    }
-                    Drag::Move {
-                        target, start, end, ..
-                    }
-                    | Drag::Start { target, start, end }
-                    | Drag::End { target, start, end } => Message::StudioSpan(target, start, end),
+                let message = match touch.held.take()? {
+                    Held::Playhead => Message::StudioSeekReleased,
+                    Held::Pressed(grip, _) => Message::StudioClick(grip.target, grip.at),
+                    Held::Dragged(_) => Message::StudioDrop,
                 };
                 Some(canvas::Action::publish(message).and_capture())
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(Named::Escape),
+                ..
+            }) if matches!(touch.held, Some(Held::Pressed(..) | Held::Dragged(_))) => {
+                touch.held = None;
+                Some(canvas::Action::publish(Message::StudioDrag(None)).and_capture())
+            }
+            Event::Window(window::Event::RedrawRequested(now)) => {
+                let moving = touch.motion.follow(self, *now);
+                let x = cursor.position().map(|at| at.x - bounds.x);
+                let held = touch.held.filter(|held| !matches!(held, Held::Pressed(..)));
+                if let (Some(held), Some(x)) = (held, x)
+                    && touch.scrolled != Some(*now)
+                {
+                    let pull = self.pull(x, bounds.width);
+                    let since = touch.scrolled.map_or(0.0, |at| {
+                        now.saturating_duration_since(at).as_secs_f32().min(0.05)
+                    });
+                    touch.scrolled = (pull != 0.0).then_some(*now);
+                    // The timeline moved under a resting pointer, so what is held goes along.
+                    if (x - touch.at).abs() > 0.5 && pull != 0.0 && since > 0.0 {
+                        touch.at = x;
+                        return Some(match held {
+                            Held::Dragged(grip) => drag(touch, grip, x),
+                            _ => canvas::Action::publish(scrub(x, None)),
+                        });
+                    }
+                    if pull != 0.0 {
+                        let step = pull * since.max(0.008);
+                        return Some(canvas::Action::publish(Message::StudioScroll(step)));
+                    }
+                }
+                moving.then(canvas::Action::request_redraw)
             }
             _ => None,
         }
@@ -503,7 +703,7 @@ impl canvas::Program<Message> for Timeline<'_> {
 
     fn draw(
         &self,
-        drag: &Option<Drag>,
+        touch: &Touch,
         renderer: &Renderer,
         theme: &Theme,
         bounds: Rectangle,
@@ -513,18 +713,26 @@ impl canvas::Program<Message> for Timeline<'_> {
         let (accent, muted) = (style::accent(theme), style::muted(theme));
         let text = theme.palette().text;
         let width = bounds.width;
+        let scale = touch.motion.scale(self, width);
+        let project = self.shown();
+        let selection = self.selection();
 
         // The ruler, with a small mark between two times.
-        let step = tick_step(self.duration() as f64 / 1e9, width);
+        let bubble = self.bubble(&touch.motion, scale);
+        let covered: &[(f32, f32)] = &match bubble {
+            Some((x, _)) => [(x, 60.0)],
+            None => [(scale.x(self.playhead as f64), 24.0)],
+        };
+        let step = tick_step(scale.span / 1e9, width);
         for tick in 0.. {
             let at = (f64::from(tick) * step / 2.0 * 1e9) as u64;
-            if at > self.duration() {
+            if at as f64 > scale.span {
                 break;
             }
-            let x = self.x(at, width);
-            let hidden = (x - self.x(self.playhead, width)).abs() < 24.0;
+            let x = scale.x(at as f64);
+            let hidden = covered.iter().any(|(over, size)| (x - over).abs() < *size);
             if tick % 2 == 0 && hidden {
-                // The playhead lies over this time.
+                // The playhead or the bubble lies over this time.
             } else if tick % 2 == 0 {
                 let words = style::clock(at as f64 / 1e9);
                 let align = if tick == 0 {
@@ -541,7 +749,7 @@ impl canvas::Program<Message> for Timeline<'_> {
             }
         }
 
-        for lane in lanes(self.project) {
+        for lane in lanes(project) {
             let (target, words, color) = match lane.kind {
                 LaneKind::Film => continue,
                 LaneKind::Sound(stream) => {
@@ -560,7 +768,7 @@ impl canvas::Program<Message> for Timeline<'_> {
                     }
                     continue;
                 }
-                LaneKind::Overlay(index) => match &self.project.creative.overlays[index] {
+                LaneKind::Overlay(index) => match &project.creative.overlays[index] {
                     Overlay::Text(title) => (
                         Selected::Overlay(index),
                         title.text.replace('\n', " "),
@@ -574,7 +782,7 @@ impl canvas::Program<Message> for Timeline<'_> {
                 },
                 LaneKind::Music => (
                     Selected::Music,
-                    self.project
+                    project
                         .creative
                         .background_audio
                         .as_ref()
@@ -582,38 +790,16 @@ impl canvas::Program<Message> for Timeline<'_> {
                     style::MUSIC_TRACK,
                 ),
             };
-            let span = match *drag {
-                Some(
-                    Drag::Move {
-                        target: held,
-                        start,
-                        end,
-                        ..
-                    }
-                    | Drag::Start {
-                        target: held,
-                        start,
-                        end,
-                    }
-                    | Drag::End {
-                        target: held,
-                        start,
-                        end,
-                    },
-                ) if held == target => Some((start, end)),
-                _ => self.block(target),
-            };
-            let Some((start, end)) = span else {
+            let Some((start, end)) = span(project, target) else {
                 continue;
             };
-            let (left, right) = (self.x(start, width), self.x(end, width));
+            let (left, right) = (scale.x(start as f64), scale.x(end as f64));
             frame.fill(
                 &rounded(left, lane.top, right - left, lane.height, style::RADIUS),
                 color,
             );
             let dark = Color::from_rgb8(0x24, 0x18, 0x3d);
-            let selected = self.selected == target;
-            if selected {
+            if selection.contains(&target) {
                 frame.stroke(
                     &rounded(
                         left + 1.0,
@@ -647,11 +833,19 @@ impl canvas::Program<Message> for Timeline<'_> {
             });
         }
 
-        self.draw_part_handles(&mut frame, *drag, theme, width);
+        self.draw_parts(&mut frame, touch, &selection, theme, scale);
+
+        if let Some(guide) = self.draft.and_then(|draft| draft.guide) {
+            let x = scale.x(guide as f64);
+            let size = Size::new(3.0, bounds.height - RULER + LANE_GAP);
+            let line =
+                Path::rounded_rectangle(Point::new(x - 1.5, RULER - LANE_GAP), size, 1.5.into());
+            frame.fill(&line, style::accent(theme));
+        }
 
         // The playhead goes over everything it cuts through.
-        if !matches!(drag, Some(Drag::TrimStart(..) | Drag::TrimEnd(..))) {
-            let x = self.x(self.playhead.min(self.duration()), width);
+        if self.draft.is_none_or(|draft| draft.frame.is_none()) {
+            let x = scale.x(self.playhead as f64);
             frame.fill(
                 &rounded(x - 1.25, 16.0, 2.5, bounds.height - 16.0, 1.25),
                 text,
@@ -672,105 +866,92 @@ impl canvas::Program<Message> for Timeline<'_> {
 
     fn mouse_interaction(
         &self,
-        drag: &Option<Drag>,
+        touch: &Touch,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        let drag_or_hover = drag.or_else(|| {
-            let at = cursor.position_in(bounds)?;
-            Some(self.grab(at, bounds.width).0)
-        });
-        match (drag_or_hover, drag) {
-            (
-                Some(
-                    Drag::TrimStart(..) | Drag::TrimEnd(..) | Drag::Start { .. } | Drag::End { .. },
-                ),
-                _,
-            ) => mouse::Interaction::ResizingHorizontally,
-            (Some(Drag::Move { .. }), Some(_)) => mouse::Interaction::Grabbing,
-            (Some(Drag::Move { .. }), None) => mouse::Interaction::Grab,
-            (Some(Drag::Playhead), _) => mouse::Interaction::Pointer,
-            (None, _) => mouse::Interaction::default(),
+        let grip = match touch.held {
+            Some(Held::Playhead) => return mouse::Interaction::Pointer,
+            Some(Held::Pressed(grip, _) | Held::Dragged(grip)) => grip,
+            None => {
+                let Some(at) = cursor.position_in(bounds) else {
+                    return mouse::Interaction::default();
+                };
+                let scale = touch.motion.scale(self, bounds.width);
+                match self.grab(at, scale).0 {
+                    Some(grip) => grip,
+                    None => return mouse::Interaction::Pointer,
+                }
+            }
+        };
+        match (grip.edge, touch.held) {
+            (Edge::Whole, Some(_)) => mouse::Interaction::Grabbing,
+            (Edge::Whole, None) => mouse::Interaction::Grab,
+            _ => mouse::Interaction::ResizingHorizontally,
         }
     }
 }
 
 impl Timeline<'_> {
-    /// The frame around the selected part, with a handle at each end.
-    fn draw_part_handles(&self, frame: &mut Frame, drag: Option<Drag>, theme: &Theme, width: f32) {
-        let Selected::Part(index) = self.selected else {
-            return;
-        };
+    /// The frame around each selected part, with a handle at each end if it is the only one.
+    fn draw_parts(
+        &self,
+        frame: &mut Frame,
+        touch: &Touch,
+        selection: &[Selected],
+        theme: &Theme,
+        scale: Scale,
+    ) {
         let Some(film) = lanes(self.project)
             .into_iter()
             .find(|lane| lane.kind == LaneKind::Film)
         else {
             return;
         };
-        let (Some((left, right)), Some((old_left, old_right))) =
-            (self.part(index, drag, width), self.part(index, None, width))
-        else {
-            return;
-        };
         let accent = style::accent(theme);
-        let backdrop = theme.extended_palette().background.weakest.color;
-        // What the drag would cut away, or bring back.
-        for (from, to, cut) in [
-            (old_left, left, left > old_left),
-            (right, old_right, right < old_right),
-            (left, old_left, false),
-            (old_right, right, false),
-        ] {
-            if to > from {
-                let shade = if cut {
-                    backdrop.scale_alpha(0.78)
-                } else {
-                    accent.scale_alpha(0.3)
-                };
-                frame.fill_rectangle(
-                    Point::new(from, film.top),
-                    Size::new(to - from, film.height),
-                    shade,
-                );
-            }
+        if let Some(((left, right), _)) = self.hidden(&touch.motion, scale) {
+            let shade = theme.extended_palette().background.weakest.color;
+            frame.fill_rectangle(
+                Point::new(left, film.top),
+                Size::new(right - left, film.height),
+                shade.scale_alpha(0.68),
+            );
         }
-        frame.stroke(
-            &rounded(
-                left + 1.5,
-                film.top + 1.5,
-                right - left - 3.0,
-                film.height - 3.0,
-                13.0,
-            ),
-            Stroke::default().with_width(3.0).with_color(accent),
-        );
-        if self.editable {
+        for target in selection {
+            let Selected::Part(index) = *target else {
+                continue;
+            };
+            let Some((left, right)) = touch.motion.part(self, index, scale) else {
+                continue;
+            };
+            frame.stroke(
+                &rounded(
+                    left + 1.5,
+                    film.top + 1.5,
+                    right - left - 3.0,
+                    film.height - 3.0,
+                    13.0,
+                ),
+                Stroke::default().with_width(3.0).with_color(accent),
+            );
+            let carried = self.draft.is_some_and(|draft| !draft.carried.is_empty());
+            if !self.editable || selection.len() > 1 || carried {
+                continue;
+            }
             let grip = style::on_accent(theme);
             for x in [left, right - HANDLE] {
                 frame.fill(&rounded(x, film.top, HANDLE, film.height, 6.5), accent);
+                let middle = film.top + film.height / 2.0;
                 frame.fill(
-                    &rounded(
-                        x + HANDLE / 2.0 - 1.5,
-                        film.top + film.height / 2.0 - 10.0,
-                        3.0,
-                        20.0,
-                        1.5,
-                    ),
+                    &rounded(x + HANDLE / 2.0 - 1.5, middle - 10.0, 3.0, 20.0, 1.5),
                     grip,
                 );
             }
-        }
-        if let Some(Drag::TrimStart(_, at) | Drag::TrimEnd(_, at)) = drag {
-            let edge = if matches!(drag, Some(Drag::TrimStart(..))) {
-                left
-            } else {
-                right
-            };
-            let x = edge.clamp(44.0, (width - 44.0).max(44.0));
-            frame.fill(&rounded(x - 38.0, 1.0, 76.0, 24.0, 12.0), accent);
-            let words = precise(at as f64 / 1e9);
-            let color = style::on_accent(theme);
-            frame.fill_text(label(words, Point::new(x, 13.0), Alignment::Center, color));
+            if let Some((x, at)) = self.bubble(&touch.motion, scale) {
+                frame.fill(&rounded(x - 38.0, 1.0, 76.0, 24.0, 12.0), accent);
+                let words = precise(at as f64 / 1e9);
+                frame.fill_text(label(words, Point::new(x, 13.0), Alignment::Center, grip));
+            }
         }
     }
 }
@@ -826,11 +1007,60 @@ pub struct Placement<'a> {
     /// Whether the video underneath already shows the overlays.
     pub rendered: bool,
     pub editable: bool,
+    /// Whether what is moved snaps to the middle and the sides of the video.
+    pub snap: bool,
 }
 
-/// The held overlay and where in it the pointer holds.
+/// What the pointer holds on the video.
+#[derive(Clone, Copy)]
+enum Grasp {
+    /// An overlay, and where in it the pointer holds.
+    Whole(usize, Vector),
+    /// A corner of an overlay that had this size and place when it was picked up. The opposite
+    /// corner stays where it is.
+    Corner {
+        index: usize,
+        area: Rectangle,
+        size: u16,
+        right: bool,
+        bottom: bool,
+    },
+}
+
 #[derive(Default)]
-pub struct Hold(Option<(usize, iced::Vector)>);
+pub struct Hold {
+    grasp: Option<Grasp>,
+    /// The upright and the level line that an overlay is lined up with.
+    guides: (Option<f32>, Option<f32>),
+}
+
+/// Move `start` so that a side or the middle of something `size` long lies exactly on that of the
+/// video, if one is close. Returns the line they share.
+fn line_up(start: f32, size: f32, video: (f32, f32)) -> (f32, Option<f32>) {
+    let (from, length) = video;
+    [0.0, 0.5, 1.0]
+        .into_iter()
+        .map(|part| (from + part * length, from + part * length - part * size))
+        .filter(|(_, wanted)| (wanted - start).abs() <= REACH)
+        .min_by(|(_, one), (_, two)| (one - start).abs().total_cmp(&(two - start).abs()))
+        .map_or((start, None), |(line, wanted)| (wanted, Some(line)))
+}
+
+/// The size of text in the window's font. Exported text uses the same font.
+pub fn measure(content: &str, size: f32) -> Size {
+    <Renderer as iced::advanced::text::Renderer>::Paragraph::with_text(iced::advanced::Text {
+        content,
+        bounds: Size::INFINITE,
+        size: size.into(),
+        line_height: iced::advanced::text::LineHeight::default(),
+        font: style::FONT,
+        align_x: Alignment::Left,
+        align_y: Vertical::Top,
+        shaping: iced::advanced::text::Shaping::Advanced,
+        wrapping: iced::advanced::text::Wrapping::None,
+    })
+    .min_bounds()
+}
 
 impl<'a> Placement<'a> {
     pub fn view(self) -> Element<'a, Message> {
@@ -860,17 +1090,7 @@ impl<'a> Placement<'a> {
             Overlay::Text(title) => {
                 let scale = video.height / self.video.1.max(1) as f32;
                 let font = f32::from(title.font_size) * scale;
-                let lines = title.text.lines();
-                let longest = lines
-                    .clone()
-                    .map(|line| line.chars().count())
-                    .max()
-                    .unwrap_or(1);
-                // The desktop's font decides the exact width; this is close enough to hold on to.
-                let size = Size::new(
-                    longest as f32 * font * 0.5 + 6.0,
-                    lines.count().max(1) as f32 * font * 1.25,
-                );
+                let size = measure(&title.text, font);
                 (title.start_ns, title.end_ns, title.x, title.y, size)
             }
             Overlay::Image(image) => {
@@ -903,6 +1123,76 @@ impl<'a> Placement<'a> {
     }
 }
 
+/// The corners to pull at, and whether each is on the right and at the bottom.
+fn corners(area: Rectangle) -> [(Point, bool, bool); 4] {
+    let area = area.expand(4.0);
+    [(false, false), (true, false), (false, true), (true, true)].map(|(right, bottom)| {
+        let x = area.x + if right { area.width } else { 0.0 };
+        let y = area.y + if bottom { area.height } else { 0.0 };
+        (Point::new(x, y), right, bottom)
+    })
+}
+
+/// What `area` becomes when one corner is pulled to `at`, keeping its shape and the opposite
+/// corner, and how much larger it is.
+fn resized(
+    area: Rectangle,
+    (right, bottom): (bool, bool),
+    at: Point,
+    video: Rectangle,
+) -> (Rectangle, f32) {
+    let side = |far: bool, start: f32, size: f32| if far { start } else { start + size };
+    let fixed = Point::new(
+        side(right, area.x, area.width),
+        side(bottom, area.y, area.height),
+    );
+    let (width, height) = (area.width.max(1.0), area.height.max(1.0));
+    let sign = |far: bool| if far { 1.0 } else { -1.0 };
+    let pull = at - fixed;
+    let along = pull.x * sign(right) * width + pull.y * sign(bottom) * height;
+    // Positions cannot lie outside the video on the left or at the top.
+    let room = |far: bool, from: f32, size: f32| if far { f32::INFINITY } else { from / size };
+    let most = room(right, fixed.x - video.x, width).min(room(bottom, fixed.y - video.y, height));
+    let least = 12.0 / width.max(height);
+    let factor = (along / (width * width + height * height))
+        .min(most)
+        .max(least);
+    let size = Size::new(width * factor, height * factor);
+    let start = Point::new(
+        if right { fixed.x } else { fixed.x - size.width },
+        if bottom {
+            fixed.y
+        } else {
+            fixed.y - size.height
+        },
+    );
+    (Rectangle::new(start, size), factor)
+}
+
+impl Placement<'_> {
+    /// The corner handle of the selected overlay under the pointer.
+    fn corner(&self, at: Point, video: Rectangle) -> Option<Grasp> {
+        let Selected::Overlay(index) = self.selected else {
+            return None;
+        };
+        let area = self.area(index, video).filter(|_| self.editable)?;
+        let (_, right, bottom) = corners(area)
+            .into_iter()
+            .find(|(corner, ..)| corner.distance(at) < 11.0)?;
+        let size = match self.project.creative.overlays.get(index)? {
+            Overlay::Text(title) => title.font_size,
+            Overlay::Image(image) => image.width,
+        };
+        Some(Grasp::Corner {
+            index,
+            area,
+            size,
+            right,
+            bottom,
+        })
+    }
+}
+
 impl canvas::Program<Message> for Placement<'_> {
     type State = Hold;
 
@@ -914,35 +1204,68 @@ impl canvas::Program<Message> for Placement<'_> {
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
         let video = self.picture(bounds.size());
+        // Positions are kept in ten-thousandths of the video, and always a little inside it.
+        let part =
+            |value: f32, length: f32| ((value / length).clamp(0.0, 0.98) * 10_000.0).round() as u16;
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let at = cursor.position_in(bounds)?;
+                if let Some(corner) = self.corner(at, video) {
+                    hold.grasp = Some(corner);
+                    return Some(canvas::Action::capture());
+                }
                 // The overlay drawn last is on top.
                 let (index, area) = (0..self.project.creative.overlays.len())
                     .rev()
                     .filter_map(|index| Some((index, self.area(index, video)?)))
                     .find(|(_, area)| area.expand(6.0).contains(at))?;
                 if self.editable {
-                    hold.0 = Some((index, at - area.position()));
+                    hold.grasp = Some(Grasp::Whole(index, at - area.position()));
                 }
                 let select = Message::StudioSelect(Selected::Overlay(index));
                 Some(canvas::Action::publish(select).and_capture())
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                let (index, grip) = hold.0?;
-                let at = cursor.position()? - iced::Vector::new(bounds.x, bounds.y) - grip;
-                let part = |value: f32, length: f32| {
-                    ((value / length).clamp(0.0, 0.98) * 10_000.0).round() as u16
+                let at = cursor.position()? - Vector::new(bounds.x, bounds.y);
+                let message = match hold.grasp? {
+                    Grasp::Whole(index, grip) => {
+                        let mut to = at - grip;
+                        hold.guides = (None, None);
+                        if self.snap {
+                            let size = self.area(index, video)?.size();
+                            let (x, upright) = line_up(to.x, size.width, (video.x, video.width));
+                            let (y, level) = line_up(to.y, size.height, (video.y, video.height));
+                            to = Point::new(x, y);
+                            hold.guides = (upright, level);
+                        }
+                        let (x, y) = (
+                            part(to.x - video.x, video.width),
+                            part(to.y - video.y, video.height),
+                        );
+                        Message::StudioPlace(index, x, y, None)
+                    }
+                    Grasp::Corner {
+                        index,
+                        area,
+                        size,
+                        right,
+                        bottom,
+                    } => {
+                        let (area, factor) = resized(area, (right, bottom), at, video);
+                        let size = (f32::from(size) * factor).round().max(1.0) as u16;
+                        let (x, y) = (
+                            part(area.x - video.x, video.width),
+                            part(area.y - video.y, video.height),
+                        );
+                        Message::StudioPlace(index, x, y, Some(size))
+                    }
                 };
-                let (x, y) = (
-                    part(at.x - video.x, video.width),
-                    part(at.y - video.y, video.height),
-                );
-                Some(canvas::Action::publish(Message::StudioPlace(index, x, y)).and_capture())
+                Some(canvas::Action::publish(message).and_capture())
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                hold.0.take()?;
-                Some(canvas::Action::capture())
+                hold.grasp.take()?;
+                hold.guides = (None, None);
+                Some(canvas::Action::publish(Message::StudioPlaced).and_capture())
             }
             _ => None,
         }
@@ -950,7 +1273,7 @@ impl canvas::Program<Message> for Placement<'_> {
 
     fn draw(
         &self,
-        _: &Hold,
+        hold: &Hold,
         renderer: &Renderer,
         theme: &Theme,
         bounds: Rectangle,
@@ -972,6 +1295,7 @@ impl canvas::Program<Message> for Placement<'_> {
                         size: (f32::from(title.font_size) * video.height
                             / self.video.1.max(1) as f32)
                             .into(),
+                        font: style::FONT,
                         ..Text::default()
                     }),
                     Overlay::Image(image) => {
@@ -995,7 +1319,26 @@ impl canvas::Program<Message> for Placement<'_> {
                     );
                 }
             }
+            let accent = style::accent(theme);
+            if let Some(x) = hold.guides.0 {
+                let size = Size::new(2.0, video.height);
+                frame.fill_rectangle(Point::new(x - 1.0, video.y), size, accent);
+            }
+            if let Some(y) = hold.guides.1 {
+                let size = Size::new(video.width, 2.0);
+                frame.fill_rectangle(Point::new(video.x, y - 1.0), size, accent);
+            }
         });
+        // Handles stay visible at the very edge of the video.
+        if let Selected::Overlay(index) = self.selected
+            && self.editable
+            && let Some(area) = self.area(index, video)
+        {
+            for (corner, ..) in corners(area) {
+                frame.fill(&Path::circle(corner, 7.0), style::accent(theme));
+                frame.fill(&Path::circle(corner, 4.0), Color::WHITE);
+            }
+        }
         vec![frame.into_geometry()]
     }
 
@@ -1005,10 +1348,22 @@ impl canvas::Program<Message> for Placement<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if hold.0.is_some() {
-            return mouse::Interaction::Grabbing;
-        }
+        let resizing = |right: bool, bottom: bool| {
+            if right == bottom {
+                mouse::Interaction::ResizingDiagonallyDown
+            } else {
+                mouse::Interaction::ResizingDiagonallyUp
+            }
+        };
         let video = self.picture(bounds.size());
+        let corner = cursor
+            .position_in(bounds)
+            .and_then(|at| self.corner(at, video));
+        match hold.grasp.or(corner) {
+            Some(Grasp::Whole(..)) => return mouse::Interaction::Grabbing,
+            Some(Grasp::Corner { right, bottom, .. }) => return resizing(right, bottom),
+            None => {}
+        }
         let over = cursor.position_in(bounds).is_some_and(|at| {
             (0..self.project.creative.overlays.len())
                 .filter_map(|index| self.area(index, video))
@@ -1057,6 +1412,8 @@ mod tests {
             media: "clip.mp4".into(),
             duration_ns: 30 * S,
             clips: vec![clip(0, 5 * S, 9 * S), clip(4 * S, 12 * S, 18 * S)],
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: Creative {
@@ -1073,66 +1430,331 @@ mod tests {
         }
     }
 
+    static NEVER: (u64, Vec<usize>) = (0, Vec::new());
+
     fn line(project: &Project, selected: Selected) -> Timeline<'_> {
         Timeline {
             project,
+            draft: None,
+            landed: &NEVER,
             film: &[],
             waves: &[],
             selected,
+            also: &[],
             playhead: 0,
+            music_ns: u64::MAX,
             editable: true,
+            modifiers: keyboard::Modifiers::empty(),
+            view: (0.0, 1000.0),
         }
     }
 
-    #[test]
-    fn handles_trim_only_the_selected_part_within_its_source() {
-        let project = project();
-        let line = line(&project, Selected::Part(1));
-        // Ten seconds over 1000 pixels.
-        let width = 1000.0 + 2.0 * EDGE;
-        let film = lanes(&project)[1].top + 10.0;
-        let at = |time| Point::new(line.x(time, width), film);
-        assert_eq!(line.grab(at(4 * S), width).0, Drag::TrimStart(1, 12 * S));
-        assert_eq!(line.grab(at(10 * S), width).0, Drag::TrimEnd(1, 18 * S));
-        assert_eq!(
-            line.grab(at(2 * S), width),
-            (Drag::Playhead, Some(Selected::Part(0)))
-        );
-        // Dragging left brings back hidden footage, also beyond the timeline's own start.
-        let start = Drag::TrimStart(1, 12 * S);
-        let close = |drag, expected: u64| match drag {
-            Drag::TrimStart(1, at) | Drag::TrimEnd(1, at) => at.abs_diff(expected) < S / 1000,
-            _ => false,
-        };
-        assert!(close(
-            line.moved(start, line.x(3 * S, width), width),
-            11 * S
-        ));
-        assert!(close(line.moved(start, -5000.0, width), 0));
-        assert!(close(line.moved(start, 9000.0, width), 18 * S - SHORTEST));
-        let end = Drag::TrimEnd(1, 18 * S);
-        assert!(close(line.moved(end, 9000.0, width), 30 * S));
-        assert!(close(line.moved(end, 0.0, width), 12 * S + SHORTEST));
+    /// Ten seconds over 1000 pixels.
+    const AREA: Rectangle = Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: 1000.0 + 2.0 * EDGE,
+        height: 300.0,
+    };
+
+    fn at(seconds: f32, y: f32) -> Point {
+        Point::new(EDGE + seconds * 100.0, y)
+    }
+
+    /// Send one event and return the message it published.
+    fn send(line: &Timeline<'_>, touch: &mut Touch, event: Event, to: Point) -> Option<Message> {
+        use canvas::Program;
+        let cursor = mouse::Cursor::Available(to);
+        line.update(touch, &event, AREA, cursor)?.into_inner().0
+    }
+
+    const PRESS: Event = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    const RELEASE: Event = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+
+    fn moved(to: Point) -> Event {
+        Event::Mouse(mouse::Event::CursorMoved { position: to })
     }
 
     #[test]
-    fn titles_move_and_stretch_inside_the_video() {
+    fn handles_belong_to_the_selected_part_and_the_middle_moves() {
         let project = project();
-        let target = Selected::Overlay(0);
-        let line = line(&project, target);
-        let width = 1000.0 + 2.0 * EDGE;
-        let y = lanes(&project)[0].top + 5.0;
-        let (held, select) = line.grab(Point::new(line.x(2 * S, width), y), width);
-        assert_eq!(select, Some(target));
-        let Drag::Move { start, end, .. } = line.moved(held, 9000.0, width) else {
-            panic!("{held:?}");
+        let scale = Scale {
+            span: 10.0 * S as f64,
+            width: AREA.width,
         };
-        assert_eq!((start, end), (8 * S, 10 * S));
-        let (held, _) = line.grab(Point::new(line.x(3 * S, width), y), width);
-        let Drag::End { start, end, .. } = line.moved(held, 0.0, width) else {
-            panic!("{held:?}");
+        let film = lanes(&project)[1].top + 10.0;
+        let grab = |line: &Timeline<'_>, seconds| {
+            let (grip, select) = line.grab(at(seconds, film), scale);
+            (grip.map(|grip| grip.edge), select)
         };
-        assert_eq!((start, end), (S, S + SHORTEST));
+        let one = line(&project, Selected::Part(1));
+        let part = |index| Some(Selected::Part(index));
+        assert_eq!(grab(&one, 4.02), (Some(Edge::Start), part(1)));
+        assert_eq!(grab(&one, 9.98), (Some(Edge::End), part(1)));
+        assert_eq!(grab(&one, 0.02), (Some(Edge::Whole), part(0)));
+        // Several things at once only move.
+        let both = Timeline {
+            also: &[Selected::Part(0)],
+            ..one
+        };
+        assert_eq!(grab(&both, 9.98), (Some(Edge::Whole), part(1)));
+        let exporting = Timeline {
+            editable: false,
+            ..one
+        };
+        assert_eq!(grab(&exporting, 2.0), (None, part(0)));
+        assert_eq!(one.grab(at(2.0, 5.0), scale), (None, None), "the ruler");
+    }
+
+    #[test]
+    fn a_press_becomes_a_drag_only_when_the_pointer_travels() {
+        let project = project();
+        let line = line(&project, Selected::Part(0));
+        let film = lanes(&project)[1].top + 10.0;
+        let mut touch = Touch::default();
+        let (from, near, far) = (at(2.0, film), at(2.04, film), at(6.0, film));
+        assert!(send(&line, &mut touch, PRESS, from).is_none());
+        assert!(send(&line, &mut touch, moved(near), near).is_none());
+        let click = send(&line, &mut touch, RELEASE, near);
+        assert!(
+            matches!(click, Some(Message::StudioClick(Selected::Part(0), time)) if time.abs_diff(2 * S) < S / 1000)
+        );
+        send(&line, &mut touch, PRESS, from);
+        let Some(Message::StudioDrag(Some(draft))) = send(&line, &mut touch, moved(far), far)
+        else {
+            panic!("no drag");
+        };
+        assert_eq!(draft.order, [1, 0]);
+        // Escape ends it, and letting go afterwards does nothing.
+        let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Escape),
+            modified_key: keyboard::Key::Named(Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let cancelled = send(&line, &mut touch, escape, far);
+        assert!(matches!(cancelled, Some(Message::StudioDrag(None))));
+        assert!(send(&line, &mut touch, RELEASE, far).is_none());
+        // With Ctrl it is added to what is selected instead.
+        let adding = Timeline {
+            modifiers: keyboard::Modifiers::COMMAND,
+            ..line
+        };
+        let added = send(&adding, &mut touch, PRESS, far);
+        assert!(matches!(
+            added,
+            Some(Message::StudioAlso(Selected::Part(1)))
+        ));
+        assert!(touch.held.is_none());
+    }
+
+    #[test]
+    fn alt_and_the_switch_turn_snapping_off() {
+        let project = project();
+        let title = Selected::Overlay(0);
+        let line = Timeline {
+            playhead: 5 * S,
+            ..line(&project, title)
+        };
+        let scale = Scale {
+            span: 10.0 * S as f64,
+            width: AREA.width,
+        };
+        let grip = Grip {
+            target: title,
+            edge: Edge::Whole,
+            at: 2 * S,
+        };
+        // Its end comes to 4.95 seconds, five pixels before the playhead.
+        let end = |line: &Timeline<'_>| {
+            let draft = line.dragged(grip, at(3.95, 0.0).x, scale);
+            span(&draft.project, title).unwrap().1
+        };
+        assert_eq!(end(&line), 5 * S);
+        let alt = Timeline {
+            modifiers: keyboard::Modifiers::ALT,
+            ..line
+        };
+        assert!(end(&alt).abs_diff(4_950_000_000) < S / 1000);
+        let off = Project {
+            snap: false,
+            ..project.clone()
+        };
+        let off = Timeline {
+            project: &off,
+            ..line
+        };
+        assert!(end(&off) < 5 * S);
+    }
+
+    #[test]
+    fn neighbours_glide_while_what_is_held_follows_at_once() {
+        let project = project();
+        let before = line(&project, Selected::Part(0));
+        let start = Instant::now();
+        let later = |ms| start + std::time::Duration::from_millis(ms);
+        let mut motion = Motion::default();
+        assert!(!motion.follow(&before, start), "at rest it draws nothing");
+        let grip = Grip {
+            target: Selected::Part(0),
+            edge: Edge::Whole,
+            at: S,
+        };
+        let draft = edit::drag(
+            &project,
+            &[Selected::Part(0)],
+            grip,
+            6 * S as i64,
+            &Rules {
+                reach: 0,
+                playhead: 0,
+                music_ns: 0,
+            },
+        );
+        let during = Timeline {
+            draft: Some(&draft),
+            ..before
+        };
+        assert!(motion.follow(&during, start));
+        assert!(motion.follow(&during, later(60)));
+        assert_eq!(motion.starts[0].value, 5.0, "held");
+        let neighbour = motion.starts[1].value;
+        assert!(neighbour > 0.0 && neighbour < 4.0, "{neighbour}");
+        // Let go: every part goes on from where it was seen, under its new number.
+        let landed = (1, draft.order.clone());
+        let after = Timeline {
+            project: &draft.project,
+            landed: &landed,
+            ..before
+        };
+        assert!(motion.follow(&after, later(60)));
+        assert_eq!(motion.starts[1].value, 5.0);
+        assert!((motion.starts[0].value - neighbour).abs() < 0.01);
+        assert!(!(0..60).fold(true, |_, step| motion.follow(&after, later(76 + step * 16))));
+        assert_eq!((motion.starts[0].value, motion.starts[1].value), (0.0, 6.0));
+    }
+
+    #[test]
+    fn a_drag_near_the_side_scrolls_only_if_there_is_more() {
+        let project = project();
+        let line = Timeline {
+            view: (200.0, 400.0),
+            ..line(&project, Selected::Part(0))
+        };
+        assert_eq!(line.pull(400.0, 1000.0), 0.0);
+        assert!(line.pull(595.0, 1000.0) > 0.0);
+        assert!(line.pull(205.0, 1000.0) < 0.0);
+        assert_eq!(line.pull(5000.0, 1000.0), SCROLL);
+        assert_eq!(line.pull(595.0, 600.0), 0.0, "this is the end");
+    }
+
+    #[test]
+    fn a_corner_keeps_the_shape_and_the_opposite_corner() {
+        let video = Rectangle::new(Point::new(100.0, 0.0), Size::new(1000.0, 600.0));
+        let area = Rectangle::new(Point::new(300.0, 200.0), Size::new(200.0, 100.0));
+        let (larger, factor) = resized(area, (true, true), Point::new(700.0, 400.0), video);
+        assert_eq!(
+            (larger.position(), larger.size()),
+            (area.position(), Size::new(400.0, 200.0))
+        );
+        assert_eq!(factor, 2.0);
+        let (larger, _) = resized(area, (false, false), Point::new(100.0, 100.0), video);
+        assert_eq!((larger.x, larger.y, larger.width), (100.0, 100.0, 400.0));
+        // The top left corner cannot leave the video, and nothing disappears.
+        let (most, _) = resized(area, (false, false), Point::new(-900.0, -900.0), video);
+        assert!((most.x - 100.0).abs() < 0.01 && most.y >= 0.0, "{most:?}");
+        let (least, _) = resized(area, (true, true), Point::new(0.0, 0.0), video);
+        assert!((least.width - 12.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn exported_text_lies_where_the_preview_shows_it() {
+        for font in style::FONT_FILES {
+            let mut system = iced::advanced::graphics::text::font_system()
+                .write()
+                .unwrap();
+            system.load_font(font.into());
+        }
+        let run = |args: Vec<String>| {
+            let mut command = tokio::process::Command::new("ffmpeg");
+            command.args(["-v", "error"]).args(args);
+            let limit = std::time::Duration::from_secs(20);
+            let output = crate::platform::media_output(&mut command, limit).unwrap();
+            assert!(output.status.success(), "{output:?}");
+            output.stdout
+        };
+        let dir = std::env::temp_dir().join(format!("lith-text-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let media = dir.join("clip.mp4");
+        let black = "-f lavfi -i color=black:s=640x360:r=30:d=2 -c:v libx264 -pix_fmt yuv420p";
+        let mut args: Vec<String> = black.split(' ').map(Into::into).collect();
+        args.push(media.to_string_lossy().into());
+        run(args);
+        let text = "Clutch win\nHello";
+        let mut project = project();
+        project.media = media;
+        project.duration_ns = 2 * S;
+        // It starts half a second late, which must be black, and text counts from the start.
+        project.magnet = false;
+        project.clips = vec![TimelineClip {
+            position_ns: S / 2,
+            source_in_ns: 0,
+            source_out_ns: 2 * S,
+        }];
+        project.creative.overlays = vec![Overlay::Text(TextOverlay {
+            text: text.into(),
+            start_ns: S,
+            end_ns: 2 * S,
+            x: 1000,
+            y: 2000,
+            font_size: 60,
+        })];
+        let exported = crate::studio::render(&project, &|_| {}).unwrap();
+        let frame = |at: &str| {
+            let path = exported.to_string_lossy();
+            let args = ["-ss", at, "-i", &path, "-frames:v", "1", "-f", "rawvideo"];
+            let args = args.into_iter().chain(["-pix_fmt", "gray", "-"]);
+            run(args.map(Into::into).collect())
+        };
+        let bright = |frame: &[u8]| -> Vec<(usize, usize)> {
+            assert_eq!(frame.len(), 640 * 360);
+            let lit = frame.iter().enumerate().filter(|(_, value)| **value > 90);
+            lit.map(|(at, _)| (at % 640, at / 640)).collect()
+        };
+        assert!(bright(&frame("0.7")).is_empty());
+        let lit = bright(&frame("1.5"));
+        let side = |pick: fn(&(usize, usize)) -> usize| {
+            let values = lit.iter().map(pick);
+            (
+                values.clone().min().unwrap() as f32,
+                values.max().unwrap() as f32,
+            )
+        };
+        let ((left, right), (top, bottom)) = (side(|at| at.0), side(|at| at.1));
+        let size = measure(text, 60.0);
+        // Letters keep a little air inside their box, about four pixels after this last one.
+        assert!((left - 64.0).abs() < 6.0, "left {left}");
+        assert!(
+            (right - 64.0 - size.width).abs() < 8.0,
+            "right {right}, {size:?}"
+        );
+        // Capitals are 0.7 high, and the second line's letters stand on its baseline.
+        let baseline = 72.0 + 60.0 * 0.9925;
+        assert!((top - (baseline - 42.0)).abs() < 5.0, "top {top}");
+        assert!((bottom - (baseline + 78.0)).abs() < 4.0, "bottom {bottom}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn overlays_line_up_with_the_middle_and_the_sides() {
+        let video = (100.0, 1000.0);
+        assert_eq!(line_up(503.0, 200.0, video), (500.0, Some(600.0)));
+        assert_eq!(line_up(96.0, 200.0, video), (100.0, Some(100.0)));
+        assert_eq!(line_up(895.0, 200.0, video), (900.0, Some(1100.0)));
+        assert_eq!(line_up(700.0, 200.0, video), (700.0, None));
     }
 
     #[test]
@@ -1146,6 +1768,7 @@ mod tests {
             pictures: &Default::default(),
             rendered: false,
             editable: true,
+            snap: true,
         };
         let video = placement.picture(Size::new(1600.0, 900.0));
         assert_eq!((video.x, video.y, video.width), (350.0, 0.0, 900.0));

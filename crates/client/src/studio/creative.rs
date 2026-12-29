@@ -6,6 +6,13 @@ const MAX_OVERLAYS: usize = 16;
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_CREATIVE_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const NORMALIZED: u16 = 10_000;
+/// The window draws text in this font, so exported text looks the same everywhere.
+const FONT: &[u8] = include_bytes!("../../assets/fonts/Rubik-Regular.ttf");
+const FONT_FILE: &str = "creative-font.ttf";
+/// Where the window puts the first baseline and how far apart it puts lines, in font sizes.
+/// Rubik's own lines are 1.185 high, of which 0.935 lie above the baseline.
+const BASELINE: f64 = (1.3 - 1.185) / 2.0 + 0.935;
+const LINE_SPACING: f64 = 1.3 - 1.185;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Creative {
@@ -175,6 +182,9 @@ impl Creative {
                 files.push(filename);
             }
         }
+        if !files.is_empty() {
+            fs::write(scratch.join(FONT_FILE), FONT).map_err(|error| error.to_string())?;
+        }
         Ok(files)
     }
 
@@ -211,9 +221,11 @@ impl Creative {
                     image_input += 1;
                 }
                 Overlay::Text(text) => filters.push(format!(
-                    "[{video}]drawtext=textfile=creative-text-{index}.txt:expansion=none:x=w*{}:y=h*{}:fontsize={}:fontcolor=white:enable='between(t,{:.9},{:.9})'[{next}]",
+                    "[{video}]drawtext=textfile=creative-text-{index}.txt:expansion=none:fontfile={FONT_FILE}:x=w*{}:y=h*{}+{:.3}-max_glyph_a:line_spacing={:.0}:fontsize={}:fontcolor=white:enable='between(t,{:.9},{:.9})'[{next}]",
                     f64::from(text.x) / f64::from(NORMALIZED),
                     f64::from(text.y) / f64::from(NORMALIZED),
+                    BASELINE * f64::from(text.font_size),
+                    LINE_SPACING * f64::from(text.font_size),
                     text.font_size,
                     text.start_ns as f64 / 1e9,
                     text.end_ns as f64 / 1e9,

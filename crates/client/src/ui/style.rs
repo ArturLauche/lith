@@ -191,6 +191,16 @@ icon!(
     r##"<circle cx="9.800" cy="9.800" r="5.800"/><path d="M14.200 14.200L18.500 18.500"/>"##
 );
 icon!(
+    MAGNET,
+    "0 0 22 22",
+    r##"<path d="M4.500 4v7a6.500 6.500 0 0 0 13 0V4h-4v7a2.500 2.500 0 0 1-5 0V4zM4.500 7.800h4M13.500 7.800h4"/>"##
+);
+icon!(
+    SNAP,
+    "0 0 22 22",
+    r##"<path d="M11 3v16M2.500 11h5M5.500 8.500L8 11l-2.500 2.500M19.500 11h-5M16.500 8.500L14 11l2.500 2.500"/>"##
+);
+icon!(
     SCISSORS,
     "0 0 22 22",
     r##"<circle cx="6" cy="6" r="2.400"/><circle cx="6" cy="16" r="2.400"/><path d="M8 7.400L18.500 15.500M8 14.600L18.500 6.500"/>"##
@@ -547,6 +557,34 @@ pub fn icon_button<'a>(
         .width(CONTROL)
         .height(CONTROL)
         .style(quiet)
+        .on_press_maybe(message),
+        label,
+        tooltip::Position::Bottom,
+    )
+}
+
+/// An icon that stays pressed while something is on.
+pub fn icon_switch<'a>(
+    data: &'static [u8],
+    on: bool,
+    label: &'static str,
+    message: Option<Message>,
+) -> Element<'a, Message> {
+    let color = match (message.is_some(), on) {
+        (false, _) => disabled,
+        (true, true) => accent,
+        (true, false) => muted,
+    };
+    tip(
+        controls::button(
+            container(icon(data, ICON, color))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+        .padding(0)
+        .width(CONTROL)
+        .height(CONTROL)
+        .style(if on { secondary } else { quiet })
         .on_press_maybe(message),
         label,
         tooltip::Position::Bottom,

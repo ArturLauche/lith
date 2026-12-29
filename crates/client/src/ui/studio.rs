@@ -6,6 +6,7 @@ use super::timeline::{self, LAST_FRAME, LaneKind, Placement, Selected, Timeline,
 use super::{App, Message, Tab, blocking, clips, library, style};
 use crate::desktop::{self, FileKind};
 use crate::studio::creative::{BackgroundAudio, ImageOverlay, Overlay, TextOverlay};
+use crate::studio::edit::{Draft, History};
 use crate::studio::playback::{PreviewPlayer, PreviewState};
 use crate::studio::{Project, WAVEFORM_HEIGHT, WAVEFORM_WIDTH};
 use iced::widget::image::Handle;
@@ -20,7 +21,9 @@ use std::time::{Duration, Instant};
 
 const INSPECTOR: f32 = 272.0;
 const HEADS: f32 = 118.0;
-const HISTORY: usize = 50;
+/// How long the pointer rests before the exact frame at a trimmed edge is decoded.
+const REST: Duration = Duration::from_millis(150);
+const LANES: &str = "studio-lanes";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Adding {
@@ -50,8 +53,16 @@ pub(super) struct Studio {
     pub project: Option<Project>,
     pub loading: bool,
     pub selected: Selected,
+    /// More that moves, and goes, together with what is selected.
+    also: Vec<Selected>,
+    /// What the project would become if the pointer let go now.
+    pub draft: Option<Box<Draft>>,
+    /// Counts drags that were kept, with the order that the last one gave the parts.
+    landed: (u64, Vec<usize>),
     pub playhead: u64,
     pub zoom: f32,
+    /// How far the timeline is scrolled to the side.
+    scrolled: f32,
     /// The source frame under the playhead.
     pub preview: Option<Result<library::Preview, String>>,
     pub film: Vec<Handle>,
@@ -68,10 +79,7 @@ pub(super) struct Studio {
     player_generation: u64,
     pub preparing: bool,
     prepare_again: bool,
-    undo: Vec<Project>,
-    redo: Vec<Project>,
-    /// The last change, so that dragging a slider is undone in one step.
-    last_change: Option<(Selected, std::mem::Discriminant<Change>)>,
+    history: History<(Selected, std::mem::Discriminant<Change>)>,
     /// The project as it was last written, or last failed to be written.
     kept: Option<Project>,
     pub kept_at: Instant,
@@ -86,8 +94,12 @@ impl Default for Studio {
             project: None,
             loading: false,
             selected: Selected::Part(0),
+            also: Vec::new(),
+            draft: None,
+            landed: (0, Vec::new()),
             playhead: 0,
             zoom: 1.0,
+            scrolled: 0.0,
             preview: None,
             film: Vec::new(),
             waves: Vec::new(),
@@ -102,9 +114,7 @@ impl Default for Studio {
             player_generation: 0,
             preparing: false,
             prepare_again: false,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            last_change: None,
+            history: History::default(),
             kept: None,
             kept_at: Instant::now(),
             save_error: None,
@@ -115,15 +125,65 @@ impl Default for Studio {
 }
 
 impl Studio {
+    /// The project as it looks right now, also in the middle of a drag.
+    fn shown(&self) -> Option<&Project> {
+        match &self.draft {
+            Some(draft) => Some(&draft.project),
+            None => self.project.as_ref(),
+        }
+    }
+
     fn duration(&self) -> u64 {
-        self.project
+        self.shown().map_or(0, Project::timeline_duration_ns)
+    }
+
+    /// The selected thing, by its place in what is shown.
+    fn selected(&self) -> Selected {
+        self.draft
             .as_ref()
-            .map_or(0, Project::timeline_duration_ns)
+            .and_then(|draft| draft.selected.first().copied())
+            .unwrap_or(self.selected)
+    }
+
+    /// Keep the playhead on the picture it shows when a part is trimmed, or at the cut if that
+    /// picture is gone.
+    fn follow_trim(&mut self, after: &Project, index: usize) {
+        let clips = self.project.as_ref().map(|project| &project.clips);
+        let (Some(before), Some(after)) = (
+            clips.and_then(|clips| clips.get(index)),
+            after.clips.get(index),
+        ) else {
+            return;
+        };
+        if let Some(offset) = self.playhead.checked_sub(before.position_ns)
+            && offset < before.length_ns()
+        {
+            let last = after.source_out_ns.saturating_sub(LAST_FRAME);
+            let kept = (before.source_in_ns + offset)
+                .clamp(after.source_in_ns, last.max(after.source_in_ns));
+            self.playhead = after.position_ns + kept - after.source_in_ns;
+        }
+    }
+
+    /// The nearest picture of the film strip, until the exact frame is decoded.
+    fn rough(&self, source_ns: u64) -> Option<library::Preview> {
+        let project = self.project.as_ref()?;
+        let place = source_ns as f64 / project.duration_ns.max(1) as f64;
+        let index = (place * self.film.len() as f64) as usize;
+        Some(library::Preview {
+            image: self
+                .film
+                .get(index.min(self.film.len().checked_sub(1)?))?
+                .clone(),
+            info: String::new(),
+            seconds: None,
+            size: Some(self.video()),
+        })
     }
 
     /// The part under the playhead and the source time shown there.
     fn part(&self) -> Option<(usize, u64)> {
-        let clips = &self.project.as_ref()?.clips;
+        let clips = &self.shown()?.clips;
         clips.iter().enumerate().find_map(|(index, clip)| {
             let offset = self.playhead.checked_sub(clip.position_ns)?;
             let source = clip.source_in_ns + offset;
@@ -158,14 +218,6 @@ impl Studio {
             .as_ref()
             .filter(|project| self.kept.as_ref() != Some(project))
             .cloned()
-    }
-
-    fn remember(&mut self, previous: Project) {
-        self.undo.push(previous);
-        if self.undo.len() > HISTORY {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
     }
 }
 
@@ -228,8 +280,7 @@ impl App {
                 if project == previous {
                     return Task::none();
                 }
-                self.studio.remember(previous);
-                self.studio.last_change = None;
+                self.studio.history.remember(previous);
                 self.show_project(project, selected)
             }
             Err(error) => {
@@ -242,6 +293,7 @@ impl App {
     fn show_project(&mut self, project: Project, selected: Selected) -> Task<Message> {
         let studio = &mut self.studio;
         let creative = &project.creative;
+        studio.also.clear();
         studio.selected = match selected {
             Selected::Overlay(index) if index < creative.overlays.len() => selected,
             Selected::Music if creative.background_audio.is_some() => selected,
@@ -355,10 +407,125 @@ impl App {
                 self.studio.playhead = time.min(last);
                 self.studio.seeking = true;
                 if let Some(selected) = select {
+                    self.studio.also.clear();
                     self.studio.selected = selected;
                 }
             }
-            Message::StudioSelect(selected) => self.studio.selected = selected,
+            Message::StudioSelect(selected) => {
+                self.studio.also.clear();
+                self.studio.selected = selected;
+            }
+            Message::StudioAlso(target) => {
+                let studio = &mut self.studio;
+                if let Some(index) = studio.also.iter().position(|other| *other == target) {
+                    studio.also.remove(index);
+                } else if studio.selected != target {
+                    // Sound has no place of its own that could move.
+                    if !matches!(studio.selected, Selected::Sound(_)) {
+                        studio.also.push(studio.selected);
+                    }
+                    studio.selected = target;
+                } else if let Some(other) = studio.also.pop() {
+                    studio.selected = other;
+                }
+            }
+            Message::StudioClick(selected, time) => {
+                self.studio.also.clear();
+                self.studio.selected = selected;
+                if matches!(selected, Selected::Part(_)) {
+                    let last = self.studio.duration().saturating_sub(LAST_FRAME);
+                    self.studio.playhead = time.min(last);
+                    return self.update_studio(Message::StudioSeekReleased);
+                }
+            }
+            Message::StudioDrag(draft) if self.studio.progress.is_none() => {
+                let studio = &mut self.studio;
+                let frame =
+                    |draft: &Option<Box<Draft>>| draft.as_ref().and_then(|draft| draft.frame);
+                let before = frame(&studio.draft);
+                studio.draft = draft;
+                match frame(&studio.draft) {
+                    Some(source) if before != Some(source) => {
+                        if studio.player.is_some() || studio.preparing {
+                            // The prepared video would hide the frame at the edge.
+                            studio.stop();
+                        }
+                        studio.generation += 1;
+                        if let Some(rough) = studio.rough(source) {
+                            studio.preview = Some(Ok(rough));
+                        }
+                        let generation = studio.generation;
+                        return Task::perform(
+                            async { tokio::time::sleep(REST).await },
+                            move |()| Message::StudioRest(generation, source),
+                        );
+                    }
+                    None if before.is_some() => {
+                        return self.update_studio(Message::StudioSeekReleased);
+                    }
+                    _ => {}
+                }
+            }
+            Message::StudioRest(generation, source) if generation == self.studio.generation => {
+                if let (Some(_), Some(project)) = (&self.studio.draft, &self.studio.project) {
+                    let path = project.media.clone();
+                    return blocking(
+                        move || library::preview_at(&path, source),
+                        move |result| Message::StudioPreviewed(generation, result),
+                    );
+                }
+            }
+            Message::StudioDrop => {
+                let Some(draft) = self.studio.draft.take() else {
+                    return Task::none();
+                };
+                let Draft {
+                    project,
+                    mut selected,
+                    order,
+                    frame,
+                    ..
+                } = *draft;
+                if self.studio.progress.is_some() || self.studio.project.as_ref() == Some(&project)
+                {
+                    // Nothing changed, so show the playhead's own frame again.
+                    return if frame.is_some() {
+                        self.update_studio(Message::StudioSeekReleased)
+                    } else {
+                        Task::none()
+                    };
+                }
+                if let (Some(_), Some(Selected::Part(index))) = (frame, selected.first()) {
+                    self.studio.follow_trim(&project, *index);
+                }
+                self.studio.landed = (self.studio.landed.0 + 1, order);
+                let first = selected.remove(0);
+                let shown = self.edit_project(|edited| {
+                    *edited = project;
+                    Ok(first)
+                });
+                self.studio.also = selected;
+                return shown;
+            }
+            Message::StudioScroll(step) => {
+                return iced::widget::operation::scroll_by(
+                    LANES,
+                    iced::widget::operation::AbsoluteOffset { x: step, y: 0.0 },
+                );
+            }
+            Message::StudioScrolled(offset) => self.studio.scrolled = offset,
+            Message::StudioMagnet(on) => {
+                let selected = self.studio.selected;
+                return self.edit_project(|project| {
+                    project.set_magnet(on)?;
+                    Ok(selected)
+                });
+            }
+            Message::StudioSnap(on) => {
+                if let Some(project) = &mut self.studio.project {
+                    project.snap = on;
+                }
+            }
             Message::StudioSkip(forward) => {
                 let Some(project) = &self.studio.project else {
                     return Task::none();
@@ -473,68 +640,62 @@ impl App {
                 }
             }
             Message::StudioDelete => {
-                let selected = self.studio.selected;
+                let mut all = std::mem::take(&mut self.studio.also);
+                all.push(self.studio.selected);
+                // From the back, so that the ones before keep their places.
+                all.sort_by_key(|item| match item {
+                    Selected::Part(index) | Selected::Overlay(index) => std::cmp::Reverse(*index),
+                    _ => std::cmp::Reverse(0),
+                });
                 return self.edit_project(|project| {
-                    match selected {
-                        Selected::Part(index) => {
-                            project.cut(index)?;
-                            return Ok(Selected::Part(index));
+                    let mut next = Selected::Part(0);
+                    for item in all {
+                        match item {
+                            Selected::Part(index) => {
+                                project.cut(index)?;
+                                next = item;
+                            }
+                            Selected::Overlay(index) if index < project.creative.overlays.len() => {
+                                project.creative.overlays.remove(index);
+                            }
+                            Selected::Music => project.creative.background_audio = None,
+                            _ => return Err("Sound cannot be removed, but you can mute it.".into()),
                         }
-                        Selected::Overlay(index) if index < project.creative.overlays.len() => {
-                            project.creative.overlays.remove(index);
-                        }
-                        Selected::Music => project.creative.background_audio = None,
-                        _ => return Err("Sound cannot be removed, but you can mute it.".into()),
                     }
-                    Ok(Selected::Part(0))
+                    Ok(next)
                 });
             }
-            Message::StudioMovePart(offset) => {
+            Message::StudioMovePart(later) => {
                 if let Selected::Part(index) = self.studio.selected {
-                    return self.edit_project(|project| {
-                        project.reorder(index, offset).map(Selected::Part)
-                    });
+                    return self
+                        .edit_project(|project| project.reorder(index, later).map(Selected::Part));
                 }
             }
-            Message::StudioUndo if self.studio.progress.is_none() => {
-                if let (Some(current), Some(previous)) =
-                    (self.studio.project.clone(), self.studio.undo.pop())
-                {
-                    self.studio.redo.push(current);
-                    self.studio.last_change = None;
-                    return self.show_project(previous, self.studio.selected);
-                }
-            }
-            Message::StudioRedo if self.studio.progress.is_none() => {
-                if let (Some(current), Some(next)) =
-                    (self.studio.project.clone(), self.studio.redo.pop())
-                {
-                    self.studio.undo.push(current);
-                    self.studio.last_change = None;
-                    return self.show_project(next, self.studio.selected);
+            Message::StudioUndo | Message::StudioRedo if self.studio.progress.is_none() => {
+                if let Some(current) = &self.studio.project {
+                    let history = &mut self.studio.history;
+                    let project = if matches!(message, Message::StudioUndo) {
+                        history.undo(current)
+                    } else {
+                        history.redo(current)
+                    };
+                    if let Some(project) = project {
+                        return self.show_project(project, self.studio.selected);
+                    }
                 }
             }
             Message::StudioTrim(index, start, end) => {
-                let before = self
-                    .studio
-                    .project
-                    .as_ref()
-                    .and_then(|project| project.clips.get(index).cloned());
-                let Some(before) = before else {
+                let Some(mut project) = self.studio.project.clone() else {
                     return Task::none();
                 };
-                // Stay on the same picture, or at the cut if that picture is gone.
-                if let Some(offset) = self.studio.playhead.checked_sub(before.position_ns) {
-                    let source = before.source_in_ns + offset;
-                    if source < before.source_out_ns {
-                        let kept = source.clamp(start, end.saturating_sub(LAST_FRAME).max(start));
-                        self.studio.playhead = before.position_ns + kept - start;
-                    }
+                if let Err(error) = project.trim(index, start, end) {
+                    self.notice = error;
+                    return Task::none();
                 }
-                return self.edit_project(|project| {
-                    project
-                        .trim(index, start, end)
-                        .map(|()| Selected::Part(index))
+                self.studio.follow_trim(&project, index);
+                return self.edit_project(|edited| {
+                    *edited = project;
+                    Ok(Selected::Part(index))
                 });
             }
             Message::StudioTrimHere(start) => {
@@ -566,42 +727,24 @@ impl App {
                     }
                 }
             }
-            Message::StudioSpan(target, start, end) => {
-                let music_ns = self.studio.music_ns.unwrap_or(u64::MAX);
-                return self.edit_project(|project| {
-                    match target {
-                        Selected::Overlay(index) => {
-                            match project.creative.overlays.get_mut(index) {
-                                Some(Overlay::Image(image)) => {
-                                    (image.start_ns, image.end_ns) = (start, end);
-                                }
-                                Some(Overlay::Text(title)) => {
-                                    (title.start_ns, title.end_ns) = (start, end);
-                                }
-                                None => {}
-                            }
-                        }
-                        Selected::Music => {
-                            if let Some(audio) = &mut project.creative.background_audio {
-                                place_music(audio, start, end, music_ns);
-                            }
-                        }
-                        _ => {}
-                    }
-                    Ok(target)
-                });
-            }
-            Message::StudioPlace(index, x, y) if self.studio.progress.is_none() => {
+            Message::StudioPlace(index, x, y, size) if self.studio.progress.is_none() => {
                 // One drag is one step to undo.
                 let moving = std::mem::discriminant(&Change::Text(String::new()));
                 return self.change(Selected::Overlay(index), moving, |project| {
                     match project.creative.overlays.get_mut(index) {
-                        Some(Overlay::Image(image)) => (image.x, image.y) = (x, y),
-                        Some(Overlay::Text(title)) => (title.x, title.y) = (x, y),
+                        Some(Overlay::Image(image)) => {
+                            (image.x, image.y) = (x, y);
+                            image.width = size.unwrap_or(image.width).clamp(1, 10_000);
+                        }
+                        Some(Overlay::Text(title)) => {
+                            (title.x, title.y) = (x, y);
+                            title.font_size = size.unwrap_or(title.font_size).clamp(1, 512);
+                        }
                         None => {}
                     }
                 });
             }
+            Message::StudioPlaced => self.studio.history.settle(),
             Message::StudioChange(change) if self.studio.progress.is_none() => {
                 let selected = self.studio.selected;
                 let height = self.studio.video().1;
@@ -624,7 +767,7 @@ impl App {
                 let (now, words) = (self.studio.playhead, "Your text");
                 return self.edit_project(|project| {
                     let font_size = (height * 9 / 100).clamp(12, 512) as u16;
-                    let length = words.len() as f32 * f32::from(font_size) * 0.55;
+                    let length = timeline::measure(words, f32::from(font_size)).width;
                     let left = (1.0 - length / width as f32).max(0.0) / 2.0;
                     let end = project.timeline_duration_ns();
                     let overlays = &mut project.creative.overlays;
@@ -752,10 +895,9 @@ impl App {
         let Some(previous) = self.studio.project.clone() else {
             return Task::none();
         };
-        if self.studio.last_change != Some((selected, kind)) {
-            self.studio.remember(previous);
-            self.studio.last_change = Some((selected, kind));
-        }
+        self.studio
+            .history
+            .remember_once(&previous, (selected, kind));
         if let Some(project) = &mut self.studio.project {
             change(project);
         }
@@ -768,7 +910,7 @@ impl App {
     }
 
     pub(super) fn studio_view(&self) -> Element<'_, Message> {
-        let Some(project) = &self.studio.project else {
+        let Some(project) = self.studio.shown() else {
             return column![
                 style::action("Back to clips", style::secondary).on_press(Message::StudioBack),
                 style::title(if self.studio.loading {
@@ -796,7 +938,7 @@ impl App {
             .clip(true)
             .style(style::stage);
         // What it shows slides in whenever something else is selected.
-        let kind = match self.studio.selected {
+        let kind = match self.studio.selected() {
             Selected::Part(_) => 0,
             Selected::Sound(_) => 1,
             Selected::Overlay(index) => 8 + index as u64,
@@ -870,13 +1012,13 @@ impl App {
                 style::UNDO,
                 "Undo (Ctrl+Z)",
                 style::body,
-                (idle && !self.studio.undo.is_empty()).then_some(Message::StudioUndo),
+                (idle && !!self.studio.history.can_undo()).then_some(Message::StudioUndo),
             ),
             style::icon_button(
                 style::REDO,
                 "Redo (Ctrl+Shift+Z)",
                 style::body,
-                (idle && !self.studio.redo.is_empty()).then_some(Message::StudioRedo),
+                (idle && !!self.studio.history.can_redo()).then_some(Message::StudioRedo),
             ),
         ]
         .spacing(10)
@@ -934,16 +1076,19 @@ impl App {
                 .height(Length::Fill)
                 .into(),
             (None, Some(Err(error))) => message(format!("No preview: {error}")),
+            // Nothing is there between parts, and it stays black in the video as well.
+            (None, None) if studio.part().is_none() => space().into(),
             (None, None) => message("Loading picture…".into()),
         };
         let placement = Placement {
             project,
             playhead: studio.playhead,
-            selected: studio.selected,
+            selected: studio.selected(),
             video: studio.video(),
             pictures: &studio.pictures,
             rendered: frame.is_some(),
             editable: studio.progress.is_none(),
+            snap: project.snap && !self.modifiers.alt(),
         }
         .view();
         let mut layers = stack![picture, placement];
@@ -988,7 +1133,17 @@ impl App {
                 (enabled && idle).then_some(message),
             )
         };
-        let removable = match studio.selected {
+        let project = studio.shown();
+        let switch =
+            |icon, on: bool, yes: &'static str, no: &'static str, message: fn(bool) -> Message| {
+                style::icon_switch(
+                    icon,
+                    on,
+                    if on { yes } else { no },
+                    idle.then(|| message(!on)),
+                )
+            };
+        let removable = match studio.selected() {
             Selected::Part(_) => studio
                 .project
                 .as_ref()
@@ -1020,6 +1175,20 @@ impl App {
                 "Remove what is selected (Delete)",
                 removable,
                 Message::StudioDelete
+            ),
+            switch(
+                style::MAGNET,
+                project.is_some_and(|project| project.magnet),
+                "Magnet is on: parts stick together (M)",
+                "Magnet is off: parts stay where you drop them (M)",
+                Message::StudioMagnet,
+            ),
+            switch(
+                style::SNAP,
+                project.is_some_and(|project| project.snap),
+                "Snapping is on, hold Alt to pause it (N)",
+                "Snapping is off (N)",
+                Message::StudioSnap,
             ),
         ]
         .spacing(2);
@@ -1131,15 +1300,23 @@ impl App {
         let studio = &self.studio;
         let visible = width - HEADS - 24.0;
         let lanes = Timeline {
-            project,
+            project: studio.project.as_ref().unwrap_or(project),
+            draft: studio.draft.as_deref(),
+            landed: &studio.landed,
             film: &studio.film,
             waves: &studio.waves,
             selected: studio.selected,
+            also: &studio.also,
             playhead: studio.playhead,
+            music_ns: studio.music_ns.unwrap_or(u64::MAX),
             editable: studio.progress.is_none(),
+            modifiers: self.modifiers,
+            view: (studio.scrolled, visible),
         }
         .view(visible * studio.zoom);
         let lanes = style::scroll(lanes)
+            .id(LANES)
+            .on_scroll(|view| Message::StudioScrolled(view.absolute_offset().x))
             .direction(Direction::Horizontal(if studio.zoom > 1.0 {
                 style::scrollbar()
             } else {
@@ -1282,7 +1459,18 @@ impl App {
                 .on_press_maybe(idle.then_some(Message::StudioDelete))
         };
         let seconds = |ns: u64| ns as f64 / 1e9;
-        match self.studio.selected {
+        if !self.studio.also.is_empty() {
+            return column![
+                heading(
+                    format!("{} selected", self.studio.also.len() + 1),
+                    "Drag one of them to move all of them.".into(),
+                ),
+                remove("Remove them"),
+            ]
+            .spacing(18)
+            .into();
+        }
+        match self.studio.selected() {
             Selected::Part(index) => {
                 let Some(clip) = project.clips.get(index) else {
                     return space().into();
@@ -1303,11 +1491,11 @@ impl App {
                 ]
                 .spacing(18);
                 if count > 1 {
-                    let order = |icon, label: &'static str, offset: isize, able: bool| {
+                    let order = |icon, label: &'static str, later: bool, able: bool| {
                         style::tip(
                             style::wide_icon_action(icon, style::secondary, style::body)
                                 .on_press_maybe(
-                                    (idle && able).then_some(Message::StudioMovePart(offset)),
+                                    (idle && able).then_some(Message::StudioMovePart(later)),
                                 ),
                             label,
                             Position::Top,
@@ -1316,8 +1504,8 @@ impl App {
                     panel = panel
                         .push(
                             row![
-                                order(style::LEFT, "Move earlier", -1, index > 0),
-                                order(style::RIGHT, "Move later", 1, index + 1 < count),
+                                order(style::LEFT, "Move earlier", false, index > 0),
+                                order(style::RIGHT, "Move later", true, index + 1 < count),
                             ]
                             .spacing(style::NEAR),
                         )
@@ -1364,7 +1552,8 @@ impl App {
                     column![
                         heading(
                             "Text".into(),
-                            "Drag it on the video to place it.".to_owned()
+                            "Drag it on the video to place it, and its corners to resize it."
+                                .to_owned()
                         ),
                         style::input("Your text", &title.text).on_input_maybe(
                             idle.then_some(|text| Message::StudioChange(Change::Text(text)))
@@ -1380,7 +1569,8 @@ impl App {
                 Some(Overlay::Image(picture)) => column![
                     heading(
                         "Picture".into(),
-                        "Drag it on the video to place it.".to_owned()
+                        "Drag it on the video to place it, and its corners to resize it."
+                            .to_owned()
                     ),
                     slider(
                         "Size",
@@ -1467,24 +1657,6 @@ fn stepper<'a>(label: &'static str, value: f64, start: bool, idle: bool) -> Elem
     .into()
 }
 
-/// Move music, or cut its start or end, without running past the file.
-fn place_music(audio: &mut BackgroundAudio, start: u64, end: u64, file_ns: u64) {
-    let old_end = audio.position_ns + audio.source_out_ns - audio.source_in_ns;
-    if start != audio.position_ns && end == old_end {
-        // Pulled at its start: what is heard later stays where it is.
-        let earliest = audio.position_ns.saturating_sub(audio.source_in_ns);
-        let start = start.max(earliest);
-        audio.source_in_ns = audio.source_in_ns + start - audio.position_ns;
-        audio.position_ns = start;
-    } else {
-        audio.position_ns = start;
-        audio.source_out_ns = (audio.source_in_ns + end - start).min(file_ns);
-    }
-    let length = audio.source_out_ns - audio.source_in_ns;
-    audio.fade_in_ns = audio.fade_in_ns.min(length / 2);
-    audio.fade_out_ns = audio.fade_out_ns.min(length / 2);
-}
-
 fn apply(project: &mut Project, selected: Selected, change: Change, video_height: u32) {
     let creative = &mut project.creative;
     match selected {
@@ -1529,30 +1701,6 @@ fn apply(project: &mut Project, selected: Selected, change: Change, video_height
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn music_keeps_its_place_when_cut_and_never_runs_past_its_file() {
-        let music = BackgroundAudio {
-            path: "song.ogg".into(),
-            position_ns: 100,
-            source_in_ns: 50,
-            source_out_ns: 250,
-            fade_in_ns: 90,
-            fade_out_ns: 0,
-        };
-        let placed = |start, end| {
-            let mut music = music.clone();
-            place_music(&mut music, start, end, 400);
-            (music.position_ns, music.source_in_ns, music.source_out_ns)
-        };
-        assert_eq!(placed(140, 340), (140, 50, 250), "moved");
-        assert_eq!(placed(160, 300), (160, 110, 250), "cut at its start");
-        assert_eq!(placed(20, 300), (50, 0, 250), "only 50 were hidden");
-        assert_eq!(placed(100, 900), (100, 50, 400), "the file ends at 400");
-        let mut short = music.clone();
-        place_music(&mut short, 100, 200, 400);
-        assert_eq!(short.fade_in_ns, 50);
-    }
 
     #[test]
     fn a_real_clip_shows_its_film_and_the_sound_of_each_track() {

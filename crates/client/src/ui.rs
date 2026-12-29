@@ -16,6 +16,7 @@ use crate::backend::Command;
 use crate::desktop::Behavior;
 use crate::recorder::{AudioTrackMode, Settings};
 use crate::status::{Board, Request, Status};
+use crate::studio::edit::Draft;
 use crate::{smart_export, studio::Project};
 use clips::GameFilter;
 use iced::keyboard::{self, Key, key::Named};
@@ -384,9 +385,24 @@ enum Message {
     StudioPlayerToggle,
     StudioPlayerTick,
     StudioSelect(Selected),
+    /// Select one thing more, or one less.
+    StudioAlso(Selected),
+    /// Something was pressed at a time and let go without being dragged.
+    StudioClick(Selected, u64),
+    /// What the project would become if the pointer let go now, or nothing if it was cancelled.
+    StudioDrag(Option<Box<Draft>>),
+    StudioDrop,
+    /// The pointer rests on this frame of the source while it trims.
+    StudioRest(u64, u64),
+    /// Scroll the timeline by some pixels, and where it is now.
+    StudioScroll(f32),
+    StudioScrolled(f32),
+    StudioMagnet(bool),
+    StudioSnap(bool),
     StudioSplit,
     StudioDelete,
-    StudioMovePart(isize),
+    /// Swap the selected part with the next one, or with the one before.
+    StudioMovePart(bool),
     StudioUndo,
     StudioRedo,
     /// Keep a part's footage between two times of the source.
@@ -394,9 +410,9 @@ enum Message {
     /// Start or end the part under the playhead right there.
     StudioTrimHere(bool),
     StudioNudge(bool, i64),
-    /// Show an overlay, or play music, from one time to another.
-    StudioSpan(Selected, u64, u64),
-    StudioPlace(usize, u16, u16),
+    /// Where on the video an overlay lies, and its new size if that changed too.
+    StudioPlace(usize, u16, u16, Option<u16>),
+    StudioPlaced,
     StudioChange(studio::Change),
     StudioTrackMute(u32, bool),
     StudioAdd(studio::Adding),
@@ -769,7 +785,7 @@ impl App {
                 modifiers,
                 repeat: false,
                 ..
-            }) => {
+            }) if self.studio.draft.is_none() => {
                 if key == Key::Named(Named::Tab) && !modifiers.control() {
                     return if modifiers.shift() {
                         iced::widget::operation::focus_previous()
@@ -822,6 +838,16 @@ impl App {
                         Key::Character("i") => Some(Message::StudioTrimHere(true)),
                         Key::Character("o") => Some(Message::StudioTrimHere(false)),
                         Key::Character("s") => Some(Message::StudioSplit),
+                        Key::Character("m") => self
+                            .studio
+                            .project
+                            .as_ref()
+                            .map(|project| Message::StudioMagnet(!project.magnet)),
+                        Key::Character("n") => self
+                            .studio
+                            .project
+                            .as_ref()
+                            .map(|project| Message::StudioSnap(!project.snap)),
                         Key::Named(Named::Delete | Named::Backspace) => Some(Message::StudioDelete),
                         Key::Named(step @ (Named::ArrowLeft | Named::ArrowRight)) => {
                             // A tenth of a second, or a full one with Shift.
@@ -1959,6 +1985,79 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_drag_is_one_step_and_a_cancelled_one_is_none() {
+        use crate::studio::edit::{self, Edge, Grip, Rules};
+        let clip = |position_ns, source_in_ns, source_out_ns| TimelineClip {
+            position_ns,
+            source_in_ns,
+            source_out_ns,
+        };
+        let project = Project {
+            version: 1,
+            media: "clip.mp4".into(),
+            duration_ns: 20 * S,
+            clips: vec![clip(0, 0, 5 * S), clip(5 * S, 5 * S, 20 * S)],
+            magnet: true,
+            snap: true,
+            master_volume: 100,
+            audio_tracks: Vec::new(),
+            creative: Default::default(),
+        };
+        let mut app = app();
+        app.studio.project = Some(project.clone());
+        let drag = |edge, to: u64| {
+            let grip = Grip {
+                target: Selected::Part(0),
+                edge,
+                at: 5 * S,
+            };
+            let rules = Rules {
+                reach: 0,
+                playhead: 0,
+                music_ns: 0,
+            };
+            let draft = edit::drag(&project, &[Selected::Part(0)], grip, to as i64, &rules);
+            Message::StudioDrag(Some(Box::new(draft)))
+        };
+        let _ = app.update(Message::StudioScrub(4 * S, None));
+        let _ = app.update(drag(Edge::End, 3 * S));
+        assert_eq!(app.studio.project, Some(project.clone()), "only a draft");
+        // Keys that would change the project wait until the pointer lets go.
+        key(&mut app, Named::Delete);
+        let _ = app.update(Message::StudioDrag(None));
+        let _ = app.update(Message::StudioDrop);
+        assert_eq!(app.studio.project, Some(project.clone()));
+
+        for to in [4 * S, 3 * S, 2 * S] {
+            let _ = app.update(drag(Edge::End, to));
+        }
+        let _ = app.update(Message::StudioDrop);
+        let trimmed = app.studio.project.clone().unwrap();
+        assert_eq!(trimmed.timeline_duration_ns(), 17 * S);
+        assert!(app.studio.playhead < 2 * S, "at the cut");
+        let _ = app.update(Message::StudioUndo);
+        assert_eq!(app.studio.project, Some(project.clone()), "in one step");
+        let _ = app.update(Message::StudioRedo);
+        assert_eq!(app.studio.project, Some(trimmed));
+        let _ = app.update(Message::StudioUndo);
+
+        // Moved behind the other part, it stays selected under its new number.
+        let _ = app.update(drag(Edge::Whole, 19 * S));
+        let _ = app.update(Message::StudioDrop);
+        assert_eq!(app.studio.selected, Selected::Part(1));
+        // The magnet can be undone, snapping is a setting.
+        let _ = app.update(Message::StudioMagnet(false));
+        let _ = app.update(Message::StudioSnap(false));
+        let _ = app.update(Message::StudioUndo);
+        let now = app.studio.project.as_ref().unwrap();
+        assert!(now.magnet && !now.snap);
+        // Several things are removed in one step, but never the whole video.
+        let _ = app.update(Message::StudioAlso(Selected::Part(0)));
+        let _ = app.update(Message::StudioDelete);
+        assert_eq!(app.studio.project.as_ref().unwrap().clips.len(), 2);
+    }
+
+    #[test]
     fn studio_edits_close_gaps_and_can_be_undone() {
         let mut app = app();
         app.studio.project = Some(Project {
@@ -1970,6 +2069,8 @@ mod tests {
                 source_in_ns: 0,
                 source_out_ns: 20 * S,
             }],
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: Default::default(),
@@ -2002,8 +2103,9 @@ mod tests {
         let _ = app.update(Message::StudioScrub(9 * S, None));
         let _ = app.update(Message::StudioAdd(studio::Adding::Text));
         for x in [100, 200, 300] {
-            let _ = app.update(Message::StudioPlace(0, x, 50));
+            let _ = app.update(Message::StudioPlace(0, x, 50, None));
         }
+        let _ = app.update(Message::StudioPlaced);
         let _ = app.update(Message::StudioTrim(1, 12 * S, 15 * S));
         let project = app.studio.project.as_ref().unwrap();
         assert_eq!(project.timeline_duration_ns(), 7 * S);

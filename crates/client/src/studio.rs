@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
 pub(crate) mod creative;
+pub(crate) mod edit;
 pub(crate) mod playback;
 
 const VERSION: u32 = 1;
@@ -21,6 +22,12 @@ pub(crate) struct Project {
     pub media: PathBuf,
     pub duration_ns: u64,
     pub clips: Vec<TimelineClip>,
+    /// Clips stick together: trimming and moving leave no gaps.
+    #[serde(default = "on")]
+    pub magnet: bool,
+    /// Dragged edges snap to cuts, the playhead and other things.
+    #[serde(default = "on")]
+    pub snap: bool,
     #[serde(default = "default_master_volume")]
     pub master_volume: u8,
     #[serde(default)]
@@ -31,6 +38,10 @@ pub(crate) struct Project {
 
 fn default_master_volume() -> u8 {
     100
+}
+
+fn on() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -48,13 +59,24 @@ pub(crate) struct TimelineClip {
     pub source_out_ns: u64,
 }
 
+impl TimelineClip {
+    pub fn length_ns(&self) -> u64 {
+        self.source_out_ns - self.source_in_ns
+    }
+
+    pub fn end_ns(&self) -> u64 {
+        self.position_ns + self.length_ns()
+    }
+}
+
 impl Project {
     pub fn open_or_create(media: PathBuf, duration_ns: u64) -> Result<Self, String> {
         let project_path = project_path(&media);
         match fs::read_to_string(&project_path) {
             Ok(data) => {
-                let project: Self = toml::from_str(&data).map_err(|e| e.to_string())?;
+                let mut project: Self = toml::from_str(&data).map_err(|e| e.to_string())?;
                 project.validate()?;
+                project.clips.sort_by_key(|clip| clip.position_ns);
                 if fs::canonicalize(&project.media).map_err(|e| e.to_string())?
                     != fs::canonicalize(&media).map_err(|e| e.to_string())?
                 {
@@ -72,6 +94,8 @@ impl Project {
                         source_in_ns: 0,
                         source_out_ns: duration_ns,
                     }],
+                    magnet: true,
+                    snap: true,
                     master_volume: 100,
                     audio_tracks: Vec::new(),
                     creative: creative::Creative::default(),
@@ -164,58 +188,94 @@ impl Project {
         Ok(())
     }
 
-    pub fn reorder(&mut self, index: usize, offset: isize) -> Result<usize, String> {
-        if index >= self.clips.len() {
-            return Err("Select a timeline clip".into());
+    /// Swap a clip with the one before or after it.
+    pub fn reorder(&mut self, index: usize, later: bool) -> Result<usize, String> {
+        let first = if later {
+            Some(index)
+        } else {
+            index.checked_sub(1)
         }
-        let total_duration = self.clips.iter().try_fold(0u64, |total, clip| {
-            total.checked_add(clip.source_out_ns - clip.source_in_ns)
-        });
-        if total_duration.is_none() {
-            return Err("Reordered timeline duration overflows".into());
-        }
-        let destination = index
-            .checked_add_signed(offset)
-            .filter(|next| *next < self.clips.len())
-            .ok_or("Clip cannot move farther in that direction")?;
-        self.clips.swap(index, destination);
-        let mut position_ns = 0;
-        for clip in &mut self.clips {
-            clip.position_ns = position_ns;
-            position_ns += clip.source_out_ns - clip.source_in_ns;
-        }
-        Ok(destination)
+        .filter(|first| first + 1 < self.clips.len())
+        .ok_or("Clip cannot move farther in that direction")?;
+        let [one, two] = &mut self.clips[first..first + 2] else {
+            unreachable!()
+        };
+        let (start, end) = (one.position_ns, two.end_ns());
+        two.position_ns = start;
+        one.position_ns = end - one.length_ns();
+        self.clips.swap(first, first + 1);
+        self.settle()?;
+        Ok(if later { index + 1 } else { index - 1 })
     }
 
-    /// Trim a clip and move the later ones up, so no gap is left behind.
+    /// Trim a clip. With the magnet later ones move up; without it others stay where they are,
+    /// and the clip ends where they begin.
     pub fn trim(&mut self, index: usize, start_ns: u64, end_ns: u64) -> Result<(), String> {
+        let (before, after) = self.room(index);
+        let clip = self.clips.get(index).ok_or("Select a timeline clip")?;
+        let (mut start_ns, mut end_ns) = (start_ns, end_ns);
+        let mut position_ns = clip.position_ns;
+        if !self.magnet {
+            // Where the source begins on the timeline, which may be before zero.
+            let first = clip.position_ns as i64 - clip.source_in_ns as i64;
+            start_ns = start_ns.max((before - first).max(0) as u64);
+            end_ns = end_ns.min((after - first).max(0) as u64);
+            position_ns = (first + start_ns as i64) as u64;
+        }
         // Overlays are fitted to the new length before they are checked again.
         let creative = std::mem::take(&mut self.creative);
         let result = self.set_trim(index, start_ns, end_ns);
         self.creative = creative;
         result?;
-        self.pack()
+        self.clips[index].position_ns = position_ns;
+        self.settle()
     }
 
-    /// Delete a clip and close the gap.
+    /// Times that a clip must stay between: nothing with the magnet, else its neighbours.
+    fn room(&self, index: usize) -> (i64, i64) {
+        if self.magnet {
+            return (i64::MIN, i64::MAX);
+        }
+        let before = index
+            .checked_sub(1)
+            .and_then(|before| self.clips.get(before))
+            .map_or(0, |clip| clip.end_ns() as i64);
+        let after = self.clips.get(index + 1);
+        (
+            before,
+            after.map_or(i64::MAX, |clip| clip.position_ns as i64),
+        )
+    }
+
+    /// Delete a clip.
     pub fn cut(&mut self, index: usize) -> Result<(), String> {
         if self.clips.len() == 1 {
             return Err("A video needs at least one clip".into());
         }
         self.remove(index)?;
-        self.pack()
+        self.settle()
     }
 
-    /// Place clips back to back and fit overlays and music into the new length.
-    fn pack(&mut self) -> Result<(), String> {
+    pub fn set_magnet(&mut self, on: bool) -> Result<(), String> {
+        self.magnet = on;
+        self.settle()
+    }
+
+    /// Close gaps if the magnet is on, and fit overlays and music into the new length.
+    fn settle(&mut self) -> Result<(), String> {
+        if self.magnet {
+            self.close_gaps();
+        }
+        self.creative.fit(self.timeline_duration_ns());
+        self.validate()
+    }
+
+    fn close_gaps(&mut self) {
         let mut position_ns = 0;
-        self.clips.sort_by_key(|clip| clip.position_ns);
         for clip in &mut self.clips {
             clip.position_ns = position_ns;
-            position_ns += clip.source_out_ns - clip.source_in_ns;
+            position_ns += clip.length_ns();
         }
-        self.creative.fit(position_ns);
-        self.validate()
     }
 
     pub fn timeline_duration_ns(&self) -> u64 {
@@ -231,10 +291,10 @@ impl Project {
             .iter()
             .filter_map(|clip| {
                 let end = clip.position_ns + clip.source_out_ns - clip.source_in_ns;
-                (timeline_ns >= clip.position_ns && timeline_ns < end).then_some((
-                    clip.position_ns,
-                    clip.source_in_ns + timeline_ns - clip.position_ns,
-                ))
+                (timeline_ns >= clip.position_ns && timeline_ns < end).then(|| {
+                    let source = clip.source_in_ns + timeline_ns - clip.position_ns;
+                    (clip.position_ns, source)
+                })
             })
             .min_by_key(|(position, _)| *position)
             .map(|(_, source)| source)
@@ -812,6 +872,8 @@ mod tests {
             media: "clip.mp4".into(),
             duration_ns: 20,
             clips,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -855,9 +917,19 @@ mod tests {
         let encoded = toml::to_string(&project).unwrap();
         let decoded: Project = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.clips, vec![first, second]);
-        assert_eq!(project.reorder(1, -1).unwrap(), 0);
+        assert_eq!(project.reorder(1, false).unwrap(), 0);
         assert_eq!(project.clips[0].position_ns, 0);
         assert_eq!(project.clips[1].position_ns, 4);
+
+        // Without the magnet the gap between them stays.
+        project.magnet = false;
+        project.clips[1].position_ns = 9;
+        assert_eq!(project.reorder(0, true).unwrap(), 1);
+        let positions: Vec<_> = project.clips.iter().map(|clip| clip.position_ns).collect();
+        assert_eq!(positions, [0, 8]);
+        assert!(project.reorder(1, true).is_err());
+        project.set_magnet(true).unwrap();
+        assert_eq!(project.clips[1].position_ns, 3);
     }
 
     #[test]
@@ -1128,6 +1200,8 @@ mod tests {
             version: VERSION,
             media: media.clone(),
             duration_ns: 10_000_000_000,
+            magnet: true,
+            snap: true,
             master_volume: 75,
             audio_tracks: vec![AudioTrack {
                 stream: 2,
@@ -1156,6 +1230,8 @@ mod tests {
             version: VERSION,
             media: "clip.mp4".into(),
             duration_ns: 10,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1228,6 +1304,8 @@ mod tests {
             version: VERSION,
             media: media.clone(),
             duration_ns: 8,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1265,6 +1343,8 @@ mod tests {
             version: VERSION,
             media: media.clone(),
             duration_ns: 2_000_000_000,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1292,6 +1372,8 @@ mod tests {
             version: VERSION,
             media: silence,
             duration_ns: 2_000_000_000,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1311,6 +1393,8 @@ mod tests {
             version: VERSION,
             media: mixed,
             duration_ns: 2_000_000_000,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1331,6 +1415,8 @@ mod tests {
             version: VERSION,
             media: ambiguous,
             duration_ns: 2_000_000_000,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1365,6 +1451,8 @@ mod tests {
             version: VERSION,
             media: media.clone(),
             duration_ns: 10_000_000_000,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1430,6 +1518,8 @@ mod tests {
             version: VERSION,
             media: media.clone(),
             duration_ns: 3_000_000_000,
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1539,6 +1629,8 @@ mod tests {
                     source_out_ns: 2_000_000_000,
                 },
             ],
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
@@ -1671,6 +1763,8 @@ mod tests {
                 source_in_ns: 0,
                 source_out_ns: 2_000_000_000,
             }],
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative {
@@ -1792,6 +1886,8 @@ mod tests {
                 source_in_ns: 0,
                 source_out_ns: 2_000_000_000,
             }],
+            magnet: true,
+            snap: true,
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative {
