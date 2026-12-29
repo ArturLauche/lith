@@ -95,45 +95,142 @@ impl TimelineClip {
     }
 }
 
+/// Why a project file was not opened.
+enum Unreadable {
+    Missing,
+    Damaged,
+    Newer,
+    Other(io::Error),
+}
+
+/// Keep a project file that cannot be used, and say where.
+fn put_away(path: &Path, why: &str) -> Result<String, String> {
+    let kept = crate::platform::set_aside(path)
+        .map_err(|error| format!("Its saved edits {why} and could not be set aside: {error}"))?;
+    Ok(format!(
+        "This clip's saved edits {why}, so it opens without them. They are kept in {}.",
+        kept.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
 impl Project {
-    pub fn open_or_create(media: PathBuf, duration_ns: u64) -> Result<Self, String> {
-        let project_path = project_path(&media);
-        match fs::read_to_string(&project_path) {
-            Ok(data) => {
-                let mut project: Self = toml::from_str(&data).map_err(|e| e.to_string())?;
-                project.validate()?;
-                project.clips.sort_by_key(|clip| clip.position_ns);
-                if fs::canonicalize(&project.media).map_err(|e| e.to_string())?
-                    != fs::canonicalize(&media).map_err(|e| e.to_string())?
-                {
-                    return Err("Project refers to different source media".into());
+    /// The project beside a clip, or a new one, and what the user should know about it.
+    pub fn open_or_create(
+        media: PathBuf,
+        duration_ns: u64,
+    ) -> Result<(Self, Option<String>), String> {
+        let path = project_path(&media);
+        let mut note = None;
+        match Self::read(&path) {
+            Ok(mut project) => {
+                if project.belongs_to(&media, duration_ns) {
+                    project.move_to(media);
+                    return Ok((project.with_audio_tracks()?, None));
                 }
-                project.with_audio_tracks()
+                note = Some(put_away(&path, "belong to another video")?);
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let project = Self {
-                    version: VERSION,
-                    media,
-                    duration_ns,
-                    clips: vec![TimelineClip {
-                        position_ns: 0,
-                        source_in_ns: 0,
-                        source_out_ns: duration_ns,
-                        extra: None,
-                    }],
-                    magnet: true,
-                    snap: true,
-                    master_volume: 100,
-                    audio_tracks: Vec::new(),
-                    creative: creative::Creative::default(),
-                };
-                let project = project.with_audio_tracks()?;
-                project.validate()?;
-                project.save()?;
-                Ok(project)
+            Err(Unreadable::Missing) => {}
+            Err(Unreadable::Damaged) => note = Some(put_away(&path, "could not be read")?),
+            // Its edits are fine, only not for this version.
+            Err(Unreadable::Newer) => {
+                return Err(
+                    "Its edits were made with a newer version of Lith. Update Lith to open it."
+                        .into(),
+                );
             }
-            Err(error) => Err(error.to_string()),
+            Err(Unreadable::Other(error)) => return Err(error.to_string()),
         }
+        let project = Self {
+            version: VERSION,
+            media,
+            duration_ns,
+            clips: vec![TimelineClip {
+                position_ns: 0,
+                source_in_ns: 0,
+                source_out_ns: duration_ns,
+                extra: None,
+            }],
+            magnet: true,
+            snap: true,
+            master_volume: 100,
+            audio_tracks: Vec::new(),
+            creative: creative::Creative::default(),
+        };
+        let project = project.with_audio_tracks()?;
+        project.validate()?;
+        project.save()?;
+        Ok((project, note))
+    }
+
+    fn read(path: &Path) -> Result<Self, Unreadable> {
+        let data = fs::read_to_string(path).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => Unreadable::Missing,
+            io::ErrorKind::InvalidData => Unreadable::Damaged,
+            _ => Unreadable::Other(error),
+        })?;
+        // A newer version may hold anything, so look at its number before the rest.
+        let table: toml::Table = toml::from_str(&data).map_err(|_| Unreadable::Damaged)?;
+        let version = table.get("version").and_then(toml::Value::as_integer);
+        if version.is_some_and(|version| version > i64::from(VERSION_EXTRA)) {
+            return Err(Unreadable::Newer);
+        }
+        let mut project: Self = table.try_into().map_err(|_| Unreadable::Damaged)?;
+        project.validate().map_err(|_| Unreadable::Damaged)?;
+        project.clips.sort_by_key(|clip| clip.position_ns);
+        Ok(project)
+    }
+
+    /// A project lies beside its clip, so another folder is no reason to refuse it. A video of
+    /// another length is not the one that was edited.
+    fn belongs_to(&self, media: &Path, duration_ns: u64) -> bool {
+        self.media == media
+            || fs::canonicalize(&self.media)
+                .is_ok_and(|old| fs::canonicalize(media).is_ok_and(|new| old == new))
+            || self.duration_ns.abs_diff(duration_ns) < 100_000_000
+    }
+
+    /// Use the clip where it is now, and files that were moved along with it.
+    fn move_to(&mut self, media: PathBuf) {
+        let old = std::mem::replace(&mut self.media, media);
+        let (Some(old), Some(new)) = (old.parent(), self.media.parent()) else {
+            return;
+        };
+        let new = new.to_owned();
+        let overlays = self.creative.overlays.iter_mut();
+        let pictures = overlays.filter_map(|overlay| match overlay {
+            creative::Overlay::Image(image) => Some(&mut image.path),
+            creative::Overlay::Text(_) => None,
+        });
+        let videos = self.clips.iter_mut().filter_map(|clip| clip.extra.as_mut());
+        let music = self.creative.background_audio.iter_mut();
+        for path in pictures
+            .chain(videos.map(|extra| &mut extra.path))
+            .chain(music.map(|audio| &mut audio.path))
+        {
+            if !path.exists()
+                && let Ok(inside) = path.strip_prefix(old)
+                && new.join(inside).is_file()
+            {
+                *path = new.join(inside);
+            }
+        }
+    }
+
+    /// Use another file for every part of a video that was moved or renamed.
+    pub fn replace_extra(&mut self, old: &Path, found: &Extra) -> Result<(), String> {
+        let mut parts = self.clips.iter_mut().filter(|clip| {
+            let extra = clip.extra.as_ref();
+            extra.is_some_and(|extra| extra.path == old)
+        });
+        if parts.any(|clip| clip.source_out_ns > found.duration_ns) {
+            return Err("That video is shorter than the part you use of it.".into());
+        }
+        for extra in self.clips.iter_mut().filter_map(|clip| clip.extra.as_mut()) {
+            if extra.path == old {
+                *extra = found.clone();
+            }
+        }
+        self.validate()
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -1492,7 +1589,7 @@ mod tests {
             }],
         };
         project.save().unwrap();
-        let opened = Project::open_or_create(media.clone(), 20).unwrap();
+        let opened = Project::open_or_create(media.clone(), 20).unwrap().0;
         assert_eq!(opened.clips, project.clips);
         assert_eq!(opened.audio_tracks, project.audio_tracks);
         assert!(!fs::read(media).unwrap().is_empty());
@@ -1646,7 +1743,9 @@ mod tests {
         project.set_trim(0, 2_000_000_000, 7_000_000_000).unwrap();
         project.save().unwrap();
         assert_eq!(
-            Project::open_or_create(media.clone(), project.duration_ns).unwrap(),
+            Project::open_or_create(media.clone(), project.duration_ns)
+                .unwrap()
+                .0,
             project
         );
         assert!(project.set_trim(0, 7_000_000_000, 2_000_000_000).is_err());
@@ -1801,7 +1900,7 @@ mod tests {
         );
         let quiet = make("quiet.mkv", "-f lavfi -i color=lime:s=640x360:r=60:d=1");
         let (two, one) = (2_000_000_000, 1_000_000_000);
-        let mut project = Project::open_or_create(media, two).unwrap();
+        let mut project = Project::open_or_create(media, two).unwrap().0;
         let loud = Extra::open(loud, two).unwrap();
         let quiet = Extra::open(quiet, one).unwrap();
         assert!(loud.sound.is_some() && quiet.sound.is_none());
@@ -1813,7 +1912,9 @@ mod tests {
         assert_eq!(project.timeline_to_source(5 * one + 1).unwrap().1, one + 1);
         // It is all still there after closing and opening the clip.
         project.save().unwrap();
-        let mut saved = Project::open_or_create(project.media.clone(), two).unwrap();
+        let mut saved = Project::open_or_create(project.media.clone(), two)
+            .unwrap()
+            .0;
         assert_eq!(saved.version, VERSION_EXTRA);
         saved.version = VERSION;
         assert_eq!(saved, project);
@@ -1835,6 +1936,68 @@ mod tests {
                 .iter()
                 .all(|channel| *channel < 20)
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn edits_survive_a_moved_folder_and_a_damaged_file_is_kept() {
+        const S: u64 = 1_000_000_000;
+        let root = std::env::temp_dir().join(format!("lith-moved-{}", std::process::id()));
+        let (old, new) = (root.join("old"), root.join("new"));
+        fs::create_dir_all(&old).unwrap();
+        for name in ["one.mp4", "two.mp4"] {
+            write_test_video(&old.join(name));
+        }
+        let (mut project, note) = Project::open_or_create(old.join("one.mp4"), S).unwrap();
+        assert_eq!(note, None);
+        let extra = Extra::open(old.join("two.mp4"), S).unwrap();
+        edit::insert(&mut project, Some(extra), 0).unwrap();
+        project.save().unwrap();
+
+        // The other video moved along with the clip.
+        fs::rename(&old, &new).unwrap();
+        let media = new.join("one.mp4");
+        let (moved, note) = Project::open_or_create(media.clone(), S).unwrap();
+        assert_eq!((moved.clips.len(), note), (2, None));
+        assert_eq!(moved.media, media);
+        assert_eq!(moved.extras()[0].path, new.join("two.mp4"));
+
+        // Renamed on its own it is missing, until the user points to it.
+        moved.save().unwrap();
+        fs::rename(new.join("two.mp4"), new.join("renamed.mp4")).unwrap();
+        let (mut lost, _) = Project::open_or_create(media.clone(), S).unwrap();
+        let found = Extra::open(new.join("renamed.mp4"), S).unwrap();
+        let short = Extra {
+            duration_ns: S / 2,
+            ..found.clone()
+        };
+        assert!(lost.replace_extra(&new.join("two.mp4"), &short).is_err());
+        lost.replace_extra(&new.join("two.mp4"), &found).unwrap();
+        assert_eq!(lost.extras(), [&found]);
+
+        // Nothing is thrown away, not even twice.
+        let file = project_path(&media);
+        let kept = [".damaged", ".damaged-1"].map(|end| {
+            fs::write(&file, format!("broken {end}")).unwrap();
+            let (fresh, note) = Project::open_or_create(media.clone(), S).unwrap();
+            assert_eq!(fresh.clips.len(), 1);
+            assert!(note.unwrap().contains(end));
+            fs::read_to_string(new.join(format!("one.lithproj{end}"))).unwrap()
+        });
+        assert_eq!(kept, ["broken .damaged", "broken .damaged-1"]);
+
+        // Edits of a newer version stay where they are.
+        fs::write(&file, "version = 99\nnew_things = true\n").unwrap();
+        let error = Project::open_or_create(media.clone(), S).unwrap_err();
+        assert!(error.contains("newer version"), "{error}");
+        assert!(fs::read_to_string(&file).unwrap().contains("99"));
+
+        // So do edits that were made on a video of another length.
+        lost.media = root.join("gone.mp4");
+        lost.duration_ns = 9 * S;
+        fs::write(&file, toml::to_string(&lost).unwrap()).unwrap();
+        let (_, note) = Project::open_or_create(media, S).unwrap();
+        assert!(note.unwrap().contains("another video"));
         fs::remove_dir_all(root).unwrap();
     }
 

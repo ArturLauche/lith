@@ -114,6 +114,24 @@ pub fn rename_new(source: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 
+/// Move a file that cannot be read out of the way, so that nothing overwrites it.
+pub fn set_aside(path: &Path) -> io::Result<std::path::PathBuf> {
+    for number in 0..100 {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".damaged");
+        if number > 0 {
+            name.push(format!("-{number}"));
+        }
+        match rename_new(path, Path::new(&name)) {
+            Ok(()) => return Ok(name.into()),
+            // Windows reports a taken name as an existing file as well.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
 #[cfg(windows)]
 pub fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;

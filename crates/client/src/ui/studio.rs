@@ -16,7 +16,7 @@ use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::tooltip::Position;
 use iced::widget::{column, container, image, row, space, stack, text};
 use iced::{Alignment, Element, Length, Point, Rectangle, Task, Vector};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -107,8 +107,13 @@ pub(super) enum Change {
 /// Film frames, the loudness of each sound track, and why a loudness is missing.
 pub(super) type Media = (Vec<Handle>, Vec<(u32, Vec<f32>)>, Option<String>);
 
-/// A project, its first frame, and the size of the clip it belongs to.
-pub(super) type Opened = (Project, Option<library::Preview>, Option<(u32, u32)>);
+/// A project, its first frame, the size of the clip it belongs to, and what to say about it.
+pub(super) type Opened = (
+    Project,
+    Option<Result<library::Preview, String>>,
+    Option<(u32, u32)>,
+    Option<String>,
+);
 /// A clip with its film and the loudness of each sound track.
 pub(super) type Loaded = (PathBuf, (Vec<Handle>, Vec<(u32, Vec<f32>)>));
 
@@ -134,6 +139,8 @@ pub(super) struct Studio {
     pub media_error: Option<String>,
     /// The film and the sound of other videos, empty while they load.
     extras: HashMap<PathBuf, Footage>,
+    /// Other videos that are not where they were.
+    missing: HashSet<PathBuf>,
     /// Width and height of the clip that was opened.
     size: Option<(u32, u32)>,
     pub over: Option<Over>,
@@ -182,6 +189,7 @@ impl Default for Studio {
             waves: Vec::new(),
             media_error: None,
             extras: HashMap::new(),
+            missing: HashSet::new(),
             size: None,
             over: None,
             typed: None,
@@ -331,6 +339,21 @@ fn only_clip(project: &Project) -> bool {
         && project.clips.iter().all(|clip| clip.extra.is_none())
 }
 
+/// Open a clip with its saved edits.
+fn open_clip(path: PathBuf) -> Result<Opened, String> {
+    let duration = library::duration_ns(&path)?;
+    let (project, note) = Project::open_or_create(path.clone(), duration)?;
+    // Another video may be missing, which must not close the whole project.
+    let preview = project
+        .timeline_to_source(0)
+        .map(|(path, seek)| library::preview_at(path, seek));
+    let size = match &preview {
+        Some(Ok(preview)) if project.clips[0].extra.is_none() => preview.size,
+        _ => library::preview_at(&path, 0)?.size,
+    };
+    Ok((project, preview, size, note))
+}
+
 /// Load the film and the sound of another video.
 fn load_footage(extra: &Extra) -> Result<Footage, String> {
     let film = library::filmstrip(&extra.path, extra.duration_ns)?;
@@ -387,6 +410,10 @@ fn load_media(project: &Project) -> Result<Media, String> {
         }
     }
     Ok((film, waves, None))
+}
+
+fn file_name(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
+    path.file_name().unwrap_or_default().to_string_lossy()
 }
 
 fn load_picture(path: PathBuf) -> Task<Message> {
@@ -622,28 +649,16 @@ impl App {
                     ..Studio::default()
                 };
                 self.show_tab(Tab::Studio);
-                let load = blocking(
-                    move || {
-                        let duration = library::duration_ns(&path)?;
-                        let project = Project::open_or_create(path.clone(), duration)?;
-                        let preview = project
-                            .timeline_to_source(0)
-                            .map(|(path, seek)| library::preview_at(path, seek))
-                            .transpose()?;
-                        let size = match &preview {
-                            Some(preview) if project.clips[0].extra.is_none() => preview.size,
-                            _ => library::preview_at(&path, 0)?.size,
-                        };
-                        Ok((project, preview, size))
-                    },
-                    Message::ProjectLoaded,
-                );
+                let load = blocking(move || open_clip(path), Message::ProjectLoaded);
                 return Task::batch([keep, load]);
             }
             Message::ProjectLoaded(result) => {
                 self.studio.loading = false;
                 match result {
-                    Ok((project, preview, size)) => {
+                    Ok((project, preview, size, note)) => {
+                        if let Some(note) = note {
+                            self.notice = note;
+                        }
                         let source = project.clone();
                         let opened = self.studio.opened;
                         let mut tasks = Vec::new();
@@ -671,7 +686,7 @@ impl App {
                         }
                         self.studio.kept = Some(project.clone());
                         self.studio.project = Some(project);
-                        self.studio.preview = preview.map(Ok);
+                        self.studio.preview = preview;
                         self.studio.size = size;
                         tasks.extend([self.load_extras(), self.prepare_early()]);
                         return Task::batch(tasks);
@@ -899,9 +914,43 @@ impl App {
                     self.studio.extras.insert(path, footage);
                 }
                 Err(error) => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    self.notice = format!("Could not show {name}: {error}");
+                    let name = file_name(&path);
+                    if path.exists() {
+                        self.notice = format!("Could not show {name}: {error}");
+                    } else {
+                        self.notice =
+                            format!("{name} is missing. Select its part to say where it is now.");
+                        self.studio.missing.insert(path);
+                    }
                 }
+            },
+            Message::StudioFind(old) => {
+                return Task::perform(desktop::pick_file(FileKind::Video), move |result| {
+                    Message::StudioFound(old, result)
+                });
+            }
+            Message::StudioFound(old, result) => match result {
+                Ok(None) => {}
+                Ok(Some(path)) => {
+                    return blocking(
+                        move || {
+                            let duration = library::duration_ns(&path)?;
+                            Extra::open(path, duration)
+                        },
+                        move |result| Message::StudioReplace(old, result),
+                    );
+                }
+                Err(error) => self.notice = format!("Could not open the file: {error}"),
+            },
+            Message::StudioReplace(old, result) => match result {
+                Ok(found) => {
+                    let selected = self.studio.selected;
+                    return self.edit_project(|project| {
+                        project.replace_extra(&old, &found)?;
+                        Ok(selected)
+                    });
+                }
+                Err(error) => self.notice = format!("Could not use that video: {error}"),
             },
             Message::StudioType(start, words) => self.studio.typed = Some((start, words)),
             Message::StudioTyped => {
@@ -1488,6 +1537,13 @@ impl App {
             .into()
     }
 
+    /// The missing video under the playhead.
+    fn missing_part<'a>(&self, project: &'a Project) -> Option<&'a std::path::Path> {
+        let (index, _) = self.studio.part()?;
+        let path = &project.clips.get(index)?.extra.as_ref()?.path;
+        self.studio.missing.contains(path).then_some(path)
+    }
+
     fn stage<'a>(&'a self, project: &'a Project) -> Element<'a, Message> {
         let studio = &self.studio;
         let frame = studio
@@ -1512,7 +1568,10 @@ impl App {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into(),
-            (None, Some(Err(error))) => message(format!("No preview: {error}")),
+            (None, Some(Err(error))) => message(match self.missing_part(project) {
+                Some(path) => format!("{} is missing", file_name(path)),
+                None => format!("No preview: {error}"),
+            }),
             // Nothing is there between parts, and it stays black in the video as well.
             (None, None) if studio.part().is_none() => space().into(),
             (None, None) => message("Loading picture…".into()),
@@ -1961,6 +2020,18 @@ impl App {
                     self.stepper("Ends at", seconds(clip.source_out_ns), false),
                 ]
                 .spacing(18);
+                let lost = clip.extra.as_ref().map(|extra| &extra.path);
+                if let Some(path) = lost.filter(|path| self.studio.missing.contains(*path)) {
+                    panel = panel
+                        .push(style::note(format!(
+                            "{} was moved, renamed or deleted.",
+                            file_name(path)
+                        )))
+                        .push(
+                            style::wide_action("Find it…", style::primary)
+                                .on_press_maybe(idle.then(|| Message::StudioFind(path.clone()))),
+                        );
+                }
                 if count > 1 {
                     let order = |icon, label: &'static str, later: bool, able: bool| {
                         style::tip(
@@ -2203,6 +2274,33 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_video_does_not_close_the_project() {
+        let dir = std::env::temp_dir().join(format!("lith-missing-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (clip, other) = (dir.join("clip.mp4"), dir.join("other.mp4"));
+        for path in [&clip, &other] {
+            let mut command = tokio::process::Command::new("ffmpeg");
+            command
+                .args("-v error -f lavfi -i testsrc=s=64x36:r=30:d=1 -c:v libx264".split(' '))
+                .arg(path);
+            let limit = Duration::from_secs(20);
+            let output = crate::platform::media_output(&mut command, limit).unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        let (mut project, ..) = open_clip(clip.clone()).unwrap();
+        let extra = Extra::open(other.clone(), library::duration_ns(&other).unwrap()).unwrap();
+        // First, so that the very first picture is the missing one.
+        crate::studio::edit::insert(&mut project, Some(extra), 0).unwrap();
+        project.save().unwrap();
+        std::fs::remove_file(&other).unwrap();
+        let (opened, preview, size, note) = open_clip(clip).unwrap();
+        assert_eq!(opened.clips.len(), 2);
+        assert!(preview.unwrap().is_err());
+        assert_eq!((size, note), (Some((64, 36)), None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_real_clip_shows_its_film_and_the_sound_of_each_track() {
         let dir = std::env::temp_dir().join(format!(
             "lith-studio-media-{}-{:?}",
@@ -2223,7 +2321,7 @@ mod tests {
         let output = crate::platform::media_output(&mut command, Duration::from_secs(20)).unwrap();
         assert!(output.status.success(), "{output:?}");
         let length = library::duration_ns(&path).unwrap();
-        let project = Project::open_or_create(path, length).unwrap();
+        let project = Project::open_or_create(path, length).unwrap().0;
         let (film, waves, error) = load_media(&project).unwrap();
         assert_eq!(error, None);
         assert!(film.len() > 4, "{} frames", film.len());
