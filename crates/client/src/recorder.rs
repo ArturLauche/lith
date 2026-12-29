@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(unix, test))]
 use std::process::Command;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -910,20 +910,27 @@ fn next_segment(dir: &Path) -> io::Result<u32> {
 }
 
 /// Remove segments that a stopped encoder never finished.
-fn remove_unlisted_segments(dir: &Path) -> io::Result<()> {
+fn remove_unlisted_segments(dir: &Path, before: u32) -> io::Result<()> {
     let mut listed = std::collections::HashSet::new();
     for (_, index) in segment_indexes(dir)? {
         listed.extend(
-            indexed_segments(dir, &index)?
+            index_rows(&index)?
                 .into_iter()
-                .map(|(path, _)| path),
+                .map(|(name, _)| dir.join(name)),
         );
     }
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "ts") && !listed.contains(&path) {
-            // Windows can hold a crashed encoder's file for a moment. The next run tries again.
-            let _ = fs::remove_file(path);
+        let number = path
+            .file_name()
+            .and_then(|name| segment_number(name.to_str()?));
+        if number.is_some_and(|number| number < before)
+            && !listed.contains(&path)
+            && let Err(error) = fs::remove_file(path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            // Windows can hold a crashed encoder's file for a moment. Housekeeping retries.
+            return Err(error);
         }
     }
     Ok(())
@@ -1238,6 +1245,8 @@ struct Shared {
     stop: Arc<AtomicBool>,
     /// Set once the last encoder has exited and its segments are final.
     done: Arc<AtomicBool>,
+    /// All lower segment numbers belong to runs whose encoder has exited.
+    run_start: Arc<AtomicU32>,
     warning: Arc<Mutex<Option<String>>>,
     queued: Arc<FrameGate>,
     report: Arc<Mutex<BufferReport>>,
@@ -1375,8 +1384,6 @@ fn writer(
                 "Recording resumed with {selected} after an interruption: {reason}"
             ));
         }
-        let _lock = shared.gate.lock().unwrap();
-        remove_unlisted_segments(&dir)?;
     }
     unreachable!("the run counter is unbounded")
 }
@@ -1395,7 +1402,8 @@ fn record(
 ) -> io::Result<End> {
     let stop = &shared.stop;
     let has_audio = inputs.desktop.is_some() || inputs.microphone.is_some();
-    let segment_start = next_segment(dir)?;
+    let segment_start = next_segment(dir)?.max(shared.run_start.load(Ordering::Relaxed));
+    shared.run_start.store(segment_start, Ordering::Release);
     let spawn = |format, inputs: &AudioInputs| {
         spawn_encoder(
             dir,
@@ -1581,10 +1589,23 @@ fn record(
 /// Delete old footage and say what is ready, on a thread that recording never waits for.
 fn keep_house(dir: &Path, segment_count: usize, shared: &Shared) -> io::Result<()> {
     let mut failures = 0;
-    while !shared.done.load(Ordering::Relaxed) {
+    let mut cleaned_before = 0;
+    loop {
         // Often enough that finished footage shows up soon after FFmpeg lists it.
         std::thread::sleep(Duration::from_millis(250));
         let _lock = shared.gate.lock().unwrap();
+        let done = shared.done.load(Ordering::Acquire);
+        let before = if done {
+            u32::MAX
+        } else {
+            shared.run_start.load(Ordering::Acquire)
+        };
+        if before > cleaned_before && remove_unlisted_segments(dir, before).is_ok() {
+            cleaned_before = before;
+        }
+        if done {
+            return Ok(());
+        }
         match prune_segments(dir, segment_count + 2, shared.byte_limit) {
             Ok(bytes) => {
                 failures = 0;
@@ -1605,7 +1626,6 @@ fn keep_house(dir: &Path, segment_count: usize, shared: &Shared) -> io::Result<(
             shared.report.lock().unwrap().available_seconds = seconds;
         }
     }
-    Ok(())
 }
 
 fn finish_encoder(
@@ -1822,6 +1842,7 @@ impl FfmpegRecorder {
             active: Arc::default(),
             stop: Arc::default(),
             done: Arc::default(),
+            run_start: Arc::default(),
             warning: Arc::default(),
             queued: Arc::new(FrameGate::new(settings.fps)),
             report: Arc::new(Mutex::new(report)),
@@ -1846,7 +1867,7 @@ impl FfmpegRecorder {
                     shared.active.store(false, Ordering::Relaxed);
                     shared.stop.store(true, Ordering::Relaxed);
                 }
-                shared.done.store(true, Ordering::Relaxed);
+                shared.done.store(true, Ordering::Release);
             })
         };
         let keeper = {
@@ -2626,7 +2647,18 @@ pub(crate) mod tests {
         let report = recorder.report();
         assert!(report.bytes > 0 && report.bytes <= BUFFER_BYTES);
         // One crash resumes in a new encoder and keeps the finished segments.
+        let gate = recorder.shared.gate.clone();
+        let lock = gate.lock().unwrap();
         kill_encoder(report.encoder_pid.unwrap());
+        wait_until(
+            "frames written after a crash during a snapshot",
+            &recorder,
+            || {
+                let after = recorder.report();
+                after.encoder_pid != report.encoder_pid && after.written >= report.written + 30
+            },
+        );
+        drop(lock);
         wait_until("recording after an encoder crash", &recorder, || {
             recorder.report().encoder_pid != report.encoder_pid
                 && recorder.report().available_seconds >= 5.8
@@ -3490,7 +3522,9 @@ pub(crate) mod tests {
         assert_eq!(next_segment(&dir.0).unwrap(), 2);
 
         prune_segments(&dir.0, 2, 10).unwrap();
-        remove_unlisted_segments(&dir.0).unwrap();
+        remove_unlisted_segments(&dir.0, 1).unwrap();
+        assert!(dir.0.join("seg_000000001.ts").exists());
+        remove_unlisted_segments(&dir.0, 2).unwrap();
         assert_eq!(next_segment(&dir.0).unwrap(), 1);
     }
 
