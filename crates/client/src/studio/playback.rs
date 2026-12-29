@@ -119,7 +119,15 @@ struct RemoveOnDrop(PathBuf);
 
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        // Windows refuses while a decoder that was just stopped still has the file open.
+        for _ in 0..250 {
+            match std::fs::remove_file(&self.0) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                _ => return,
+            }
+        }
     }
 }
 
@@ -462,7 +470,6 @@ fn run(
     if let Some(worker) = audio_worker {
         let _ = worker.join();
     }
-    std::fs::remove_file(file).map_err(|error| error.to_string())?;
     snapshot.lock().unwrap().state = PreviewState::Stopped;
     Ok(())
 }
@@ -789,7 +796,7 @@ mod tests {
         }
         assert_eq!(player.poll().state, PreviewState::Stopped);
         drop(player);
-        for _ in 0..250 {
+        for _ in 0..1500 {
             if !file.exists() {
                 break;
             }
