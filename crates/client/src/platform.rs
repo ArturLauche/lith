@@ -65,13 +65,48 @@ pub fn background_tool(name: &str) -> Command {
     command.into()
 }
 
+#[cfg(any(windows, test))]
+fn append_log(path: &Path) -> io::Result<fs::File> {
+    if fs::metadata(path).is_ok_and(|metadata| metadata.len() > 1_000_000) {
+        let _ = fs::OpenOptions::new().write(true).truncate(true).open(path);
+    }
+    fs::OpenOptions::new().create(true).append(true).open(path)
+}
+
+#[cfg(windows)]
+pub fn install_panic_log() {
+    use std::io::Write;
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(folder) = std::env::var_os("LOCALAPPDATA") {
+            let folder = Path::new(&folder).join("Lith");
+            if fs::create_dir_all(&folder).is_ok()
+                && let Ok(mut file) = append_log(&folder.join("crash.log"))
+            {
+                let time = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let thread = std::thread::current();
+                let _ = writeln!(
+                    file,
+                    "{time} Lith {} thread {:?}: {info}",
+                    env!("CARGO_PKG_VERSION"),
+                    thread.name()
+                );
+            }
+        }
+        previous(info);
+    }));
+}
+
 /// Where the encoder's messages go. A Windows program without a console has nowhere to print.
 pub fn encoder_messages() -> Stdio {
     #[cfg(windows)]
     if let Some(folder) = std::env::var_os("LOCALAPPDATA")
         && let folder = Path::new(&folder).join("Lith")
         && fs::create_dir_all(&folder).is_ok()
-        && let Ok(file) = fs::File::create(folder.join("ffmpeg.log"))
+        && let Ok(file) = append_log(&folder.join("ffmpeg.log"))
     {
         return file.into();
     }
@@ -347,6 +382,19 @@ pub fn process_may_be_alive(pid: u32) -> bool {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn logs_append_until_the_size_limit() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("lith-log-test-{}", std::process::id()));
+        fs::write(&path, b"old").unwrap();
+        write!(append_log(&path).unwrap(), "new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"oldnew");
+        fs::write(&path, vec![0; 1_000_001]).unwrap();
+        write!(append_log(&path).unwrap(), "fresh").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"fresh");
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn missing_media_executable_points_to_path() {

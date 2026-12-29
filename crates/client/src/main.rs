@@ -37,6 +37,8 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 fn main() -> iced::Result {
+    #[cfg(windows)]
+    platform::install_panic_log();
     let background =
         cfg!(target_os = "linux") && std::env::args().nth(1).as_deref() == Some("--background");
     if std::env::args().nth(1).as_deref() == Some("--check") {
