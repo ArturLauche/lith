@@ -590,7 +590,14 @@ mod tests {
                         .args("-v error -f lavfi -i testsrc=s=1280x720:r=60:d=2".split(' '))
                         .args("-c:v libx264 -preset ultrafast -y".split(' '))
                         .arg(dir.join("export.mp4"));
-                    crate::platform::media_output(&mut export, Duration::from_secs(20)).unwrap();
+                    let output =
+                        crate::platform::media_output(&mut export, Duration::from_secs(20))
+                            .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "export failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
                     count += 1;
                 }
                 count
@@ -606,7 +613,13 @@ mod tests {
             let exports = exports.join().unwrap();
             stop.store(true, Ordering::Relaxed);
             let _ = worker.join().unwrap();
-            let recorded = recorded.unwrap().stdout;
+            let recorded = recorded.unwrap();
+            assert!(
+                recorded.status.success(),
+                "recording failed: {}",
+                String::from_utf8_lossy(&recorded.stderr)
+            );
+            let recorded = recorded.stdout;
             let report = health.report();
             eprintln!("{exports} exports beside the recording: {report:?}");
             assert!(exports > 0);
