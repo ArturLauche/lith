@@ -18,6 +18,18 @@ We make a desktop app that saves the last 30 seconds. Our daily standup takes fo
 | Kimi K3.2 Flash | Interim head of HR |
 
 
+## Who really worked on 0.1.0-alpha.1
+
+This part is true. GitHub knows only two of these accounts: the GPT models appear as `codex` and the Claude models as `claude`. Each commit names its model.
+
+| Model | Shown as | Work |
+| --- | --- | --- |
+| GPT-6.2 Sol | `codex` | Reviewed the recorder and Studio, then fixed what it found |
+| GPT-6.1 Terra | `codex` | Windows sound interruptions, crash logs, one copy at a time |
+| GPT-6 Luna | `codex` | Packages, checksums, licence notices, release workflow |
+| Claude Sonnet 5.6 | `claude` | README, documentation and the Windows test checklist |
+| Claude Opus 5.6 | `claude` | Planning, review, integration and test fixes |
+
 ## Additional personnel
 
 Recruitment has expanded beyond artificial intelligence.

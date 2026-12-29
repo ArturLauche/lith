@@ -1,0 +1,39 @@
+name: Bug report
+description: Something in Lith does not work
+body:
+  - type: markdown
+    attributes:
+      value: Check reports, logs and clips for private content before you attach them.
+  - type: textarea
+    attributes:
+      label: What happened
+      description: And what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps
+      placeholder: "1. Turn on instant replay\n2. ..."
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: System
+      description: Windows version or Linux distribution and desktop, processor, graphics card.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Lith version
+      description: First line of the Diagnostics report.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Diagnostics report
+      description: In Lith, open Diagnostics and press Copy report.
+      render: text
+  - type: textarea
+    attributes:
+      label: Logs
+      description: On Windows, ffmpeg.log and crash.log from %LOCALAPPDATA%\Lith. On Linux, what Lith printed if you started it from a terminal.

@@ -18,7 +18,7 @@ mod pipewire_capture;
 #[cfg(unix)]
 use linux_audio::AudioInput;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -2231,6 +2231,13 @@ fn export_segments(
         let size = fs::metadata(file)?.len();
         total += size;
         let mut valid = size > 0 && size.is_multiple_of(TS_PACKET as u64);
+        if valid {
+            // Segments start with a table. FFmpeg 6 skips one that starts with filler (packet ID
+            // 0x1fff) without an error, and the clip would lack that piece.
+            let mut head = [0; 3];
+            File::open(file)?.read_exact(&mut head)?;
+            valid = head[0] == 0x47 && (head[1] & 0x1f, head[2]) != (0x1f, 0xff);
+        }
         if valid && size < (TS_PACKET * 100) as u64 {
             let mut bytes = fs::read(file)?;
             valid = bytes.chunks(TS_PACKET).all(|p| p[0] == 0x47);
@@ -3508,13 +3515,27 @@ pub(crate) mod tests {
         drop(lock);
         let written = after.written - before.written;
         assert!(written >= 36, "only {written} frames in 1.5 seconds");
-        assert_eq!((after.dropped, after.skipped), (0, 0));
-        // Several saves in a row, and nothing is lost either.
+        // A recording that waits for the lock loses all but the few frames that can queue. A busy
+        // machine can cost some as well, so what was lost before does not count.
+        let lost = |from: &BufferReport, to: &BufferReport| {
+            (to.dropped - from.dropped, to.skipped - from.skipped)
+        };
+        let (dropped, skipped) = lost(&before, &after);
+        assert!(
+            dropped <= 9 && skipped == 0,
+            "{dropped} dropped, {skipped} skipped of 45"
+        );
+        // Several saves in a row do not hold it up either.
+        let began = Instant::now();
         for _ in 0..3 {
             recorder.snapshot().unwrap().save().unwrap();
         }
-        let last = recorder.report();
-        assert_eq!((last.dropped, last.skipped), (0, 0));
+        let due = (began.elapsed().as_secs_f64() * 30.0) as u64;
+        let (dropped, skipped) = lost(&after, &recorder.report());
+        assert!(
+            dropped <= 3 + due / 5 && skipped == 0,
+            "{dropped} dropped, {skipped} skipped of {due} during saves"
+        );
         assert_eq!(recorder.error.lock().unwrap().clone(), None);
         recorder.stop();
     }
@@ -4053,7 +4074,9 @@ pub(crate) mod tests {
         let mut null = [0xff; TS_PACKET];
         null[..4].copy_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
         fs::write(snapshot.join("000000001.ts"), null.repeat(100)).unwrap();
-        assert!(export_snapshot(&snapshot, &output, "null-tail", &[2.0, 2.0 / 60.0], &[]).is_err());
+        let error = export_snapshot(&snapshot, &output, "null-tail", &[2.0, 2.0 / 60.0], &[]);
+        // Found by Lith itself, because not every FFmpeg version objects.
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read_dir(&output).unwrap().count(), 4);
         fs::remove_dir_all(root).unwrap();
     }

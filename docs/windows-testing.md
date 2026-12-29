@@ -1,0 +1,122 @@
+# Windows test checklist
+
+For the first alpha. Do the **core run** first (about 20 minutes), then the rest when you have time. Tick a box only if you saw the expected result. If not, write down what happened and carry on.
+
+Test PC: Ryzen 5 5600, Radeon RX 9060 XT.
+
+**AMD graphics cannot encode on Windows yet.** Lith only supports NVIDIA cards there, so your processor does the encoding, also with **Automatic**. That is expected, not a bug.
+
+## Get the ZIP
+
+1. Sign in to GitHub and open the release pull request.
+2. Under **Checks**, open the CI run and download the **lith-windows-x64** artifact from the run's summary page.
+3. The download is a ZIP that holds `lith-windows-x64.zip` and `SHA256SUMS-windows.txt`. Extract it.
+4. In PowerShell, in that folder, compare the two values. They must match (capital letters do not matter):
+
+   ```powershell
+   (Get-FileHash .\lith-windows-x64.zip -Algorithm SHA256).Hash
+   Get-Content .\SHA256SUMS-windows.txt
+   ```
+
+5. Extract the whole `lith-windows-x64.zip` into a new, empty folder. It creates a `Lith` folder.
+
+## Core run
+
+### Fresh start
+
+- [ ] In PowerShell run `Get-Command ffmpeg`. **Expected:** "not recognized". If FFmpeg is found, note it; the next step must still name Lith's own copy.
+- [ ] In the `Lith` folder run `./lith-client.exe --check | Out-String`. **Expected:** both `ffmpeg` and `ffprobe` paths are inside `Lith\ffmpeg`, and the last line is `Encoders: Software works, Automatic uses Software`.
+- [ ] Double-click `lith-client.exe`. Windows may warn about an unknown publisher. **Expected:** the Lith window opens, with no console window.
+
+### Instant replay
+
+- [ ] Under **Recording**, keep **Record desktop sound** on, turn **Record my microphone** on and pick your microphone. Save changes.
+- [ ] On **Overview** press **Turn on**. **Expected:** "Instant replay is on" and the line starts to fill.
+- [ ] Wait 40 seconds with something moving on screen, then press **F9**. **Expected:** a sound, and a new clip under **Clips** and in `%USERPROFILE%\Videos\Lith`.
+- [ ] Play the clip. **Expected:** about the last 30 seconds (a few seconds more or less is fine), ending when you pressed F9, smooth, with your main screen.
+
+### Sound, both together
+
+- [ ] Play music and talk, then save. **Expected:** both are clear, with no crackle, gaps, speed or pitch changes.
+
+### Sync
+
+- [ ] Play a video with a visible click or flash that makes a sound, and clap once in front of the microphone while you play it. Wait 20 seconds, do both again, and save. **Expected:** at the start and at the end of the clip, the click is heard when it is seen. Your clap lines up the same way both times (compare it with the video you saw).
+
+### Saving many times during a recording
+
+- [ ] Press **Record everything**. Press **F9** ten times, about 5 seconds apart. Then press **Stop recording**. **Expected:** ten replay clips and one long clip, all of them play, and the long one has no jumps or silent parts at the moments you saved.
+
+### Starting twice, closing, reopening
+
+- [ ] With Lith open, start `lith-client.exe` again. **Expected:** a message "Lith is already open or still finishing a recording." Only one Lith window stays.
+- [ ] Close the window while replay is on. **Expected:** Lith quits (there is no tray on Windows yet). Task Manager shows no `lith-client.exe` or `ffmpeg.exe` after a few seconds.
+- [ ] Open Lith again. **Expected:** your settings and clips are still there, and **Turn on** works.
+
+## The rest
+
+### Sound, one at a time
+
+- [ ] Microphone off, desktop sound on. Turn replay off and on, play music, talk, save. **Expected:** music only.
+- [ ] Desktop sound off, microphone on. Same again. **Expected:** your voice only.
+- [ ] Both on again for the tests below.
+
+### Device change while recording
+
+Set **Speakers or headphones** to **Default playback device** and the microphone to **Default microphone**. Leave more than 20 seconds between changes: several in one minute stop the recorder on purpose.
+
+- [ ] With replay on, switch the default output in Windows (speakers to headphones). Play music for 20 seconds and save. **Expected:** replay stays on, Lith reports that recording resumed, and the new device's sound is in the clip.
+- [ ] Unplug and replug the microphone. Talk for 20 seconds and save. **Expected:** replay stays on and the voice is back.
+
+### Continuous recording
+
+- [ ] Press **Record everything**, leave it for 10 minutes, then stop. **Expected:** one clip of about 10 minutes that plays to the end, with sound still in sync.
+
+### A game
+
+Pick an FPS with a frame counter. Use the same place or benchmark both times.
+
+- [ ] Close Lith and note the FPS.
+- [ ] Turn replay on (30 FPS, **Balanced**) and note the FPS. **Expected:** some loss, because the processor encodes. The game stays playable.
+- [ ] Repeat at 60 FPS and note it.
+- [ ] Press **F9** in the game. **Expected:** the clip saves while the game has focus and shows the game without long freezes.
+- [ ] Press **Alt+F9** twice. **Expected:** replay turns off, then on.
+- [ ] Open **Diagnostics**. Note **Dropped, encoder busy** and **Skipped, encoder stalled**.
+
+### Studio
+
+- [ ] Under **Clips**, choose **Edit** on a clip. Cut it (**S**), remove one part, add a text and a music file. **Expected:** preview plays with the changes.
+- [ ] Press **Back to clips**, then open the same clip again. **Expected:** the edits are still there.
+- [ ] Press **Export**, then **Play export**. **Expected:** the video matches the preview and the original clip is unchanged.
+
+### Recovery after ending it in Task Manager
+
+- [ ] Press **Record everything**, wait 1 minute, then end `lith-client.exe` in Task Manager (**Details** tab, **End task**). Note whether `ffmpeg.exe` also goes away.
+- [ ] Open Lith and press **Turn on**. **Expected:** **Diagnostics** shows "Recovered" with a file name, and that clip plays up to nearly the moment you ended Lith.
+
+## Results
+
+| Test | Pass or fail | Notes |
+| --- | --- | --- |
+| Fresh start | | |
+| Instant replay | | |
+| Sound together | | |
+| Sync, start and end | | |
+| Many saves | | |
+| Twice, close, reopen | | |
+| Sound one at a time | | |
+| Device change | | |
+| Continuous recording | | |
+| Game FPS: Lith off | | |
+| Game FPS: on, 30 / 60 | | |
+| Studio | | |
+| Task Manager recovery | | |
+
+## What to send back
+
+- This table.
+- **Diagnostics → Copy report**, taken before you close Lith, because it covers the current run.
+- `%LOCALAPPDATA%\Lith\ffmpeg.log`, and `%LOCALAPPDATA%\Lith\crash.log` if it exists.
+- One bad clip, if you have one.
+
+Check them for private content first. The report leaves out your home folder's name but can name clip files, the logs can contain full paths, and a clip shows your screen and records your voice.

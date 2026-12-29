@@ -18,7 +18,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: desktop-file-validate packaging/lith.desktop
-      - run: cargo install --locked --version 0.9.3 cargo-about
+      - run: cargo install --locked --version 0.9.3 --features cli cargo-about
       - run: cargo about generate --fail --locked --manifest-path crates/client/Cargo.toml --config packaging/about.toml --output-file target/THIRD-PARTY-LICENSES.txt packaging/licenses.hbs
       - run: cargo build --locked --release -p lith-client
       - name: Report Linux runtime requirements
@@ -54,7 +54,7 @@ jobs:
       - run: cargo check --locked --workspace --all-targets
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
-      - run: cargo install --locked --version 0.9.3 cargo-about
+      - run: cargo install --locked --version 0.9.3 --features cli cargo-about
       - run: cargo about generate --fail --locked --manifest-path crates/client/Cargo.toml --config packaging/about.toml --output-file target/THIRD-PARTY-LICENSES.txt packaging/licenses.hbs
       - run: cargo build --locked --release -p lith-client
       # The crate's default MSVC build can use a machine-installed VC runtime.
