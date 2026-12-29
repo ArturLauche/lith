@@ -462,6 +462,7 @@ fn run(
     if let Some(worker) = audio_worker {
         let _ = worker.join();
     }
+    std::fs::remove_file(file).map_err(|error| error.to_string())?;
     snapshot.lock().unwrap().state = PreviewState::Stopped;
     Ok(())
 }
