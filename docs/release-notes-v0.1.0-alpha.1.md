@@ -7,6 +7,7 @@ This is a first alpha. Expect bugs, and do not rely on it for footage you cannot
 ## What it does
 
 - Instant replay of the last 2 seconds to 10 minutes (high quality settings can shorten long ones), and continuous recording.
+- Footage survives a full disk, and a recording that a crash or a power cut interrupted becomes a clip on the next start.
 - Desktop sound and microphone.
 - A clip library with favorites and games, and smaller copies for sites with size limits.
 - Studio: cut clips and add text, pictures and music.

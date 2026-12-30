@@ -72,6 +72,7 @@
 - Long recordings had a short hole or a cut in their sound every few minutes, because no sound device keeps time exactly like the computer. Sound now stays within about 10 ms without them.
 - A full disk could cost the whole replay, although its footage was still there. It is kept now, and Lith says that the disk is full.
 - A recording could not be recovered after a power cut if its last pieces were empty, and long recordings could not be joined on slow disks.
+- Turning replay on and cancelling at once could delete the footage that was kept from before.
 - Clips are written to the disk completely before the recording they were made from is deleted.
 - A new clip folder is used at once, and one that was removed is made again. Before, saves failed until replay was turned off and on.
 - Saving a replay that filled its 512 MB failed now and then, and stopping a recording could cut off its last second.
