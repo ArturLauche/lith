@@ -871,6 +871,7 @@ fn finish_recording(
         status.note("Finishing recording…");
     }
     let finish = move || {
+        let short = recording.short.clone();
         let result = recording.finish();
         drop(recorder);
         let mut status = board.lock();
@@ -880,7 +881,14 @@ fn finish_recording(
                     .iter()
                     .map(|clip| clip.display().to_string())
                     .collect::<Vec<_>>();
-                status.note(format!("Saved {}", names.join(", ")));
+                let names = names.join(", ");
+                if short.load(std::sync::atomic::Ordering::Relaxed) {
+                    status.warn(format!(
+                        "Saved {names}, but the last moments may be missing because the encoder was too slow"
+                    ));
+                } else {
+                    status.note(format!("Saved {names}"));
+                }
                 status.last_export = clips.last().cloned();
                 status.export_revision = status.export_revision.wrapping_add(1);
             }
@@ -1026,7 +1034,7 @@ async fn start_capture(
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e: io::Error| e.to_string())
+    .map_err(|e: std::io::Error| e.to_string())
 }
 
 /// Notice when screen sharing is ended from outside, such as in the desktop's panel.
