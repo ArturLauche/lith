@@ -382,7 +382,7 @@ impl App {
                 ),
                 style::setting(
                     "Resolution",
-                    "A smaller picture makes smaller files.",
+                    "A smaller picture makes smaller files. Graphics cards record at most 4096 pixels on each side, so larger screens are made to fit.",
                     choice(
                         RESOLUTIONS,
                         &form.resolution,

@@ -1193,18 +1193,8 @@ impl AudioInputs {
         }
     }
 
-    /// Report source changes. Returns a reason when the inputs must be reopened.
-    fn poll(&mut self, shared: &Shared) -> Option<String> {
-        // A Windows endpoint cannot be reopened in place; a new run picks the current device.
-        #[cfg(windows)]
-        let _ = shared;
-        #[cfg(windows)]
-        for input in [&self.desktop, &self.microphone].into_iter().flatten() {
-            if let Some(error) = input.error() {
-                return Some(error);
-            }
-        }
-        #[cfg(unix)]
+    /// Report source changes. Returns why the inputs must be reopened, if they must.
+    fn poll(&mut self, shared: &Shared) -> Option<End> {
         for (input, name) in [
             (&self.desktop, "Desktop audio"),
             (&self.microphone, "Microphone"),
@@ -1215,7 +1205,6 @@ impl AudioInputs {
                 ));
             }
         }
-        #[cfg(unix)]
         if let Some(input) = &self.microphone {
             shared.microphone_mute.set_available(input.connected());
         }
@@ -1231,6 +1220,15 @@ impl AudioInputs {
                 }) {
                     *current = None;
                 }
+            }
+        }
+        #[cfg(windows)]
+        for input in [&self.desktop, &self.microphone].into_iter().flatten() {
+            if let Some(failure) = input.failure() {
+                return Some(End::Interrupted(failure));
+            }
+            if input.needs_reopening() {
+                return Some(End::SoundChanged("another sound device is used now".into()));
             }
         }
         None
@@ -1259,6 +1257,7 @@ struct Shared {
 struct Resumed {
     series: u32,
     run: u32,
+    fit: bool,
     format: Option<Format>,
     titles: Option<Vec<String>>,
 }
@@ -1294,6 +1293,10 @@ enum End {
     FormatChanged,
     /// The encoder may be healthy, but its timeline cannot continue.
     Interrupted(String),
+    /// Sound goes on with other settings. This is no fault of the encoder, however often it is.
+    // Linux converts every source to one format, so only Windows needs this.
+    #[cfg_attr(unix, allow(dead_code))]
+    SoundChanged(String),
     EncoderFailed(io::Error),
 }
 
@@ -1311,7 +1314,9 @@ fn writer(
 ) -> io::Result<()> {
     let size = settings.width.zip(settings.height);
     let (mut selected, args) = crate::encoder::detect(&settings.encoder)?;
-    let mut args = crate::encoder::capture_video_args(&args, size);
+    // Kept after a change to the processor, because footage of two sizes cannot be joined.
+    let fit = selected != "Software";
+    let mut args = crate::encoder::capture_video_args(&args, size, fit);
     let mut video = Video::default();
     let mut restarts = std::collections::VecDeque::new();
     let mut series = 0;
@@ -1323,7 +1328,15 @@ fn writer(
         first_run = resumed.run;
         video.format = resumed.format;
         titles = resumed.titles;
+        let large = |(width, height): (u32, u32)| width.max(height) > crate::encoder::LARGEST;
+        let picture = size.or(video.format.map(|format| (format.width, format.height)));
+        if resumed.fit != fit && picture.is_some_and(large) {
+            // The processor and graphics cards record this in two sizes.
+            series += 1;
+            titles = None;
+        }
     }
+    shared.report.lock().unwrap().fit = fit;
     for run in first_run.. {
         let inputs = AudioInputs::open(&dir, &settings, shared);
         let current = inputs.titles(settings.audio_tracks);
@@ -1355,12 +1368,18 @@ fn writer(
                     Some("Capture size changed; new replays start from here.".into());
                 None
             }
+            End::SoundChanged(reason) => {
+                eprintln!("Lith: restarting encoder: {reason}");
+                *shared.warning.lock().unwrap() =
+                    Some(format!("Recording resumed after an interruption: {reason}"));
+                None
+            }
             End::Interrupted(reason) => Some(reason),
             End::EncoderFailed(error) => {
                 if settings.encoder == "Auto" && selected != "Software" {
                     let (software, software_args) = crate::encoder::detect("Software")?;
                     selected = software;
-                    args = crate::encoder::capture_video_args(&software_args, size);
+                    args = crate::encoder::capture_video_args(&software_args, size, fit);
                 }
                 Some(error.to_string())
             }
@@ -1441,8 +1460,8 @@ fn record(
         if stop.load(Ordering::Relaxed) {
             break End::Stopped;
         }
-        if let Some(reason) = inputs.poll(shared) {
-            break End::Interrupted(reason);
+        if let Some(end) = inputs.poll(shared) {
+            break end;
         }
         // Slots to fill with the previous frame, then the new frame if there is one.
         let (repeats, frame) = match receiver.recv_timeout(Duration::from_millis(50)) {
@@ -1676,6 +1695,8 @@ pub struct BufferReport {
     /// Negotiated capture size and pixel format.
     pub source: String,
     format: Option<Format>,
+    /// Whether large pictures were made to fit graphics cards.
+    fit: bool,
     pub written: u64,
     run_written: u64,
     pub dropped: u64,
@@ -1780,6 +1801,7 @@ impl FfmpegRecorder {
             Resumed {
                 series,
                 run,
+                fit: old.fit,
                 format: old.format,
                 titles: old.audio_tracks.get(&series).cloned(),
             }
@@ -1787,6 +1809,7 @@ impl FfmpegRecorder {
             Resumed {
                 series: series + 1,
                 run,
+                fit: false,
                 format: None,
                 titles: None,
             }
