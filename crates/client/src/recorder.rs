@@ -2183,6 +2183,13 @@ impl FfmpegRecorder {
         })
     }
 
+    /// Take the footage back from a recorder that was to continue it and is not needed after all.
+    pub fn take_back(&mut self, mut buffer: Buffer) {
+        self.dir = std::mem::take(&mut buffer.dir);
+        *self.shared.report.lock().unwrap() = buffer.report.clone();
+        self.handed_over = false;
+    }
+
     /// Seconds of the replay that fit the storage at this quality.
     pub fn capacity(&self) -> u32 {
         let fits = self.shared.byte_limit / (u64::from(self.settings.bitrate) * 125).max(1);
@@ -3171,6 +3178,27 @@ pub(crate) mod tests {
             ..Settings::default()
         };
         FfmpegRecorder::start_in(settings, replay, counting_capture(0, Arc::default()))
+    }
+
+    #[test]
+    fn a_cancelled_resume_gives_the_footage_back() {
+        let root = scratch_dir("cancelled");
+        let mut kept = synthetic(&root.0);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while kept.report().available_seconds < 4.0 {
+            assert!(Instant::now() < deadline, "no footage");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let buffer = kept.hand_over().unwrap();
+        let settings = kept.settings.clone();
+        let mut resumed =
+            FfmpegRecorder::resume(settings, buffer, counting_capture(0, Arc::default()));
+        kept.take_back(resumed.hand_over().unwrap());
+        drop(resumed);
+        assert!(kept.report().available_seconds >= 4.0);
+        assert!(kept.snapshot().unwrap().save().unwrap().exists());
+        // It is deleted with its owner again, and can be continued again.
+        assert!(kept.hand_over().is_some());
     }
 
     #[test]

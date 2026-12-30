@@ -254,7 +254,8 @@ impl Backend {
     async fn stop(&mut self) {
         self.board.lock().microphone_mute = MicrophoneMuteStatus::Unavailable;
         if let Some(starting) = self.starting.take() {
-            cancel_start(starting).await;
+            let kept = self.kept.as_ref().map(|kept| kept.recorder.clone());
+            cancel_start(starting, kept).await;
         }
         #[cfg(unix)]
         stop_portal(self.screencast.take()).await;
@@ -468,7 +469,9 @@ impl Backend {
     /// Capture is running, or could not start.
     fn started(&mut self, result: CaptureResult) {
         match result {
-            Ok(Some((session, recorder))) => {
+            Ok(Some((session, mut recorder))) => {
+                // The clip folder may have changed while the desktop asked for the screen.
+                recorder.set_output(&self.settings);
                 #[cfg(unix)]
                 {
                     self.screencast = Some(watch_session(session, recorder.error.clone()));
@@ -619,7 +622,7 @@ impl Backend {
     async fn shut_down(mut self) {
         self.board.lock().closing = true;
         if let Some(starting) = self.starting.take() {
-            cancel_start(starting).await;
+            cancel_start(starting, None).await;
         }
         stop_portal(self.hotkeys.take()).await;
         #[cfg(unix)]
@@ -805,12 +808,18 @@ async fn stop_portal(task: Option<PortalTask>) {
     }
 }
 
-async fn cancel_start(starting: Starting) {
+async fn cancel_start(starting: Starting, kept: Option<SharedRecorder>) {
     let _ = starting.cancel.send(());
-    if let Ok(Ok(Some((_session, recorder)))) = starting.task.await {
+    if let Ok(Ok(Some((_session, mut recorder)))) = starting.task.await {
         #[cfg(unix)]
         close_session(_session).await;
-        let _ = tokio::task::spawn_blocking(move || drop(recorder)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            // It may have taken the kept footage already.
+            if let (Some(kept), Some(buffer)) = (kept, recorder.hand_over()) {
+                kept.lock().unwrap().take_back(buffer);
+            }
+        })
+        .await;
     }
 }
 
@@ -1004,21 +1013,20 @@ async fn start_capture(
     kept: Option<SharedRecorder>,
     mut stop: oneshot::Receiver<()>,
 ) -> CaptureResult {
-    let recorder = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         // Before the footage is taken, which would be lost if this failed.
         settings.validate()?;
         std::fs::create_dir_all(&settings.output)?;
+        if stop.try_recv().is_ok() {
+            return Ok(None);
+        }
         let buffer = kept.and_then(|kept| kept.lock().unwrap().hand_over());
-        FfmpegRecorder::start(settings, buffer)
+        // Cancelled from here on, `cancel_start` gives the footage back.
+        FfmpegRecorder::start(settings, buffer).map(|recorder| Some(((), recorder)))
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-    if stop.try_recv().is_ok() {
-        let _ = tokio::task::spawn_blocking(move || drop(recorder)).await;
-        return Ok(None);
-    }
-    Ok(Some(((), recorder)))
+    .map_err(|e: io::Error| e.to_string())
 }
 
 /// Notice when screen sharing is ended from outside, such as in the desktop's panel.
