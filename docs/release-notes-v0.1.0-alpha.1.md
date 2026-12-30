@@ -25,7 +25,6 @@ Compare each download with its `SHA256SUMS` file.
 - Lith records one screen at a time. On Windows it is the main one.
 - Clip lengths are approximate, because footage is stored in pieces of about two seconds.
 - At very high resolutions memory use is high: at 8K and 60 FPS, the 12 uncompressed frames that may wait can take about 1.5 GB. A cap is planned after the alpha.
-- When a sound device's clock drifts, Lith corrects it now and then in small steps.
 - Quitting waits for a running Studio export.
 - Studio cannot yet point a missing picture or music file to its new place. It can for videos.
 - On Linux, GNOME, Sway and Hyprland are untested. The tray has been tested on KDE Plasma. Without a tray, as on standard GNOME, closing the window quits Lith.
