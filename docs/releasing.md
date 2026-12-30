@@ -33,7 +33,7 @@ To change FFmpeg:
 1. Change the pins in `packaging/ffmpeg.env`. Prefer a build from the last day of a month, because those are kept for two years. Lith needs a GPL variant, as the LGPL ones have no x264.
 2. Open a pull request. The **FFmpeg source** workflow collects the source with `packaging/ffmpeg-source/collect.sh` and fails if any part or licence is missing.
 3. Put the new `LICENSES.txt` into `packaging/ffmpeg-licenses.txt`.
-4. Keep the `…-source.tar` parts and the build's own ZIP in a new draft release, and put its name into `packaging/ffmpeg.env` and the SHA-256 of the parts into `packaging/ffmpeg-source/SHA256SUMS`.
+4. Put a new name for `SOURCE_RELEASE` into `packaging/ffmpeg.env`. Then start the workflow by hand on your branch with the number of the run that collected the source. It makes the draft release and prints the SHA-256 of the parts, which go into `packaging/ffmpeg-source/SHA256SUMS`.
 
 ## Undo a bad tag or draft
 
