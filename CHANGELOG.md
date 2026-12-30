@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0-alpha.1 (30 December 2026)
+## 0.1.0-alpha.1 (31 December 2026)
 
 ### Added
 
