@@ -7,7 +7,7 @@ A `v*` tag makes CI build the archives and create a **draft** prerelease. Nothin
 - [ ] The version is the same in `crates/client/Cargo.toml`, `crates/shared/Cargo.toml` and `crates/server/Cargo.toml`, and `Cargo.lock` is up to date.
 - [ ] The checks in [CONTRIBUTING](../CONTRIBUTING.md) pass, and CI is green.
 - [ ] The hardware test is done ([Windows checklist](windows-testing.md)) and its failures are fixed or listed as known limits.
-- [ ] `packaging/ffmpeg-source/` holds the source matching the FFmpeg in the Windows ZIP (see below).
+- [ ] The release named `SOURCE_RELEASE` in `packaging/ffmpeg.env` holds the source of the FFmpeg in the Windows ZIP (see below).
 - [ ] The date is set in `CHANGELOG.md`, and the release notes in `docs/` are current.
 - [ ] All of the above is committed to `main`.
 - [ ] **Owner only:** tag that commit and push the tag. The tag must be `v` plus the client version.
@@ -17,16 +17,23 @@ A `v*` tag makes CI build the archives and create a **draft** prerelease. Nothin
   git push origin v0.1.0-alpha.1
   ```
 
-- [ ] Wait for CI, then open the draft release. It should have the Linux and Windows archives, both `SHA256SUMS` files, Lith's source and the FFmpeg source.
+- [ ] Wait for CI, then open the draft release. It should have the Linux and Windows archives, both `SHA256SUMS` files, Lith's source and FFmpeg's `…-source.tar`.
 - [ ] Download the Windows ZIP from the draft, check its SHA-256 and do the core run again: it is a new build.
 - [ ] Replace the draft's placeholder text with the release notes.
 - [ ] **Owner only:** publish.
 
 ## FFmpeg source
 
-The Windows ZIP carries FFmpeg binaries under GPL version 3. Section 6 of the GPL says that whoever hands out binaries must also offer the matching source. So `packaging/ffmpeg-source/` needs the source of that exact build: FFmpeg, every library built into it, build scripts, patches, configuration and checksums. A link to a project's home page is not enough. See [its README](../packaging/ffmpeg-source/README.txt).
+The Windows ZIP carries FFmpeg under GPL version 3. Section 6 of the GPL says that whoever hands out programs must also offer their complete source: FFmpeg, every library built into it, build scripts, patches and configuration. A link to a project's home page is not enough.
 
-The release job stops if the folder holds only the README. It cannot tell whether the content is complete or matching, so check that yourself. When the FFmpeg version in `packaging/package-windows.ps1` changes, replace the source too.
+`packaging/ffmpeg.env` names one exact build. The source for it is collected once and kept in this repository, as a file in an unpublished draft release, because the builder deletes old builds. The release job checks its SHA-256 and attaches it to Lith's release. It stops if the file is missing or different.
+
+To change FFmpeg:
+
+1. Change the pins in `packaging/ffmpeg.env`. Prefer a build from the last day of a month, because those are kept for two years. Lith needs a GPL variant, as the LGPL ones have no x264.
+2. Open a pull request. The **FFmpeg source** workflow collects the source with `packaging/ffmpeg-source/collect.sh` and fails if any part or licence is missing.
+3. Put the new `LICENSES.txt` into `packaging/ffmpeg-licenses.txt`.
+4. Keep the `…-source.tar` parts and the build's own ZIP in a new draft release, and put its name into `packaging/ffmpeg.env` and the SHA-256 of the parts into `packaging/ffmpeg-source/SHA256SUMS`.
 
 ## Undo a bad tag or draft
 
