@@ -695,6 +695,8 @@ pub async fn run(
     let start = preferences.behavior.start_buffer;
     let mut backend = Backend::new(board.clone(), sender, &preferences);
     backend.apply(preferences).await;
+    // After a crash people open Lith to look for their recording, before they turn replay on.
+    recover_recordings(&backend.settings, board.clone());
     if start {
         backend.start();
     }

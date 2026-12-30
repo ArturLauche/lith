@@ -3,14 +3,15 @@ use super::audio_timeline::{
     TimelineEnd,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::ptr::null_mut;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,7 +30,12 @@ use windows_sys::Win32::System::Pipes::{
 
 pub const DEFAULT: &str = "@DEFAULT_MONITOR@";
 pub const DEFAULT_MICROPHONE: &str = "@DEFAULT_SOURCE@";
-const QUEUE: usize = 32;
+/// Two seconds of the usual 10 ms blocks, as long as video may wait for an encoder that is held up.
+const QUEUE: usize = 200;
+/// What Windows keeps for a callback that is late.
+const BUFFER: Duration = Duration::from_millis(200);
+/// Time between two attempts to connect to a device.
+const RETRY: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
@@ -85,190 +91,136 @@ pub fn microphone_devices() -> Result<Vec<Device>, String> {
     Ok(list)
 }
 
+/// How the samples of a device look. An encoder run cannot change it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shape {
+    format: &'static str,
+    rate: u32,
+    channels: u16,
+    frame_bytes: usize,
+}
+
+/// What most Windows devices use, for a track whose device is not there yet.
+const USUAL: Shape = Shape {
+    format: "f32le",
+    rate: 48_000,
+    channels: 2,
+    frame_bytes: 8,
+};
+
+/// The last format of each source, for when it is not there while an encoder starts. Otherwise a
+/// device that comes and goes would ask for another encoder each time.
+static SEEN: Mutex<BTreeMap<(String, bool), Shape>> = Mutex::new(BTreeMap::new());
+
+/// A device that delivers sound from `play` until this is dropped.
+struct Connection {
+    name: String,
+    shape: Shape,
+    /// Says why, once the device is gone or is not the default any more.
+    lost: Receiver<String>,
+    /// Not before the format is known to fit. Also keeps the device's stream.
+    play: Box<dyn Fn() -> io::Result<()> + Send>,
+}
+
+/// Connects to the device that is wanted now.
+type Connect = Box<dyn FnMut(&SyncSender<Packet>) -> io::Result<Connection> + Send>;
+
 pub(super) struct AudioInput {
     pub name: String,
     pub path: String,
     pub format: &'static str,
     pub rate: u32,
     pub channels: u16,
-    _stream: cpal::Stream,
     start: Option<SyncSender<Instant>>,
     end: Arc<TimelineEnd>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     errors: Receiver<String>,
+    /// Why the encoder gets no more sound at all.
+    failed: Receiver<String>,
+    connected: Arc<AtomicBool>,
+    reopen: Arc<AtomicBool>,
+    /// Whether another device may still be started. Held while one is.
+    open: Arc<Mutex<bool>>,
     mute: Option<Arc<MicrophoneMute>>,
 }
 
 impl AudioInput {
+    /// Record from a device. Without one the track is silent until it appears.
     pub fn open(
         source: &str,
         microphone: bool,
         mute: Option<Arc<MicrophoneMute>>,
         health: Arc<SoundHealth>,
     ) -> io::Result<Self> {
-        let host = cpal::default_host();
-        let default_source = if microphone {
-            DEFAULT_MICROPHONE
-        } else {
-            DEFAULT
-        };
-        let follow_default = source == default_source;
-        let device = if follow_default {
-            if microphone {
-                host.default_input_device()
-            } else {
-                host.default_output_device()
-            }
-        } else {
-            let devices = if microphone {
-                host.input_devices()
-                    .map_err(io::Error::other)?
-                    .collect::<Vec<_>>()
-            } else {
-                host.output_devices()
-                    .map_err(io::Error::other)?
-                    .collect::<Vec<_>>()
-            };
-            devices
-                .into_iter()
-                .find(|d| d.id().is_ok_and(|id| id.to_string() == source))
-        }
-        .ok_or_else(|| {
-            io::Error::other(if microphone {
-                "Windows microphone is unavailable"
-            } else {
-                "Windows playback device is unavailable"
-            })
-        })?;
-        let id = device.id().map_err(io::Error::other)?;
-        let name = label(&device);
-        let native = if microphone {
-            device.default_input_config().map_err(io::Error::other)?
-        } else {
-            device.default_output_config().map_err(io::Error::other)?
-        };
-        let config = native.config();
-        let format = match native.sample_format() {
-            cpal::SampleFormat::F32 => "f32le",
-            cpal::SampleFormat::I16 => "s16le",
-            cpal::SampleFormat::I24 | cpal::SampleFormat::I32 => "s32le",
-            cpal::SampleFormat::F64 => "f64le",
-            _ => {
-                return Err(io::Error::other(
-                    "Unsupported Windows loopback sample format",
-                ));
-            }
-        };
-        if !(1..=8).contains(&config.channels) || !(8_000..=192_000).contains(&config.sample_rate) {
-            return Err(io::Error::other(
-                "Unsupported Windows loopback channel count or sample rate",
-            ));
-        }
-        let frame_bytes = usize::from(config.channels) * native.sample_format().sample_size();
-        let rate = config.sample_rate;
-        let (packets, input) = mpsc::sync_channel(QUEUE);
-        let (send_error, errors) = mpsc::sync_channel(1);
-        let stream_error = send_error.clone();
-        let capture_mute = if microphone { mute.clone() } else { None };
-        let mut quiet_until = None;
-        let device_clock = device_clock()?;
-        let mut sample_clock = SampleClock::new(rate, DEVICE_JITTER);
-        let xrun = Arc::new(AtomicBool::new(false));
-        let capture_xrun = xrun.clone();
-        let (capture_health, device_health) = (health.clone(), health.clone());
-        let stream = device
-            .build_input_stream_raw(
-                config,
-                native.sample_format(),
-                move |data, info| {
-                    // Windows stamps each block with the moment its first sample was played or
-                    // heard. The callback's own time is of no use: it is the age of the device's
-                    // position, not the present.
-                    let captured = info.timestamp().capture;
-                    let captured = captured.duration_since(cpal::StreamInstant::ZERO);
-                    let bytes = data.bytes();
-                    let frames = bytes.len() / frame_bytes;
-                    // Bound each callback as well as the queue. Missing intervals become silence.
-                    if frames > rate as usize / 2 {
-                        capture_health.lose_block();
-                    } else {
-                        let length = Duration::from_secs_f64(frames as f64 / f64::from(rate));
-                        let now = Instant::now();
-                        let arrival = now.checked_sub(length).unwrap_or(now);
-                        let time = device_clock.instant(captured, arrival);
-                        let time = if capture_xrun.swap(false, Ordering::Relaxed) {
-                            sample_clock.stamp_after_xrun(time, frames)
-                        } else {
-                            sample_clock.stamp(time, frames)
-                        };
-                        let mut data_bytes = bytes.to_vec();
-                        if data.sample_format() == cpal::SampleFormat::I24 {
-                            // CPAL right-aligns I24 in an i32. FFmpeg's s32 expects full-scale samples.
-                            for sample in data_bytes.as_chunks_mut::<4>().0 {
-                                sample.copy_within(..3, 1);
-                                sample[0] = 0;
-                            }
-                        }
-                        if let Some(mute) = &capture_mute {
-                            mute.capture(&mut data_bytes, &mut quiet_until);
-                        }
-                        let packet = Packet {
-                            time,
-                            data: data_bytes,
-                        };
-                        capture_health.hand_on(&packets, packet);
-                    }
-                },
-                move |error| {
-                    if error.kind() == cpal::ErrorKind::Xrun {
-                        xrun.store(true, Ordering::Relaxed);
-                        device_health.device_glitch();
-                    } else {
-                        let source = if microphone { "microphone" } else { "playback" };
-                        let _ = stream_error
-                            .try_send(format!("Windows {source} capture failed: {error}"));
-                    }
-                },
-                Some(Duration::from_secs(2)),
-            )
-            .map_err(io::Error::other)?;
-        stream.play().map_err(io::Error::other)?;
+        let (key, capture_mute, capture_health) = (
+            (source.to_owned(), microphone),
+            mute.clone(),
+            health.clone(),
+        );
+        let seen = || SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let usual = seen().get(&key).copied().unwrap_or(USUAL);
+        let connect = Box::new(move |packets: &SyncSender<Packet>| {
+            let device = connect_device(
+                &key.0,
+                microphone,
+                capture_mute.clone(),
+                capture_health.clone(),
+                packets.clone(),
+            )?;
+            seen().insert(key.clone(), device.shape);
+            Ok(device)
+        });
+        Self::from_devices(connect, usual, mute, health)
+    }
 
+    fn from_devices(
+        mut connect: Connect,
+        usual: Shape,
+        mute: Option<Arc<MicrophoneMute>>,
+        health: Arc<SoundHealth>,
+    ) -> io::Result<Self> {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_nanos();
         let path = format!(r"\\.\pipe\lith-audio-{}-{nonce}", std::process::id());
         let pipe = open_pipe(&path)?;
-        let (start, origin) = mpsc::sync_channel(1);
+        let (packets, input) = mpsc::sync_channel(QUEUE);
+        let (send_error, errors) = mpsc::sync_channel(4);
+        let (send_failure, failed) = mpsc::sync_channel(1);
+        let connection = connect(&packets)
+            .and_then(|device| (device.play)().map(|()| device))
+            .map_err(|error| {
+                let _ = send_error.try_send(error.to_string());
+            })
+            .ok();
+        let shape = connection.as_ref().map_or(usual, |device| device.shape);
+        let name = connection
+            .as_ref()
+            .map_or("not connected".into(), |device| device.name.clone());
         let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let end = Arc::new(TimelineEnd::default());
-        let worker_end = end.clone();
-        let worker_mute = mute.clone();
-        if follow_default {
-            // Asking Windows can take long, so it must not hold up the sound.
-            let (stopped, changed) = (stop.clone(), send_error.clone());
+        let connected = Arc::new(AtomicBool::new(connection.is_some()));
+        let reopen = Arc::new(AtomicBool::new(false));
+        let open = Arc::new(Mutex::new(true));
+        {
+            // Never waited for: Windows can take seconds to answer about a device.
+            let (stop, connected, reopen, errors) =
+                (stop.clone(), connected.clone(), reopen.clone(), send_error);
+            let open = open.clone();
             thread::spawn(move || {
-                while !stopped.load(Ordering::Relaxed) {
-                    let host = cpal::default_host();
-                    let current = if microphone {
-                        host.default_input_device()
-                    } else {
-                        host.default_output_device()
-                    };
-                    if current.and_then(|device| device.id().ok()).as_ref() != Some(&id) {
-                        let _ = changed.try_send("Default Windows audio device changed".into());
-                        break;
-                    }
-                    thread::sleep(Duration::from_secs(1));
-                }
+                keep_connected(
+                    connection, connect, shape, &packets, &open, &stop, &connected, &reopen,
+                    &errors,
+                );
             });
         }
+        let (start, origin) = mpsc::sync_channel(1);
+        let end = Arc::new(TimelineEnd::default());
+        let (stopped, worker_end, worker_mute) = (stop.clone(), end.clone(), mute.clone());
         let worker = thread::spawn(move || {
             let Ok(origin) = origin.recv() else { return };
-            let timeline = Timeline::new(origin, rate, frame_bytes, health.clone());
+            let timeline = Timeline::new(origin, shape.rate, shape.frame_bytes, health.clone());
             if let Err(error) = send_audio(
                 pipe,
                 &stopped,
@@ -279,21 +231,24 @@ impl AudioInput {
                 &health,
             ) && !stopped.load(Ordering::Relaxed)
             {
-                let _ = send_error.try_send(error.to_string());
+                let _ = send_failure.try_send(error.to_string());
             }
         });
         Ok(Self {
             name,
             path,
-            format,
-            rate,
-            channels: config.channels,
-            _stream: stream,
+            format: shape.format,
+            rate: shape.rate,
+            channels: shape.channels,
             start: Some(start),
             end,
             stop,
             worker: Some(worker),
             errors,
+            failed,
+            connected,
+            reopen,
+            open,
             mute,
         })
     }
@@ -304,8 +259,19 @@ impl AudioInput {
         }
     }
 
+    /// Whether there is a device that delivers sound.
+    pub fn connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    /// Whether the device that is there now needs an encoder with other settings.
+    pub fn needs_reopening(&self) -> bool {
+        self.reopen.load(Ordering::Relaxed)
+    }
+
     /// Send audio up to the end of a video of `length`, then close the encoder input.
     pub fn finish(&mut self, length: Duration) {
+        self.close();
         self.end.set(length, self.rate);
         self.start.take();
         // A dead encoder never reads, so leave a stuck worker to the stop flag in `drop`.
@@ -320,13 +286,24 @@ impl AudioInput {
         }
     }
 
+    /// No microphone may be started for a recording that has ended.
+    fn close(&self) {
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = false;
+    }
+
     pub fn error(&self) -> Option<String> {
         self.errors.try_recv().ok()
+    }
+
+    /// Why this input is of no more use, even if its device works.
+    pub fn failure(&self) -> Option<String> {
+        self.failed.try_recv().ok()
     }
 }
 
 impl Drop for AudioInput {
     fn drop(&mut self) {
+        self.close();
         self.stop.store(true, Ordering::Relaxed);
         self.start.take();
         if let Some(worker) = self.worker.take() {
@@ -336,6 +313,243 @@ impl Drop for AudioInput {
             mute.set_available(false);
         }
     }
+}
+
+/// Give this thread its turn before a game and the encoder take every core. It must do little.
+fn hurry() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+}
+
+/// Replace a device that is lost, until `stop`. The encoder gets silence in the meantime. A device
+/// whose samples look different cannot go on in the same encoder run.
+#[allow(clippy::too_many_arguments)]
+fn keep_connected(
+    mut connection: Option<Connection>,
+    mut connect: Connect,
+    shape: Shape,
+    packets: &SyncSender<Packet>,
+    open: &Mutex<bool>,
+    stop: &AtomicBool,
+    connected: &AtomicBool,
+    reopen: &AtomicBool,
+    errors: &SyncSender<String>,
+) {
+    let mut tried = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(device) = &connection {
+            match device.lost.recv_timeout(Duration::from_millis(100)) {
+                Err(RecvTimeoutError::Timeout) => {}
+                lost => {
+                    connected.store(false, Ordering::Relaxed);
+                    connection = None;
+                    let reason = lost.unwrap_or_else(|_| "The device is gone".into());
+                    let _ = errors.try_send(reason);
+                }
+            }
+        } else if tried.elapsed() < RETRY {
+            thread::sleep(Duration::from_millis(50));
+        } else {
+            tried = Instant::now();
+            match connect(packets) {
+                Ok(device) if device.shape == shape => {
+                    // Windows may have taken so long that recording has ended.
+                    let open = open.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !*open {
+                        return;
+                    }
+                    if (device.play)().is_ok() {
+                        connection = Some(device);
+                        connected.store(true, Ordering::Relaxed);
+                    }
+                }
+                Ok(_) => return reopen.store(true, Ordering::Relaxed),
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+fn connect_device(
+    source: &str,
+    microphone: bool,
+    mute: Option<Arc<MicrophoneMute>>,
+    health: Arc<SoundHealth>,
+    packets: SyncSender<Packet>,
+) -> io::Result<Connection> {
+    let host = cpal::default_host();
+    let default_source = if microphone {
+        DEFAULT_MICROPHONE
+    } else {
+        DEFAULT
+    };
+    let follow_default = source == default_source;
+    let device = if follow_default {
+        if microphone {
+            host.default_input_device()
+        } else {
+            host.default_output_device()
+        }
+    } else {
+        let devices = if microphone {
+            host.input_devices()
+                .map_err(io::Error::other)?
+                .collect::<Vec<_>>()
+        } else {
+            host.output_devices()
+                .map_err(io::Error::other)?
+                .collect::<Vec<_>>()
+        };
+        devices
+            .into_iter()
+            .find(|d| d.id().is_ok_and(|id| id.to_string() == source))
+    }
+    .ok_or_else(|| {
+        io::Error::other(if microphone {
+            "Windows microphone is unavailable"
+        } else {
+            "Windows playback device is unavailable"
+        })
+    })?;
+    let id = device.id().map_err(io::Error::other)?;
+    let name = label(&device);
+    let native = if microphone {
+        device.default_input_config().map_err(io::Error::other)?
+    } else {
+        device.default_output_config().map_err(io::Error::other)?
+    };
+    let mut config = native.config();
+    // The default is the smallest buffer there is, about two callbacks long. Anything that keeps
+    // the callback waiting for longer tears the sound. This does not delay it.
+    let frames = config.sample_rate * BUFFER.as_millis() as u32 / 1000;
+    config.buffer_size = cpal::BufferSize::Fixed(frames);
+    let format = match native.sample_format() {
+        cpal::SampleFormat::F32 => "f32le",
+        cpal::SampleFormat::I16 => "s16le",
+        cpal::SampleFormat::I24 | cpal::SampleFormat::I32 => "s32le",
+        cpal::SampleFormat::F64 => "f64le",
+        _ => {
+            return Err(io::Error::other(
+                "Unsupported Windows loopback sample format",
+            ));
+        }
+    };
+    if !(1..=8).contains(&config.channels) || !(8_000..=192_000).contains(&config.sample_rate) {
+        return Err(io::Error::other(
+            "Unsupported Windows loopback channel count or sample rate",
+        ));
+    }
+    let frame_bytes = usize::from(config.channels) * native.sample_format().sample_size();
+    let rate = config.sample_rate;
+    let channels = config.channels;
+    let (send_error, lost) = mpsc::sync_channel(1);
+    let stream_error = send_error.clone();
+    let capture_mute = mute.filter(|_| microphone);
+    let mut hurried = false;
+    let mut quiet_until = None;
+    let device_clock = device_clock()?;
+    let mut sample_clock = SampleClock::new(rate, DEVICE_JITTER);
+    let xrun = Arc::new(AtomicBool::new(false));
+    let capture_xrun = xrun.clone();
+    let (capture_health, device_health) = (health.clone(), health.clone());
+    let stream = device
+        .build_input_stream_raw(
+            config,
+            native.sample_format(),
+            move |data, info| {
+                if !std::mem::replace(&mut hurried, true) {
+                    hurry();
+                }
+                // Windows stamps each block with the moment its first sample was played or
+                // heard. The callback's own time is of no use: it is the age of the device's
+                // position, not the present.
+                let captured = info.timestamp().capture;
+                let captured = captured.duration_since(cpal::StreamInstant::ZERO);
+                let bytes = data.bytes();
+                let frames = bytes.len() / frame_bytes;
+                // Bound each callback as well as the queue. Missing intervals become silence.
+                if frames > rate as usize / 2 {
+                    capture_health.lose_block();
+                } else {
+                    let length = Duration::from_secs_f64(frames as f64 / f64::from(rate));
+                    let now = Instant::now();
+                    let arrival = now.checked_sub(length).unwrap_or(now);
+                    let known = device_clock.instant(captured, arrival);
+                    let heard = known.unwrap_or(arrival);
+                    let time = if capture_xrun.swap(false, Ordering::Relaxed) {
+                        sample_clock.stamp_after_xrun(heard, frames)
+                    } else {
+                        sample_clock.stamp(heard, frames)
+                    };
+                    let mut data_bytes = bytes.to_vec();
+                    if data.sample_format() == cpal::SampleFormat::I24 {
+                        // CPAL right-aligns I24 in an i32. FFmpeg's s32 expects full-scale samples.
+                        for sample in data_bytes.as_chunks_mut::<4>().0 {
+                            sample.copy_within(..3, 1);
+                            sample[0] = 0;
+                        }
+                    }
+                    if let Some(mute) = &capture_mute {
+                        // Without a usable time it may have waited in the whole buffer.
+                        let earliest = known.unwrap_or_else(|| arrival - BUFFER);
+                        mute.capture(&mut data_bytes, &mut quiet_until, earliest);
+                    }
+                    let packet = Packet {
+                        time,
+                        data: data_bytes,
+                    };
+                    capture_health.hand_on(&packets, packet);
+                }
+            },
+            move |error| {
+                if error.kind() == cpal::ErrorKind::Xrun {
+                    xrun.store(true, Ordering::Relaxed);
+                    device_health.device_glitch();
+                } else {
+                    let source = if microphone { "microphone" } else { "playback" };
+                    let _ =
+                        stream_error.try_send(format!("Windows {source} capture failed: {error}"));
+                }
+            },
+            Some(Duration::from_secs(2)),
+        )
+        .map_err(io::Error::other)?;
+    let alive = Arc::new(());
+    if follow_default {
+        // Asking Windows can take long, so it must not hold up the sound.
+        let alive = Arc::downgrade(&alive);
+        thread::spawn(move || {
+            while alive.strong_count() > 0 {
+                let host = cpal::default_host();
+                let current = if microphone {
+                    host.default_input_device()
+                } else {
+                    host.default_output_device()
+                };
+                if current.and_then(|device| device.id().ok()).as_ref() != Some(&id) {
+                    let _ = send_error.try_send("Default Windows audio device changed".into());
+                    break;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
+    Ok(Connection {
+        name,
+        shape: Shape {
+            format,
+            rate,
+            channels,
+            frame_bytes,
+        },
+        lost,
+        play: Box::new(move || {
+            let _watched = &alive;
+            stream.play().map_err(io::Error::other)
+        }),
+    })
 }
 
 /// One moment on both the clock that Windows stamps sound with and the one video uses.
@@ -476,6 +690,215 @@ mod tests {
     use super::*;
     use std::io::Read;
 
+    /// A device that delivers a steady tone until it is unplugged.
+    struct Fake {
+        shape: Shape,
+        plugged: Arc<AtomicBool>,
+    }
+
+    fn fake(
+        devices: Arc<Mutex<Option<Fake>>>,
+        health: Arc<SoundHealth>,
+        opened: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Connect {
+        Box::new(move |packets| {
+            let devices = devices.lock().unwrap();
+            let device = devices
+                .as_ref()
+                .filter(|device| device.plugged.load(Ordering::Relaxed))
+                .ok_or_else(|| io::Error::other("no device"))?;
+            opened.fetch_add(1, Ordering::Relaxed);
+            let (shape, plugged) = (device.shape, device.plugged.clone());
+            let (gone, lost) = mpsc::sync_channel(1);
+            let alive = Arc::new(());
+            let (packets, held) = (packets.clone(), Arc::downgrade(&alive));
+            let health = health.clone();
+            let (play, played) = mpsc::sync_channel(1);
+            thread::spawn(move || {
+                if played.recv().is_err() {
+                    return;
+                }
+                let mut next = Instant::now();
+                while held.strong_count() > 0 {
+                    if !plugged.load(Ordering::Relaxed) {
+                        let _ = gone.try_send("unplugged".into());
+                        return;
+                    }
+                    let data = vec![42; shape.rate as usize / 100 * shape.frame_bytes];
+                    health.hand_on(&packets, Packet { time: next, data });
+                    next += Duration::from_millis(10);
+                    thread::sleep(next.saturating_duration_since(Instant::now()));
+                }
+            });
+            Ok(Connection {
+                name: "Fake".into(),
+                shape,
+                lost,
+                play: Box::new(move || {
+                    let _held = &alive;
+                    play.try_send(()).map_err(io::Error::other)
+                }),
+            })
+        })
+    }
+
+    fn until(what: &str, check: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !check() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_device_can_go_and_come_back_any_number_of_times_in_one_run() {
+        let plug = || Arc::new(AtomicBool::new(true));
+        let shape = Shape {
+            format: "s16le",
+            rate: 8000,
+            channels: 1,
+            frame_bytes: 2,
+        };
+        let plugged = plug();
+        let devices = Arc::new(Mutex::new(Some(Fake {
+            shape,
+            plugged: plugged.clone(),
+        })));
+        let opened = Arc::default();
+        let mut input = AudioInput::from_devices(
+            fake(devices.clone(), Arc::default(), Arc::clone(&opened)),
+            USUAL,
+            None,
+            Arc::default(),
+        )
+        .unwrap();
+        assert!(input.connected() && input.error().is_none());
+        let mut reader = File::open(&input.path).unwrap();
+        input.start(Instant::now());
+        let (sound, heard) = mpsc::channel();
+        let reading = thread::spawn(move || {
+            let mut block = [0; 160];
+            while reader.read_exact(&mut block).is_ok() {
+                let _ = sound.send(block.iter().all(|sample| *sample == 42));
+            }
+        });
+        let hear = |wanted: bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while heard.recv_timeout(Duration::from_secs(2)) != Ok(wanted) {
+                assert!(Instant::now() < deadline, "never heard {wanted}");
+            }
+        };
+        hear(true);
+        // More often than an encoder may be restarted within a minute.
+        for _ in 0..5 {
+            plugged.store(false, Ordering::Relaxed);
+            hear(false);
+            until("the loss is noticed", || !input.connected());
+            assert_eq!(input.error().as_deref(), Some("unplugged"));
+            plugged.store(true, Ordering::Relaxed);
+            hear(true);
+            assert!(input.connected() && !input.needs_reopening());
+        }
+        assert_eq!(opened.load(Ordering::Relaxed), 6);
+
+        // Another device with other samples cannot use the same encoder run.
+        plugged.store(false, Ordering::Relaxed);
+        *devices.lock().unwrap() = Some(Fake {
+            shape: Shape {
+                rate: 16_000,
+                ..shape
+            },
+            plugged: plug(),
+        });
+        until("it asks for a new run", || input.needs_reopening());
+        drop(input);
+        reading.join().unwrap();
+    }
+
+    #[test]
+    fn an_encoder_that_pauses_for_a_second_loses_no_sound() {
+        let health = Arc::new(SoundHealth::default());
+        let device = Fake {
+            shape: USUAL,
+            plugged: Arc::new(AtomicBool::new(true)),
+        };
+        let devices = Arc::new(Mutex::new(Some(device)));
+        let connect = fake(devices, health.clone(), Arc::default());
+        let mut input = AudioInput::from_devices(connect, USUAL, None, health.clone()).unwrap();
+        let mut reader = File::open(&input.path).unwrap();
+        input.start(Instant::now() + Duration::from_millis(50));
+        let mut second = vec![0; USUAL.rate as usize * USUAL.frame_bytes];
+        reader.read_exact(&mut second).unwrap();
+        thread::sleep(Duration::from_secs(1));
+        for _ in 0..2 {
+            reader.read_exact(&mut second).unwrap();
+            assert!(
+                second.iter().all(|byte| *byte == 42),
+                "{:?}",
+                health.report()
+            );
+        }
+        let report = health.report();
+        assert_eq!((report.lost, report.gaps), (0, 0), "{report:?}");
+    }
+
+    #[test]
+    fn a_device_with_another_format_never_reaches_the_encoder() {
+        let mono = Shape {
+            channels: 1,
+            frame_bytes: 4,
+            ..USUAL
+        };
+        let mut connect = fake(
+            Arc::new(Mutex::new(Some(Fake {
+                shape: mono,
+                plugged: Arc::new(AtomicBool::new(true)),
+            }))),
+            Arc::default(),
+            Arc::default(),
+        );
+        let (packets, input) = mpsc::sync_channel(QUEUE);
+        let device = connect(&packets).unwrap();
+        let (stop, connected, reopen) = <(AtomicBool, AtomicBool, AtomicBool)>::default();
+        let (errors, _) = mpsc::sync_channel(1);
+        keep_connected(
+            None,
+            connect,
+            USUAL,
+            &packets,
+            &Mutex::new(true),
+            &stop,
+            &connected,
+            &reopen,
+            &errors,
+        );
+        assert!(reopen.load(Ordering::Relaxed) && !connected.load(Ordering::Relaxed));
+        thread::sleep(Duration::from_millis(50));
+        assert!(input.try_recv().is_err(), "it was never started");
+        (device.play)().unwrap();
+        assert!(input.recv_timeout(Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn a_device_that_is_missing_at_the_start_is_used_once_it_appears() {
+        let devices = Arc::new(Mutex::new(None));
+        let input = AudioInput::from_devices(
+            fake(devices.clone(), Arc::default(), Arc::default()),
+            USUAL,
+            None,
+            Arc::default(),
+        )
+        .unwrap();
+        assert!(!input.connected());
+        assert_eq!(input.error().as_deref(), Some("no device"));
+        *devices.lock().unwrap() = Some(Fake {
+            shape: USUAL,
+            plugged: Arc::new(AtomicBool::new(true)),
+        });
+        until("the device is used", || input.connected());
+        assert!(!input.needs_reopening());
+    }
+
     #[test]
     fn ffmpeg_reads_windows_pcm_pipe() {
         let path = format!(r"\\.\pipe\lith-ffmpeg-test-{}", std::process::id());
@@ -563,7 +986,7 @@ mod tests {
                     let due = origin + played + Duration::from_millis(10);
                     thread::sleep(due.saturating_duration_since(Instant::now()));
                     let arrival = Instant::now() - Duration::from_millis(10);
-                    let time = clock.instant(clock.device + played, arrival);
+                    let time = clock.instant(clock.device + played, arrival).unwrap();
                     let data = vec![42; BLOCK * 2];
                     let time = samples.stamp(time, BLOCK);
                     health.hand_on(&sender, Packet { time, data });

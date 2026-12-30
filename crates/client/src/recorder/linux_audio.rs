@@ -19,7 +19,8 @@ const CHANNELS: u16 = 2;
 const FRAMES: usize = RATE as usize / 50;
 const FRAME_BYTES: usize = CHANNELS as usize * 2;
 const BLOCK_BYTES: usize = FRAMES * FRAME_BYTES;
-const QUEUE: usize = 8;
+/// Two seconds of sound, as long as video may wait for an encoder that is held up.
+const QUEUE: usize = 100;
 const LEAD: Duration = Duration::from_millis(120);
 const RECONNECT: Duration = Duration::from_secs(1);
 /// Sources deliver samples even while nothing plays, so a pause this long is a fault.
@@ -27,6 +28,17 @@ const STALLED: Duration = Duration::from_secs(2);
 
 /// Fails instead of waiting forever for a source that is open but no longer delivers.
 struct Prompt<T>(T);
+
+impl<T: AsRawFd> Prompt<T> {
+    /// How long ago the sound that was read last was heard, going by what still waits behind it.
+    fn age(&self) -> Duration {
+        let mut waiting: libc::c_int = 0;
+        // It stays zero if the pipe cannot tell.
+        unsafe { libc::ioctl(self.0.as_raw_fd(), libc::FIONREAD, &mut waiting) };
+        let bytes = BLOCK_BYTES + waiting.max(0) as usize;
+        Duration::from_secs_f64(bytes as f64 / FRAME_BYTES as f64 / f64::from(RATE))
+    }
+}
 
 impl<T: Read + AsRawFd> Read for Prompt<T> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
@@ -378,7 +390,7 @@ fn open_fifo(path: &Path, flags: i32) -> io::Result<File> {
 }
 
 fn read_source(
-    mut source: impl Read,
+    mut source: Prompt<impl Read + AsRawFd>,
     stop: &AtomicBool,
     mute: &MicrophoneMute,
     connected: &AtomicBool,
@@ -391,9 +403,10 @@ fn read_source(
     while !stop.load(Ordering::Relaxed) {
         match source.read_exact(&mut block) {
             Ok(()) => {
-                mute.capture(&mut block, &mut quiet_until);
+                let heard = Instant::now() - source.age();
+                mute.capture(&mut block, &mut quiet_until, heard);
                 connected.store(true, Ordering::Relaxed);
-                let time = clock.stamp(Instant::now() - Duration::from_millis(20), FRAMES);
+                let time = clock.stamp(heard, FRAMES);
                 // Dropping a late packet leaves a timestamped gap for Timeline to pad.
                 health.hand_on(
                     packets,
@@ -650,6 +663,84 @@ mod tests {
         assert_eq!(jumps, 0);
         drop(input);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_encoder_that_pauses_for_a_second_loses_no_sound() {
+        let root = root();
+        let health = Arc::new(SoundHealth::default());
+        let source = health.clone();
+        let mut input = AudioInput::from_reader(
+            "test",
+            &root,
+            MicrophoneMute::new(false),
+            Arc::default(),
+            Arc::default(),
+            health.clone(),
+            move |stop, packets, _| {
+                let mut time = Instant::now();
+                while !stop.load(Ordering::Relaxed) {
+                    let data = vec![42; BLOCK_BYTES];
+                    source.hand_on(&packets, Packet { time, data });
+                    time += Duration::from_millis(20);
+                    thread::sleep(time.saturating_duration_since(Instant::now()));
+                }
+            },
+        )
+        .unwrap();
+        let path = input.path.clone();
+        input.start(Instant::now() + Duration::from_millis(50));
+        let mut reader = File::open(path).unwrap();
+        let mut second = vec![0; RATE as usize * FRAME_BYTES];
+        reader.read_exact(&mut second).unwrap();
+        thread::sleep(Duration::from_secs(1));
+        for _ in 0..2 {
+            reader.read_exact(&mut second).unwrap();
+            assert!(
+                second.iter().all(|byte| *byte == 42),
+                "{:?}",
+                health.report()
+            );
+        }
+        let report = health.report();
+        assert_eq!((report.lost, report.gaps), (0, 0), "{report:?}");
+        drop(input);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sound_that_waited_keeps_its_time_and_its_mute() {
+        use std::io::Write;
+        const WAITED: u32 = 10;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer
+            .write_all(&vec![42; BLOCK_BYTES * WAITED as usize])
+            .unwrap();
+        let mute = MicrophoneMute::new(true);
+        mute.set_available(true);
+        // Nobody read while the microphone was muted, and now it is live again.
+        mute.request(false).unwrap();
+        drop(writer);
+        let (packets, input) = mpsc::sync_channel(QUEUE);
+        let began = Instant::now();
+        let end = read_source(
+            Prompt(reader),
+            &AtomicBool::new(false),
+            &mute,
+            &AtomicBool::new(false),
+            &packets,
+            &SoundHealth::default(),
+        );
+        assert!(end.is_err(), "the source has ended");
+        drop(packets);
+        let heard: Vec<_> = input.iter().collect();
+        assert_eq!(heard.len(), WAITED as usize);
+        assert!(began - heard[0].time > Duration::from_millis(190));
+        for (index, packet) in heard.iter().enumerate() {
+            assert_eq!(packet.data, [0; BLOCK_BYTES], "block {index}");
+            let expected = heard[0].time + Duration::from_millis(20) * index as u32;
+            assert_eq!(packet.time, expected, "block {index}");
+        }
     }
 
     #[test]

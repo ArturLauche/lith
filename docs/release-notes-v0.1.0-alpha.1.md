@@ -24,8 +24,7 @@ Compare each download with its `SHA256SUMS` file.
 - On Windows, AMD and Intel graphics cannot encode, so the processor does. NVIDIA encoding has not been tested on a real card.
 - Lith records one screen at a time. On Windows it is the main one.
 - Clip lengths are approximate, because footage is stored in pieces of about two seconds.
-- At very high resolutions memory use is high: at 8K and 60 FPS, the 12 uncompressed frames that may wait can take about 1.5 GB. A cap is planned after the alpha.
-- When a sound device's clock drifts, Lith corrects it now and then in small steps.
+- Graphics cards record at most 4096 pixels on each side, so larger screens are made to fit. 8K screens are still too much: in a test most frames were lost, and encoding them with the processor took more than 5 GB of memory.
 - Quitting waits for a running Studio export.
 - Studio cannot yet point a missing picture or music file to its new place. It can for videos.
 - On Linux, GNOME, Sway and Hyprland are untested. The tray has been tested on KDE Plasma. Without a tray, as on standard GNOME, closing the window quits Lith.
