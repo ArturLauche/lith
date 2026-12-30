@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/lith-dark.svg">
-    <img src="docs/images/lith-light.svg" alt="Lith" height="72">
+    <source media="(prefers-color-scheme: dark)" srcset="crates/client/assets/brand/lith-logo-dark.svg">
+    <img src="crates/client/assets/brand/lith-logo-light.svg" alt="Lith" height="72">
   </picture>
 </h1>
 
@@ -30,7 +30,7 @@
   <img src="docs/images/overview-light.png" alt="Lith's Overview page while instant replay is on, with a Save replay button and the latest clips">
 </picture>
 
-<p align="center"><sub>The real interface. The footage and game names in these pictures are generated.</sub></p>
+<p align="center"><sub>The real interface. The footage and games in these pictures are made up.</sub></p>
 
 > [!WARNING]
 > **Lith is an alpha and has no release yet.** You build it yourself. It passes its automated tests, but real desktops, games and Windows PCs still need testing. See [what has been tested](#what-has-been-tested).
@@ -58,7 +58,7 @@ cargo build --locked --release -p lith-client
 ./packaging/install.sh
 ```
 
-Lith and its menu entry are copied into `~/.local`. To remove them, run `./packaging/uninstall.sh`.
+Lith, its icon and its menu entry are copied into `~/.local`. To remove them, run `./packaging/uninstall.sh`.
 
 <details>
 <summary>Packages needed to build and run</summary>
@@ -171,7 +171,7 @@ Search, sort, rename and favorite your clips, and group them by game. **Smart Ex
 
 Cut clips on a timeline, and drag in text, pictures or music. Edits save themselves and can be undone.
 
-<img src="docs/images/studio.png" alt="Studio: a video preview above a timeline with text, video, sound and music tracks">
+<img src="docs/images/studio.png" alt="Studio: a video preview above a timeline with text, picture, video and sound tracks">
 
 ### Out of the way
 
