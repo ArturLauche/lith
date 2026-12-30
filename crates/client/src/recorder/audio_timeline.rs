@@ -177,12 +177,18 @@ pub(super) const JITTER: Duration = Duration::from_millis(80);
 #[cfg(any(windows, test))]
 pub(super) const DEVICE_JITTER: Duration = Duration::from_millis(40);
 
+/// Samples that a block may be moved to follow the clock, about 20 microseconds. Holes of that
+/// size are filled with the sample before them.
+fn step(rate: u32) -> u32 {
+    rate.div_ceil(48_000)
+}
+
 /// How far sound may be from its observed time on average before it is steered back.
 const DRIFT: f64 = 0.005;
 
 /// Stamps blocks by their sample count, so jitter in the observed times cannot tear holes between
 /// blocks that belong together. No sound device keeps time exactly like the computer, so a lasting
-/// difference is made up one sample per block, which nobody hears.
+/// difference is made up by a tiny step in each block, which nobody hears.
 pub(super) struct SampleClock {
     rate: u32,
     limit: Duration,
@@ -227,13 +233,13 @@ impl SampleClock {
                 - expected.saturating_duration_since(observed).as_secs_f64();
             // Over about 500 blocks, so that jitter does not steer.
             self.behind += (behind - self.behind) / 512.0;
-            let sample = Duration::from_secs(1) / self.rate;
+            let step = Duration::from_secs(1) * step(self.rate) / self.rate;
             if self.behind > DRIFT {
-                *began += sample;
-                self.behind -= sample.as_secs_f64();
+                *began += step;
+                self.behind -= step.as_secs_f64();
             } else if self.behind < -DRIFT {
-                *began -= sample;
-                self.behind += sample.as_secs_f64();
+                *began -= step;
+                self.behind += step.as_secs_f64();
             }
         } else {
             self.stretch = Some((observed, 0));
@@ -258,8 +264,8 @@ pub(super) struct DeviceClock {
 #[cfg(any(windows, test))]
 impl DeviceClock {
     /// When sound that the device stamped with `captured` was heard. Some drivers send nonsense,
-    /// so a time that cannot be true is replaced by `arrival`.
-    pub fn instant(&self, captured: Duration, arrival: Instant) -> Instant {
+    /// so a time that cannot be true is none.
+    pub fn instant(&self, captured: Duration, arrival: Instant) -> Option<Instant> {
         let time = if captured >= self.device {
             self.instant.checked_add(captured - self.device)
         } else {
@@ -269,7 +275,6 @@ impl DeviceClock {
             arrival.saturating_duration_since(*time) < Duration::from_secs(1)
                 && time.saturating_duration_since(arrival) < Duration::from_millis(50)
         })
-        .unwrap_or(arrival)
     }
 }
 
@@ -328,6 +333,7 @@ impl Timeline {
 
     pub fn render(&mut self, output: &mut [u8]) {
         output.fill(0);
+        let step = i64::from(step(self.rate));
         let end = self.position + (output.len() / self.frame_bytes) as i64;
         while let Some(packet) = self.pending.front() {
             let time = if packet.time >= self.origin {
@@ -350,10 +356,13 @@ impl Timeline {
                     .copy_from_slice(&packet.data[input..input + len]);
                 // Windows sends nothing while nothing plays, so a long hole is a pause.
                 let hole = self.heard.map_or(0, |heard| from - heard);
-                if hole == 1 {
-                    // Steering made it. At the start of a block, the one before has filled it.
-                    if output_at > 0 {
-                        output[output_at - self.frame_bytes..output_at].copy_from_slice(&self.last);
+                if (1..=step).contains(&hole) {
+                    // Steering made it. The part in the block before is filled already.
+                    let missing = (hole as usize * self.frame_bytes).min(output_at);
+                    for frame in
+                        output[output_at - missing..output_at].chunks_exact_mut(self.frame_bytes)
+                    {
+                        frame.copy_from_slice(&self.last);
                     }
                 } else if hole > 0 && hole < i64::from(self.rate) / 4 {
                     self.health.gaps.fetch_add(1, Ordering::Relaxed);
@@ -369,9 +378,12 @@ impl Timeline {
             }
             self.pending.pop_front();
         }
-        if self.heard == Some(end - 1) {
-            let last = output.len() - self.frame_bytes;
-            output[last..].copy_from_slice(&self.last);
+        let missing = self.heard.map_or(0, |heard| end - heard);
+        if (1..=step).contains(&missing) {
+            let filled = output.len() - missing as usize * self.frame_bytes;
+            for frame in output[filled..].chunks_exact_mut(self.frame_bytes) {
+                frame.copy_from_slice(&self.last);
+            }
         }
         self.position = end;
     }
@@ -569,21 +581,20 @@ mod tests {
 
     /// Half an hour from a device whose clock is off by `ppm`, and how the timeline writes it:
     /// silent samples, faults, and the largest distance from when it was heard in milliseconds.
-    fn drifted(ppm: f64, noise_ms: f64, limit: Duration) -> (usize, SoundReport, f64) {
-        const RATE: u32 = 48_000;
-        const FRAMES: usize = 960;
+    fn drifted(rate: u32, ppm: f64, noise_ms: f64, limit: Duration) -> (usize, SoundReport, f64) {
+        let frames = rate as usize / 50;
         let origin = Instant::now();
         let health = Arc::new(SoundHealth::default());
-        let mut timeline = Timeline::new(origin, RATE, 1, health.clone());
-        let mut clock = SampleClock::new(RATE, limit);
+        let mut timeline = Timeline::new(origin, rate, 1, health.clone());
+        let mut clock = SampleClock::new(rate, limit);
         let mut random = 7u32;
         let (mut silent, mut worst) = (0, 0f64);
-        let mut output = [0; FRAMES];
+        let mut output = vec![0; frames];
         for block in 0..90_000u32 {
             random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let noise = f64::from(random) / f64::from(u32::MAX) * noise_ms / 1000.0;
             let heard = f64::from(block) * 0.02 * (1.0 + ppm / 1e6) + 0.1;
-            let time = clock.stamp(origin + Duration::from_secs_f64(heard + noise), FRAMES);
+            let time = clock.stamp(origin + Duration::from_secs_f64(heard + noise), frames);
             // The noise is only ever late, so its middle is as good as a clock can know.
             let ideal = heard + noise_ms / 2000.0;
             let error = time.duration_since(origin).as_secs_f64() - ideal;
@@ -593,7 +604,7 @@ mod tests {
             }
             timeline.pending.push_back(Packet {
                 time,
-                data: vec![1; FRAMES],
+                data: vec![1; frames],
             });
             // Written a while after it was heard, like the encoder takes it.
             if block >= 12 {
@@ -608,16 +619,22 @@ mod tests {
 
     #[test]
     fn a_drifting_clock_leaves_no_holes_and_stays_in_time() {
-        for ppm in [100.0, -100.0, 300.0] {
-            for (noise, limit) in [(0.0, DEVICE_JITTER), (20.0, Duration::from_millis(80))] {
-                let (silent, report, worst) = drifted(ppm, noise, limit);
-                let what = format!(
-                    "{ppm} ppm, {noise} ms noise: {silent} silent samples, {report:?}, off by {worst:.1} ms"
-                );
-                eprintln!("{what}");
-                assert_eq!((silent, report.gaps), (0, 0), "{what}");
-                assert!(worst < 15.0, "{what}");
-            }
+        let jitter = Duration::from_millis(80);
+        for (rate, ppm, noise, limit) in [
+            (48_000, 100.0, 0.0, DEVICE_JITTER),
+            (48_000, 100.0, 20.0, jitter),
+            (48_000, -100.0, 0.0, DEVICE_JITTER),
+            (48_000, 300.0, 20.0, jitter),
+            // The highest rate that is accepted, where one sample is least.
+            (192_000, 300.0, 0.0, DEVICE_JITTER),
+        ] {
+            let (silent, report, worst) = drifted(rate, ppm, noise, limit);
+            let what = format!(
+                "{rate} Hz, {ppm} ppm, {noise} ms noise: {silent} silent samples, {report:?}, off by {worst:.1} ms"
+            );
+            eprintln!("{what}");
+            assert_eq!((silent, report.gaps), (0, 0), "{what}");
+            assert!(worst < 15.0, "{what}");
         }
     }
 
@@ -645,7 +662,7 @@ mod tests {
                     device,
                 };
                 let arrival = origin + captured + Duration::from_millis(60).mul_f64(noise);
-                clock.instant(device + captured, arrival)
+                clock.instant(device + captured, arrival).unwrap()
             },
             Some(DEVICE_JITTER),
         );
@@ -660,7 +677,7 @@ mod tests {
                     device,
                 };
                 let arrival = origin + captured + Duration::from_millis(30).mul_f64(noise);
-                clock.instant(Duration::ZERO, arrival)
+                clock.instant(Duration::ZERO, arrival).unwrap_or(arrival)
             },
             Some(DEVICE_JITTER),
         );

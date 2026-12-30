@@ -32,6 +32,8 @@ pub const DEFAULT: &str = "@DEFAULT_MONITOR@";
 pub const DEFAULT_MICROPHONE: &str = "@DEFAULT_SOURCE@";
 /// Two seconds of the usual 10 ms blocks, as long as video may wait for an encoder that is held up.
 const QUEUE: usize = 200;
+/// What Windows keeps for a callback that is late.
+const BUFFER: Duration = Duration::from_millis(200);
 /// Time between two attempts to connect to a device.
 const RETRY: Duration = Duration::from_millis(500);
 
@@ -138,6 +140,8 @@ pub(super) struct AudioInput {
     failed: Receiver<String>,
     connected: Arc<AtomicBool>,
     reopen: Arc<AtomicBool>,
+    /// Whether another device may still be started. Held while one is.
+    open: Arc<Mutex<bool>>,
     mute: Option<Arc<MicrophoneMute>>,
 }
 
@@ -198,13 +202,16 @@ impl AudioInput {
         let stop = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(connection.is_some()));
         let reopen = Arc::new(AtomicBool::new(false));
+        let open = Arc::new(Mutex::new(true));
         {
             // Never waited for: Windows can take seconds to answer about a device.
             let (stop, connected, reopen, errors) =
                 (stop.clone(), connected.clone(), reopen.clone(), send_error);
+            let open = open.clone();
             thread::spawn(move || {
                 keep_connected(
-                    connection, connect, shape, &packets, &stop, &connected, &reopen, &errors,
+                    connection, connect, shape, &packets, &open, &stop, &connected, &reopen,
+                    &errors,
                 );
             });
         }
@@ -241,6 +248,7 @@ impl AudioInput {
             failed,
             connected,
             reopen,
+            open,
             mute,
         })
     }
@@ -263,6 +271,7 @@ impl AudioInput {
 
     /// Send audio up to the end of a video of `length`, then close the encoder input.
     pub fn finish(&mut self, length: Duration) {
+        self.close();
         self.end.set(length, self.rate);
         self.start.take();
         // A dead encoder never reads, so leave a stuck worker to the stop flag in `drop`.
@@ -277,6 +286,11 @@ impl AudioInput {
         }
     }
 
+    /// No microphone may be started for a recording that has ended.
+    fn close(&self) {
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = false;
+    }
+
     pub fn error(&self) -> Option<String> {
         self.errors.try_recv().ok()
     }
@@ -289,6 +303,7 @@ impl AudioInput {
 
 impl Drop for AudioInput {
     fn drop(&mut self) {
+        self.close();
         self.stop.store(true, Ordering::Relaxed);
         self.start.take();
         if let Some(worker) = self.worker.take() {
@@ -316,6 +331,7 @@ fn keep_connected(
     mut connect: Connect,
     shape: Shape,
     packets: &SyncSender<Packet>,
+    open: &Mutex<bool>,
     stop: &AtomicBool,
     connected: &AtomicBool,
     reopen: &AtomicBool,
@@ -338,9 +354,12 @@ fn keep_connected(
         } else {
             tried = Instant::now();
             match connect(packets) {
-                // Windows may have taken so long that recording has ended.
-                Ok(_) if stop.load(Ordering::Relaxed) => return,
                 Ok(device) if device.shape == shape => {
+                    // Windows may have taken so long that recording has ended.
+                    let open = open.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !*open {
+                        return;
+                    }
                     if (device.play)().is_ok() {
                         connection = Some(device);
                         connected.store(true, Ordering::Relaxed);
@@ -404,7 +423,8 @@ fn connect_device(
     let mut config = native.config();
     // The default is the smallest buffer there is, about two callbacks long. Anything that keeps
     // the callback waiting for longer tears the sound. This does not delay it.
-    config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate / 5);
+    let frames = config.sample_rate * BUFFER.as_millis() as u32 / 1000;
+    config.buffer_size = cpal::BufferSize::Fixed(frames);
     let format = match native.sample_format() {
         cpal::SampleFormat::F32 => "f32le",
         cpal::SampleFormat::I16 => "s16le",
@@ -456,7 +476,8 @@ fn connect_device(
                     let length = Duration::from_secs_f64(frames as f64 / f64::from(rate));
                     let now = Instant::now();
                     let arrival = now.checked_sub(length).unwrap_or(now);
-                    let heard = device_clock.instant(captured, arrival);
+                    let known = device_clock.instant(captured, arrival);
+                    let heard = known.unwrap_or(arrival);
                     let time = if capture_xrun.swap(false, Ordering::Relaxed) {
                         sample_clock.stamp_after_xrun(heard, frames)
                     } else {
@@ -471,7 +492,9 @@ fn connect_device(
                         }
                     }
                     if let Some(mute) = &capture_mute {
-                        mute.capture(&mut data_bytes, &mut quiet_until, heard);
+                        // Without a usable time it may have waited in the whole buffer.
+                        let earliest = known.unwrap_or_else(|| arrival - BUFFER);
+                        mute.capture(&mut data_bytes, &mut quiet_until, earliest);
                     }
                     let packet = Packet {
                         time,
@@ -839,7 +862,15 @@ mod tests {
         let (stop, connected, reopen) = <(AtomicBool, AtomicBool, AtomicBool)>::default();
         let (errors, _) = mpsc::sync_channel(1);
         keep_connected(
-            None, connect, USUAL, &packets, &stop, &connected, &reopen, &errors,
+            None,
+            connect,
+            USUAL,
+            &packets,
+            &Mutex::new(true),
+            &stop,
+            &connected,
+            &reopen,
+            &errors,
         );
         assert!(reopen.load(Ordering::Relaxed) && !connected.load(Ordering::Relaxed));
         thread::sleep(Duration::from_millis(50));
@@ -955,7 +986,7 @@ mod tests {
                     let due = origin + played + Duration::from_millis(10);
                     thread::sleep(due.saturating_duration_since(Instant::now()));
                     let arrival = Instant::now() - Duration::from_millis(10);
-                    let time = clock.instant(clock.device + played, arrival);
+                    let time = clock.instant(clock.device + played, arrival).unwrap();
                     let data = vec![42; BLOCK * 2];
                     let time = samples.stamp(time, BLOCK);
                     health.hand_on(&sender, Packet { time, data });

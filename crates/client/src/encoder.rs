@@ -156,7 +156,7 @@ pub fn detect(mode: &str) -> io::Result<(String, Vec<String>)> {
 }
 
 /// Graphics cards encode H.264 only up to this many pixels on each side.
-const LARGEST: u32 = 4096;
+pub const LARGEST: u32 = 4096;
 
 /// Video arguments for RGB screen frames, converted to BT.709 because players read HD that way.
 /// VAAPI converts on the GPU when the driver can; doing it in software costs most of a core.
@@ -177,7 +177,7 @@ pub fn capture_video_args(
         } else {
             side.clone()
         };
-        format!("trunc({side}/2)*2")
+        format!("max(2\\,trunc({side}/2)*2)")
     });
     let colour = "out_color_matrix=bt709:out_range=tv";
     let gpu = format!("hwupload,scale_vaapi=w={width}:h={height}:format=nv12:{colour}");
@@ -286,6 +286,7 @@ mod tests {
             ("1367x769", None, true, "1366x768"),
             ("5120x1440", Some((1920, 540)), true, "1920x540"),
             ("5120x1440", None, false, "5120x1440"),
+            ("1280x720", Some((7680, 2)), true, "4096x2"),
         ] {
             assert_eq!(
                 encoded(screen, size, fit),

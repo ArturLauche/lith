@@ -1257,6 +1257,7 @@ struct Shared {
 struct Resumed {
     series: u32,
     run: u32,
+    fit: bool,
     format: Option<Format>,
     titles: Option<Vec<String>>,
 }
@@ -1327,7 +1328,15 @@ fn writer(
         first_run = resumed.run;
         video.format = resumed.format;
         titles = resumed.titles;
+        let large = |(width, height): (u32, u32)| width.max(height) > crate::encoder::LARGEST;
+        let picture = size.or(video.format.map(|format| (format.width, format.height)));
+        if resumed.fit != fit && picture.is_some_and(large) {
+            // The processor and graphics cards record this in two sizes.
+            series += 1;
+            titles = None;
+        }
     }
+    shared.report.lock().unwrap().fit = fit;
     for run in first_run.. {
         let inputs = AudioInputs::open(&dir, &settings, shared);
         let current = inputs.titles(settings.audio_tracks);
@@ -1686,6 +1695,8 @@ pub struct BufferReport {
     /// Negotiated capture size and pixel format.
     pub source: String,
     format: Option<Format>,
+    /// Whether large pictures were made to fit graphics cards.
+    fit: bool,
     pub written: u64,
     run_written: u64,
     pub dropped: u64,
@@ -1790,6 +1801,7 @@ impl FfmpegRecorder {
             Resumed {
                 series,
                 run,
+                fit: old.fit,
                 format: old.format,
                 titles: old.audio_tracks.get(&series).cloned(),
             }
@@ -1797,6 +1809,7 @@ impl FfmpegRecorder {
             Resumed {
                 series: series + 1,
                 run,
+                fit: false,
                 format: None,
                 titles: None,
             }
