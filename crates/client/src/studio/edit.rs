@@ -615,6 +615,99 @@ mod tests {
         }
     }
 
+    /// Thousands of edits in an order nobody would think of. Whatever happens, the project can be
+    /// opened again, and every step can be undone and redone.
+    #[test]
+    fn random_edits_never_break_a_project_and_can_all_be_undone() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below.max(1)
+        };
+        let (mut done, mut refused) = (0, 0);
+        for round in 0..150 {
+            let first = if round % 2 == 0 { project() } else { free() };
+            let mut history = History::<()>::default();
+            let mut steps = vec![first];
+            for _ in 0..40 {
+                let before = steps.last().unwrap();
+                let mut after = before.clone();
+                let part = random(before.clips.len() as u64 + 1) as usize;
+                let time = random(before.timeline_duration_ns() + 2 * S);
+                let what = random(9);
+                let result = match what {
+                    0 => after.split(part, time).map(drop),
+                    1 => after.cut(part),
+                    2 => after.reorder(part, time % 2 == 0).map(drop),
+                    3 => after.trim(part, time, time + random(8 * S)),
+                    4 => after.set_magnet(time % 2 == 0),
+                    5 => {
+                        let extra = (time % 3 > 0).then(|| Extra {
+                            path: "other.mp4".into(),
+                            duration_ns: random(12 * S),
+                            sound: Some(1),
+                        });
+                        insert(&mut after, extra, time).map(drop)
+                    }
+                    _ => {
+                        let target = match random(4) {
+                            0 => Selected::Overlay(random(2) as usize),
+                            1 => Selected::Music,
+                            _ => Selected::Part(part),
+                        };
+                        let edge = [Edge::Start, Edge::End, Edge::Whole][random(3) as usize];
+                        let mut selected = vec![target];
+                        if random(3) == 0 {
+                            selected.push(Selected::Part(random(4) as usize));
+                        }
+                        let rules = Rules {
+                            reach: random(2) * S / 4,
+                            playhead: random(20 * S),
+                            music_ns: 9 * S,
+                        };
+                        let at = random(20 * S);
+                        let grip = Grip { target, edge, at };
+                        // Also far out of the window on both sides.
+                        let to = random(120 * S) as i64 - 50 * S as i64;
+                        after = drag(before, &selected, grip, to, &rules).project;
+                        Ok(())
+                    }
+                };
+                // An edit that fails is thrown away, like the interface does it.
+                if result.is_err() {
+                    refused += 1;
+                    continue;
+                }
+                let valid = after.validate();
+                assert_eq!(valid, Ok(()), "edit {what} broke {before:#?}\n{after:#?}");
+                let saved = toml::to_string_pretty(&after).unwrap();
+                assert_eq!(toml::from_str::<Project>(&saved).unwrap(), after);
+                if after != *before {
+                    history.remember(before.clone());
+                    steps.push(after);
+                    done += 1;
+                }
+            }
+            let last = steps.last().unwrap().clone();
+            let mut current = last.clone();
+            for step in steps.iter().rev().skip(1) {
+                current = history.undo(&current).unwrap();
+                assert_eq!(current, *step);
+            }
+            assert!(!history.can_undo());
+            while let Some(next) = history.redo(&current) {
+                current = next;
+            }
+            assert_eq!(current, last);
+        }
+        assert!(
+            done > 2000 && refused > 200,
+            "{done} done, {refused} refused"
+        );
+    }
+
     const EXACT: Rules = Rules {
         reach: 0,
         playhead: 0,
