@@ -93,7 +93,7 @@ Pick an FPS with a frame counter. Use the same place or benchmark both times.
 ### Recovery after ending it in Task Manager
 
 - [ ] Press **Record everything**, wait 1 minute, then end `lith-client.exe` in Task Manager (**Details** tab, **End task**). Note whether `ffmpeg.exe` also goes away.
-- [ ] Open Lith and press **Turn on**. **Expected:** **Diagnostics** shows "Recovered" with a file name, and that clip plays up to nearly the moment you ended Lith.
+- [ ] Open Lith. **Expected:** **Diagnostics** shows "Recovered" with a file name, and that clip plays up to nearly the moment you ended Lith.
 
 ## Results
 
