@@ -391,9 +391,10 @@ fn read_source(
     while !stop.load(Ordering::Relaxed) {
         match source.read_exact(&mut block) {
             Ok(()) => {
-                mute.capture(&mut block, &mut quiet_until);
+                let heard = Instant::now() - Duration::from_millis(20);
+                mute.capture(&mut block, &mut quiet_until, heard);
                 connected.store(true, Ordering::Relaxed);
-                let time = clock.stamp(Instant::now() - Duration::from_millis(20), FRAMES);
+                let time = clock.stamp(heard, FRAMES);
                 // Dropping a late packet leaves a timestamped gap for Timeline to pad.
                 health.hand_on(
                     packets,

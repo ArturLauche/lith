@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::MicrophoneMuteStatus;
@@ -10,6 +10,8 @@ pub(super) struct MicrophoneMute {
     requested: AtomicBool,
     applied: AtomicU8,
     available: AtomicBool,
+    /// When the microphone was last turned on again.
+    unmuted: Mutex<Option<Instant>>,
 }
 
 impl MicrophoneMute {
@@ -18,6 +20,7 @@ impl MicrophoneMute {
             requested: AtomicBool::new(initially_muted),
             applied: AtomicU8::new(0),
             available: AtomicBool::new(false),
+            unmuted: Mutex::new(None),
         })
     }
 
@@ -43,12 +46,14 @@ impl MicrophoneMute {
 
     /// Silence samples at capture. Blocks arrive late, so keep silencing shortly after an unmute:
     /// they may still hold sound from before it.
-    pub fn capture(&self, block: &mut [u8], quiet_until: &mut Option<Instant>) {
+    /// A block that began before the unmute stays silent, however late it arrives.
+    pub fn capture(&self, block: &mut [u8], quiet_until: &mut Option<Instant>, heard: Instant) {
         let now = Instant::now();
         if self.requested() {
             *quiet_until = Some(now + std::time::Duration::from_millis(100));
         }
-        if quiet_until.is_some_and(|until| now < until) {
+        let unmuted = *self.unmuted.lock().unwrap_or_else(PoisonError::into_inner);
+        if quiet_until.is_some_and(|until| now < until) || unmuted.is_some_and(|at| heard < at) {
             block.fill(0);
         }
     }
@@ -60,6 +65,10 @@ impl MicrophoneMute {
 
     pub fn request(&self, muted: bool) -> Result<(), &'static str> {
         // Keep the choice even while disconnected, so a returning microphone respects it.
+        if !muted && self.requested() {
+            // Known before any block can pass as live.
+            *self.unmuted.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        }
         self.requested.store(muted, Ordering::Release);
         if self.available.load(Ordering::Acquire) {
             Ok(())
@@ -391,15 +400,31 @@ mod tests {
         mute.set_available(true);
         let mut quiet = None;
         let mut block = [42; 4];
-        mute.capture(&mut block, &mut quiet);
+        mute.capture(&mut block, &mut quiet, Instant::now());
         assert_eq!(block, [0; 4]);
         mute.request(false).unwrap();
         block.fill(42);
-        mute.capture(&mut block, &mut quiet);
+        mute.capture(&mut block, &mut quiet, Instant::now());
         assert_eq!(block, [0; 4]);
         std::thread::sleep(Duration::from_millis(110));
         block.fill(42);
-        mute.capture(&mut block, &mut quiet);
+        mute.capture(&mut block, &mut quiet, Instant::now());
+        assert_eq!(block, [42; 4]);
+    }
+
+    #[test]
+    fn a_block_from_before_the_unmute_stays_silent_however_late_it_is() {
+        let mute = MicrophoneMute::new(true);
+        mute.set_available(true);
+        // No callback ran for a while, so none has seen the mute.
+        let (mut quiet, heard) = (None, Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+        mute.request(false).unwrap();
+        let mut block = [42; 4];
+        mute.capture(&mut block, &mut quiet, heard);
+        assert_eq!(block, [0; 4]);
+        block.fill(42);
+        mute.capture(&mut block, &mut quiet, Instant::now());
         assert_eq!(block, [42; 4]);
     }
 

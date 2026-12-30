@@ -299,6 +299,14 @@ impl Drop for AudioInput {
     }
 }
 
+/// Give this thread its turn before a game and the encoder take every core. It must do little.
+fn hurry() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+}
+
 /// Replace a device that is lost, until `stop`. The encoder gets silence in the meantime. A device
 /// whose samples look different cannot go on in the same encoder run.
 #[allow(clippy::too_many_arguments)]
@@ -392,7 +400,10 @@ fn connect_device(
     } else {
         device.default_output_config().map_err(io::Error::other)?
     };
-    let config = native.config();
+    let mut config = native.config();
+    // The default is the smallest buffer there is, about two callbacks long. Anything that keeps
+    // the callback waiting for longer tears the sound. This does not delay it.
+    config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate / 5);
     let format = match native.sample_format() {
         cpal::SampleFormat::F32 => "f32le",
         cpal::SampleFormat::I16 => "s16le",
@@ -415,6 +426,7 @@ fn connect_device(
     let (send_error, lost) = mpsc::sync_channel(1);
     let stream_error = send_error.clone();
     let capture_mute = mute.filter(|_| microphone);
+    let mut hurried = false;
     let mut quiet_until = None;
     let device_clock = device_clock()?;
     let mut sample_clock = SampleClock::new(rate, DEVICE_JITTER);
@@ -426,6 +438,9 @@ fn connect_device(
             config,
             native.sample_format(),
             move |data, info| {
+                if !std::mem::replace(&mut hurried, true) {
+                    hurry();
+                }
                 // Windows stamps each block with the moment its first sample was played or
                 // heard. The callback's own time is of no use: it is the age of the device's
                 // position, not the present.
@@ -440,11 +455,11 @@ fn connect_device(
                     let length = Duration::from_secs_f64(frames as f64 / f64::from(rate));
                     let now = Instant::now();
                     let arrival = now.checked_sub(length).unwrap_or(now);
-                    let time = device_clock.instant(captured, arrival);
+                    let heard = device_clock.instant(captured, arrival);
                     let time = if capture_xrun.swap(false, Ordering::Relaxed) {
-                        sample_clock.stamp_after_xrun(time, frames)
+                        sample_clock.stamp_after_xrun(heard, frames)
                     } else {
-                        sample_clock.stamp(time, frames)
+                        sample_clock.stamp(heard, frames)
                     };
                     let mut data_bytes = bytes.to_vec();
                     if data.sample_format() == cpal::SampleFormat::I24 {
@@ -455,7 +470,7 @@ fn connect_device(
                         }
                     }
                     if let Some(mute) = &capture_mute {
-                        mute.capture(&mut data_bytes, &mut quiet_until);
+                        mute.capture(&mut data_bytes, &mut quiet_until, heard);
                     }
                     let packet = Packet {
                         time,
