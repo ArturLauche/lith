@@ -1,9 +1,10 @@
 # Changelog
 
-## 0.1.0-alpha.1 (not released yet)
+## 0.1.0-alpha.1 (30 December 2026)
 
 ### Added
 
+- Lith adds itself to the application menu on Linux and the Start menu on Windows when it first runs. Delete the entry and it stays away; move Lith and the entry follows.
 - Lith has its logo: in the sidebar, as the icon of the program, its window and its entry in application menus on Linux and Windows, and in the tray on Linux, with a dot while instant replay is on and a triangle for a problem.
 - Lith is licensed under the GNU General Public License, version 3 or later.
 - New interface: one panel for the recorder with a line that fills as footage is ready, large clip pictures with actions on hover, game filters, favorites, selecting several clips, and dark and light themes in ivory and grey.
