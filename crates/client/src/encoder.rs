@@ -155,13 +155,30 @@ pub fn detect(mode: &str) -> io::Result<(String, Vec<String>)> {
     }
 }
 
+/// Graphics cards encode H.264 only up to this many pixels on each side.
+const LARGEST: u32 = 4096;
+
 /// Video arguments for RGB screen frames, converted to BT.709 because players read HD that way.
 /// VAAPI converts on the GPU when the driver can; doing it in software costs most of a core.
-pub fn capture_video_args(encoder_args: &[String], size: Option<(u32, u32)>) -> Vec<String> {
+/// With `fit` the picture is made small enough for graphics cards, if it is not already.
+pub fn capture_video_args(
+    encoder_args: &[String],
+    size: Option<(u32, u32)>,
+    fit: bool,
+) -> Vec<String> {
     let (width, height) = size.map_or_else(
-        || ("trunc(iw/2)*2".into(), "trunc(ih/2)*2".into()),
+        || ("iw".to_owned(), "ih".to_owned()),
         |(width, height)| (width.to_string(), height.to_string()),
     );
+    let [width, height] = [&width, &height].map(|side| {
+        // Multiplied first, so that whole numbers stay exact.
+        let side = if fit {
+            format!("min({side}\\,{side}*{LARGEST}/max({width}\\,{height}))")
+        } else {
+            side.clone()
+        };
+        format!("trunc({side}/2)*2")
+    });
     let colour = "out_color_matrix=bt709:out_range=tv";
     let gpu = format!("hwupload,scale_vaapi=w={width}:h={height}:format=nv12:{colour}");
     let device = encoder_args
@@ -230,4 +247,51 @@ pub fn configure_video_args(encoder_args: &[String], filter: Option<&str>) -> Ve
         args.extend(["-pix_fmt".to_owned(), "yuv420p".to_owned()]);
     }
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_screens_are_made_to_fit_graphics_cards() {
+        let software = ["-c:v".to_owned(), "libx264".to_owned()];
+        let encoded = |screen: &str, size, fit| {
+            let mut command = crate::platform::tool("ffmpeg");
+            command
+                .args(["-v", "info", "-f", "lavfi", "-i"])
+                .arg(format!("color=s={screen}:r=1"))
+                .args(["-frames:v", "1"])
+                .args(capture_video_args(&software, size, fit))
+                .args(["-preset", "ultrafast", "-f", "null", "-"]);
+            let output = command.output().unwrap();
+            let words = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "{words}");
+            let video = words.lines().rfind(|line| line.contains("Video:")).unwrap();
+            video
+                .split([' ', ','])
+                .find(|word| {
+                    word.split_once('x')
+                        .is_some_and(|(w, h)| w.parse::<u32>().is_ok() && h.parse::<u32>().is_ok())
+                })
+                .unwrap()
+                .to_owned()
+        };
+        for (screen, size, fit, expected) in [
+            ("5120x1440", None, true, "4096x1152"),
+            ("7680x4320", None, true, "4096x2304"),
+            ("2160x5120", None, true, "1728x4096"),
+            ("5120x1440", Some((5120, 1440)), true, "4096x1152"),
+            ("3840x2160", None, true, "3840x2160"),
+            ("1367x769", None, true, "1366x768"),
+            ("5120x1440", Some((1920, 540)), true, "1920x540"),
+            ("5120x1440", None, false, "5120x1440"),
+        ] {
+            assert_eq!(
+                encoded(screen, size, fit),
+                expected,
+                "{screen} {size:?} {fit}"
+            );
+        }
+    }
 }

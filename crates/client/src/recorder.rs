@@ -1313,7 +1313,9 @@ fn writer(
 ) -> io::Result<()> {
     let size = settings.width.zip(settings.height);
     let (mut selected, args) = crate::encoder::detect(&settings.encoder)?;
-    let mut args = crate::encoder::capture_video_args(&args, size);
+    // Kept after a change to the processor, because footage of two sizes cannot be joined.
+    let fit = selected != "Software";
+    let mut args = crate::encoder::capture_video_args(&args, size, fit);
     let mut video = Video::default();
     let mut restarts = std::collections::VecDeque::new();
     let mut series = 0;
@@ -1368,7 +1370,7 @@ fn writer(
                 if settings.encoder == "Auto" && selected != "Software" {
                     let (software, software_args) = crate::encoder::detect("Software")?;
                     selected = software;
-                    args = crate::encoder::capture_video_args(&software_args, size);
+                    args = crate::encoder::capture_video_args(&software_args, size, fit);
                 }
                 Some(error.to_string())
             }
