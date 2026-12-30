@@ -1193,18 +1193,8 @@ impl AudioInputs {
         }
     }
 
-    /// Report source changes. Returns a reason when the inputs must be reopened.
-    fn poll(&mut self, shared: &Shared) -> Option<String> {
-        // A Windows endpoint cannot be reopened in place; a new run picks the current device.
-        #[cfg(windows)]
-        let _ = shared;
-        #[cfg(windows)]
-        for input in [&self.desktop, &self.microphone].into_iter().flatten() {
-            if let Some(error) = input.error() {
-                return Some(error);
-            }
-        }
-        #[cfg(unix)]
+    /// Report source changes. Returns why the inputs must be reopened, if they must.
+    fn poll(&mut self, shared: &Shared) -> Option<End> {
         for (input, name) in [
             (&self.desktop, "Desktop audio"),
             (&self.microphone, "Microphone"),
@@ -1215,7 +1205,6 @@ impl AudioInputs {
                 ));
             }
         }
-        #[cfg(unix)]
         if let Some(input) = &self.microphone {
             shared.microphone_mute.set_available(input.connected());
         }
@@ -1231,6 +1220,15 @@ impl AudioInputs {
                 }) {
                     *current = None;
                 }
+            }
+        }
+        #[cfg(windows)]
+        for input in [&self.desktop, &self.microphone].into_iter().flatten() {
+            if let Some(failure) = input.failure() {
+                return Some(End::Interrupted(failure));
+            }
+            if input.needs_reopening() {
+                return Some(End::SoundChanged("another sound device is used now".into()));
             }
         }
         None
@@ -1294,6 +1292,10 @@ enum End {
     FormatChanged,
     /// The encoder may be healthy, but its timeline cannot continue.
     Interrupted(String),
+    /// Sound goes on with other settings. This is no fault of the encoder, however often it is.
+    // Linux converts every source to one format, so only Windows needs this.
+    #[cfg_attr(unix, allow(dead_code))]
+    SoundChanged(String),
     EncoderFailed(io::Error),
 }
 
@@ -1353,6 +1355,12 @@ fn writer(
                 series += 1;
                 *shared.warning.lock().unwrap() =
                     Some("Capture size changed; new replays start from here.".into());
+                None
+            }
+            End::SoundChanged(reason) => {
+                eprintln!("Lith: restarting encoder: {reason}");
+                *shared.warning.lock().unwrap() =
+                    Some(format!("Recording resumed after an interruption: {reason}"));
                 None
             }
             End::Interrupted(reason) => Some(reason),
@@ -1441,8 +1449,8 @@ fn record(
         if stop.load(Ordering::Relaxed) {
             break End::Stopped;
         }
-        if let Some(reason) = inputs.poll(shared) {
-            break End::Interrupted(reason);
+        if let Some(end) = inputs.poll(shared) {
+            break end;
         }
         // Slots to fill with the previous frame, then the new frame if there is one.
         let (repeats, frame) = match receiver.recv_timeout(Duration::from_millis(50)) {

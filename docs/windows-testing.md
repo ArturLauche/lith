@@ -63,10 +63,11 @@ Test PC: Ryzen 5 5600, Radeon RX 9060 XT.
 
 ### Device change while recording
 
-Set **Speakers or headphones** to **Default playback device** and the microphone to **Default microphone**. Leave more than 20 seconds between changes: several in one minute stop the recorder on purpose.
+Set **Speakers or headphones** to **Default playback device** and the microphone to **Default microphone**.
 
-- [ ] With replay on, switch the default output in Windows (speakers to headphones). Play music for 20 seconds and save. **Expected:** replay stays on, Lith reports that recording resumed, and the new device's sound is in the clip.
+- [ ] With replay on, switch the default output in Windows (speakers to headphones). Play music for 20 seconds and save. **Expected:** replay stays on, Lith says that the sound was interrupted, and the new device's sound is in the clip.
 - [ ] Unplug and replug the microphone. Talk for 20 seconds and save. **Expected:** replay stays on and the voice is back.
+- [ ] Unplug and replug it five times within a minute, then save. **Expected:** replay stays on, and the clip also has footage from before.
 
 ### Continuous recording
 

@@ -67,6 +67,7 @@
 - Renaming a clip could leave its Studio edits under the old name.
 - An older autosave could overwrite newer Studio edits, and a failed one counted as saved.
 - Pictures with `%` in their name did not open in Studio.
+- On Windows, a microphone or playback device that was unplugged stayed silent after it came back, and four such changes within a minute ended the recording. It now goes on with silence and uses the device again.
 - On Windows, two copies of Lith could run at once. A second one now shows a message.
 - The first seconds of a continuous recording could be missing if a replay was being saved when it began.
 - On Linux, a sound source that hung made clips silent without a word. It is now started again.
