@@ -611,6 +611,12 @@ impl App {
             min_size: Some(Size::new(640.0, 480.0)),
             // Closing hides Lith in the tray, so `CloseRequested` decides.
             exit_on_close_request: false,
+            // The desktop finds the name and the icon of a window through this.
+            #[cfg(target_os = "linux")]
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "org.lith.Client".into(),
+                ..Default::default()
+            },
             ..Default::default()
         });
         self.window_id = Some(id);
@@ -634,8 +640,10 @@ impl App {
                 })
             }),
         );
-        #[cfg(not(target_os = "linux"))]
-        let open = open.discard();
+        #[cfg(windows)]
+        let open = open
+            .discard()
+            .chain(window::run(id, |window| crate::platform::set_window_icon(window)).discard());
         open
     }
 
@@ -1780,13 +1788,7 @@ impl App {
 
     fn sidebar(&self) -> Element<'_, Message> {
         let narrow = self.narrow();
-        let mark = container(style::icon(style::LOGO, 24.0, style::on_container))
-            .center(NAV_ITEM)
-            .style(|theme| style::filled_shape(style::container_color(theme), 16.0));
-        let mut logo = row![mark].spacing(12).align_y(Alignment::Center);
-        if !narrow {
-            logo = logo.push(text("lith").size(27).font(style::STRONG));
-        }
+        let logo = style::logo(NAV_ITEM, !narrow);
         let items = column![
             self.nav_item("Overview", style::OVERVIEW, Tab::Overview, "1"),
             self.nav_item("Clips", style::CLIPS, Tab::Clips, "2"),

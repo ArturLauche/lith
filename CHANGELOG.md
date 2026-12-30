@@ -1,9 +1,11 @@
 # Changelog
 
-## 0.1.0-alpha.1 (not released yet)
+## 0.1.0-alpha.1 (31 December 2026)
 
 ### Added
 
+- Lith adds itself to the application menu on Linux and the Start menu on Windows when it first runs. Delete the entry and it stays away; move Lith and the entry follows.
+- Lith has its logo: in the sidebar, as the icon of the program, its window and its entry in application menus on Linux and Windows, and in the tray on Linux, with a dot while instant replay is on and a triangle for a problem.
 - Lith is licensed under the GNU General Public License, version 3 or later.
 - New interface: one panel for the recorder with a line that fills as footage is ready, large clip pictures with actions on hover, game filters, favorites, selecting several clips, and dark and light themes in ivory and grey.
 - Studio is a timeline with film, a waveform for each sound track, text, pictures and music. Everything is edited by dragging, saved automatically and can be undone, and exports show their progress.
@@ -72,6 +74,7 @@
 - Long recordings had a short hole or a cut in their sound every few minutes, because no sound device keeps time exactly like the computer. Sound now stays within about 10 ms without them.
 - A full disk could cost the whole replay, although its footage was still there. It is kept now, and Lith says that the disk is full.
 - A recording could not be recovered after a power cut if its last pieces were empty, and long recordings could not be joined on slow disks.
+- Turning replay on and cancelling at once could delete the footage that was kept from before.
 - Clips are written to the disk completely before the recording they were made from is deleted.
 - A new clip folder is used at once, and one that was removed is made again. Before, saves failed until replay was turned off and on.
 - Saving a replay that filled its 512 MB failed now and then, and stopping a recording could cut off its last second.
