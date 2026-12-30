@@ -7,10 +7,10 @@ $place = Join-Path ([System.IO.Path]::GetTempPath()) "Lith tést $([guid]::NewGu
 Expand-Archive -LiteralPath $Archive -DestinationPath $place
 $folder = Join-Path $place 'Lith'
 foreach ($file in 'lith-client.exe', 'LICENSE', 'THIRD-PARTY-LICENSES.txt', 'OFL.txt', 'README.md', 'ffmpeg/ffmpeg.exe',
-    'ffmpeg/ffprobe.exe', 'ffmpeg/LICENSE', 'ffmpeg/README.txt', 'ffmpeg/NOTICE.txt') {
+    'ffmpeg/ffprobe.exe', 'ffmpeg/LICENSE.txt', 'ffmpeg/LIBRARY-LICENSES.txt', 'ffmpeg/NOTICE.txt') {
     if (-not (Test-Path -LiteralPath (Join-Path $folder $file))) { throw "The ZIP has no $file" }
 }
-if ((Get-Content -Raw -LiteralPath (Join-Path $folder 'ffmpeg/NOTICE.txt')) -match '@[A-Z]+@') {
+if ((Get-Content -Raw -LiteralPath (Join-Path $folder 'ffmpeg/NOTICE.txt')) -match '@[A-Z0-9_]+@') {
     throw 'NOTICE.txt has an empty value'
 }
 

@@ -16,7 +16,7 @@
 - Alt+F9 turns instant replay on or off from anywhere, and `lith-client toggle` does the same. Both shortcuts work as long as Lith runs, and Settings shows what the desktop really assigned.
 - After replay is turned off, its footage can still be saved for a minute. Turning it on again within that time continues the same footage. The time can be changed.
 - Every button and switch can be reached with Tab and used with Enter or Space.
-- The Windows package brings FFmpeg along, so nothing has to be installed.
+- The Windows package brings FFmpeg along, so nothing has to be installed. Its complete source is kept with each release.
 - Diagnostics counts gaps in sound, lost blocks and interruptions by the sound device, and shows how long the last save took. `lith-client --check` says which FFmpeg is used and whether it works.
 - A failure sound when recording cannot start or stops by itself, if alert sounds are on.
 - On Windows, Lith's own crashes are written to `crash.log`, and `ffmpeg.log` keeps its messages across encoder restarts.

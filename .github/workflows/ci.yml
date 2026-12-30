@@ -42,13 +42,10 @@ jobs:
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - run: choco install ffmpeg --yes --no-progress
-      - name: Check media tools on PATH
-        run: |
-          Get-Command ffmpeg, ffprobe -ErrorAction Stop
-          if (-not (ffmpeg -hide_banner -encoders | Select-String -Quiet 'libx264')) {
-            throw 'FFmpeg needs libx264 for the recorder regression tests.'
-          }
+      # The tests run with the FFmpeg that is shipped, not with another one.
+      - run: |
+          ./packaging/fetch-ffmpeg.ps1 -Destination target/ffmpeg-for-tests
+          (Resolve-Path target/ffmpeg-for-tests).Path >> $env:GITHUB_PATH
       - run: rustup component add clippy rustfmt
       - run: cargo fmt --all -- --check
       - run: cargo check --locked --workspace --all-targets
@@ -91,14 +88,16 @@ jobs:
           merge-multiple: true
       - name: Attach source archives
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git archive --format=tar.gz --prefix="lith-$GITHUB_REF_NAME/" "$GITHUB_SHA" > "dist/lith-source-$GITHUB_REF_NAME.tar.gz"
-          sources=$(find packaging/ffmpeg-source -type f ! -name README.txt -print -quit)
-          if [ -z "$sources" ]; then
-            echo 'Add the matching FFmpeg source bundle and build files under packaging/ffmpeg-source before making a release.' >&2
-            exit 1
-          fi
-          tar -czf "dist/ffmpeg-corresponding-source-$GITHUB_REF_NAME.tar.gz" -C packaging ffmpeg-source
+          # Kept in this repository, because the builder deletes old builds.
+          . packaging/ffmpeg.env
+          gh release download "$SOURCE_RELEASE" --dir dist --pattern "$NAME-source.tar.*"
+          sums=$PWD/packaging/ffmpeg-source/SHA256SUMS
+          grep -qF "$NAME-source.tar.00" "$sums"
+          (cd dist && sha256sum --check --strict "$sums")
       - name: Create draft prerelease
         env:
           GH_TOKEN: ${{ github.token }}

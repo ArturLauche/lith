@@ -2,6 +2,9 @@ name: FFmpeg source
 # Run once for each FFmpeg that Lith ships. The result is kept with the release, see docs/releasing.md.
 on:
   workflow_dispatch:
+    inputs:
+      run:
+        description: Number of the run whose source is to be kept in a draft release
   pull_request:
     paths:
       - packaging/ffmpeg.env
@@ -11,6 +14,7 @@ permissions:
   contents: read
 jobs:
   collect:
+    if: ${{ !inputs.run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -40,3 +44,28 @@ jobs:
             ${{ runner.temp }}/ffmpeg-source/MANIFEST.tsv
             ${{ runner.temp }}/ffmpeg-source/SHA256SUMS
           if-no-files-found: error
+
+  # Started by hand. A draft release is visible to nobody else and does not expire.
+  keep:
+    if: ${{ inputs.run }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ inputs.run }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - run: |
+          . packaging/ffmpeg.env
+          gh run download "$RUN" --name ffmpeg-source --dir "$RUNNER_TEMP/keep"
+          cd "$RUNNER_TEMP/keep"
+          # It has to be the source of the build that is pinned now.
+          cat "$NAME"-source.tar.* | tar -xOf - ffmpeg-source/ffmpeg.env > ../collected.env
+          grep -qx "NAME=$NAME" ../collected.env
+          sha256sum "$NAME"-source.tar.* | tee ../SHA256SUMS
+          gh release download "$RELEASE" --repo BtbN/FFmpeg-Builds --pattern "$NAME.zip"
+          echo "$SHA256  $NAME.zip" | sha256sum --check --strict
+          gh release create "$SOURCE_RELEASE" --repo "$GITHUB_REPOSITORY" --draft --title "Source of $NAME" \
+            --notes "Kept for Lith's releases. Do not publish or delete it." -- *
