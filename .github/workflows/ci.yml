@@ -28,6 +28,7 @@ jobs:
           ldd target/release/lith-client
       - run: packaging/package-linux.sh
       - run: packaging/test-linux.sh
+      - run: packaging/test-ffmpeg-source.sh
       - run: cd target && sha256sum lith-linux-*.tar.gz > SHA256SUMS-linux.txt
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
@@ -66,8 +67,12 @@ jobs:
             target/lith-windows-x64.zip
             target/SHA256SUMS-windows.txt
 
+  # A tag makes a draft release. A pull request from a release/ branch goes through the same steps
+  # but the last, so that nothing about them is new when the tag is pushed.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') || (startsWith(github.head_ref, 'release/')
+      && github.event.pull_request.head.repo.full_name == github.repository)
     needs: [rust, windows]
     runs-on: ubuntu-24.04
     permissions:
@@ -75,6 +80,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Check tag version
+        if: github.ref_type == 'tag'
         shell: bash
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/client/Cargo.toml | head -n 1)
@@ -91,14 +97,28 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git archive --format=tar.gz --prefix="lith-$GITHUB_REF_NAME/" "$GITHUB_SHA" > "dist/lith-source-$GITHUB_REF_NAME.tar.gz"
-          # Kept in this repository, because the builder deletes old builds.
-          . packaging/ffmpeg.env
-          gh release download "$SOURCE_RELEASE" --dir dist --pattern "$NAME-source.tar.*"
-          sums=$PWD/packaging/ffmpeg-source/SHA256SUMS
-          grep -qF "$NAME-source.tar.00" "$sums"
-          (cd dist && sha256sum --check --strict "$sums")
+          name=${GITHUB_REF_NAME//\//-}
+          git archive --format=tar.gz --prefix="lith-$name/" HEAD > "dist/lith-source-$name.tar.gz"
+          packaging/fetch-ffmpeg-source.sh "$RUNNER_TEMP/ffmpeg"
+          mv "$RUNNER_TEMP"/ffmpeg/*-source.tar.* dist/
+      - name: Compare the packages with their checksums and their FFmpeg
+        shell: bash
+        run: |
+          cd dist
+          for sums in SHA256SUMS-*.txt; do tr -d '\r' < "$sums" | sha256sum --check --strict; done
+          mkdir "$RUNNER_TEMP/kept" "$RUNNER_TEMP/shipped"
+          unzip -qj "$RUNNER_TEMP"/ffmpeg/*.zip '*/bin/*' -d "$RUNNER_TEMP/kept"
+          # The archive was written on Windows, which unzip only mentions.
+          unzip -qj lith-windows-x64.zip '*ffmpeg*' -d "$RUNNER_TEMP/shipped" || [ $? -eq 1 ]
+          count=0
+          for file in "$RUNNER_TEMP"/shipped/*.exe "$RUNNER_TEMP"/shipped/*.dll; do
+            cmp "$file" "$RUNNER_TEMP/kept/$(basename "$file")"
+            count=$((count + 1))
+          done
+          test "$count" -eq 9
+          ls -l
       - name: Create draft prerelease
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" --draft --prerelease --verify-tag --title "$GITHUB_REF_NAME" --notes 'Draft prerelease. Review the attached archives and SHA-256 files before publishing.' dist/*
