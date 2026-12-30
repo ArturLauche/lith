@@ -1,21 +1,25 @@
 FFmpeg in this folder
 
 Lith runs ffmpeg.exe and ffprobe.exe as separate programs. They are not part of Lith and are not
-changed by it. You can replace them with another build.
+changed by it. You can replace them, and the .dll files they share, with another build.
 
-Version:   FFmpeg @VERSION@, "essentials" build by Gyan Doshi (https://www.gyan.dev/ffmpeg/builds/)
+Build:     @NAME@, by BtbN (https://github.com/BtbN/FFmpeg-Builds)
 From:      @ADDRESS@
-SHA-256:   @CHECKSUM@ (of that archive)
-Licence:   GNU General Public License, version 3. The full text is in LICENSE.
-Contents:  README.txt lists how it was built and every library in it, among them x264 and x265.
+SHA-256:   @SHA256@ (of that archive)
+Licence:   GNU General Public License, version 3. The full text is in LICENSE.txt.
+Libraries: Many are built in, among them x264 and x265. Their licences are in LIBRARY-LICENSES.txt.
+           The small runtime parts of the GCC compiler are covered by its Runtime Library Exception,
+           and Rust's standard library by the MIT and Apache 2.0 licences.
 
 Source code
 
-FFmpeg:    https://github.com/FFmpeg/FFmpeg/commit/@COMMIT@
-           https://ffmpeg.org/releases/ffmpeg-@VERSION@.tar.xz
-Libraries: https://www.gyan.dev/ffmpeg/builds/#libraries
+The complete source of this build, with every library and the build scripts, lies beside the
+download of Lith, at https://github.com/ariisadev/lith/releases. It is one archive in parts:
+@NAME@-source.tar.00 and following.
 
-Whoever gave you this copy of Lith has to make the source code of these programs available to you.
-If an address above no longer works, ask at https://github.com/ariisadev/lith/issues.
+FFmpeg:        https://github.com/FFmpeg/FFmpeg/commit/@FFMPEG_COMMIT@
+Build scripts: https://github.com/BtbN/FFmpeg-Builds/tree/@SCRIPTS_COMMIT@
+
+If you do not find it, ask at https://github.com/ariisadev/lith/issues.
 
 FFmpeg is a trademark of Fabrice Bellard. H.264 may be covered by patents in some countries.
