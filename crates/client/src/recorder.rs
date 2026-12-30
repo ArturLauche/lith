@@ -889,15 +889,16 @@ fn segment_number(name: &str) -> Option<u32> {
     name.strip_prefix("seg_")?.strip_suffix(".ts")?.parse().ok()
 }
 
+/// The number after the newest one. It does not wait for a save that is listing segments.
 fn next_segment(dir: &Path) -> io::Result<u32> {
     let mut latest = None;
     for entry in fs::read_dir(dir)? {
         latest = latest.max(entry?.file_name().to_str().and_then(segment_number));
     }
-    for (_, index) in segment_indexes(dir)? {
-        for (name, _) in index_rows(&index)? {
-            latest = latest.max(segment_number(&name));
-        }
+    let mut known = Known::new();
+    learn(dir, &mut known)?;
+    for (name, _) in known.values().flatten() {
+        latest = latest.max(segment_number(name));
     }
     latest.map_or(Ok(0), |number| {
         number.checked_add(1).ok_or_else(|| {
@@ -909,16 +910,20 @@ fn next_segment(dir: &Path) -> io::Result<u32> {
     })
 }
 
-/// Remove segments that a stopped encoder never finished.
-fn remove_unlisted_segments(dir: &Path, before: u32) -> io::Result<()> {
-    let mut listed = std::collections::HashSet::new();
-    for (_, index) in segment_indexes(dir)? {
-        listed.extend(
-            index_rows(&index)?
-                .into_iter()
-                .map(|(name, _)| dir.join(name)),
-        );
+/// Remove segments that a stopped encoder never finished. Nothing goes while an index is damaged,
+/// because it may be about a segment that is fine.
+fn remove_unlisted_segments(dir: &Path, known: &mut Known, before: u32) -> io::Result<()> {
+    if !learn(dir, known)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "A segment index was cut short",
+        ));
     }
+    let listed: std::collections::HashSet<_> = known
+        .values()
+        .flatten()
+        .map(|(name, _)| dir.join(name))
+        .collect();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let number = path
@@ -936,13 +941,45 @@ fn remove_unlisted_segments(dir: &Path, before: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// The finished segments of each index: name and seconds.
+type Known = std::collections::BTreeMap<PathBuf, Vec<(String, f64)>>;
+
+/// Read what is new in the indexes. FFmpeg writes one anew for each segment, and on a full disk
+/// that leaves an empty one or a part of it, although the segments are all there. So what it said
+/// before stays known. Returns whether every index is whole.
+fn learn(dir: &Path, known: &mut Known) -> io::Result<bool> {
+    let indexes = segment_indexes(dir)?;
+    known.retain(|index, _| indexes.iter().any(|(_, path)| path == index));
+    let mut whole = true;
+    for (_, index) in indexes {
+        let (rows, complete) = index_rows(&index)?;
+        let newest =
+            |rows: &[(String, f64)]| rows.last().and_then(|(name, _)| segment_number(name));
+        let before = known.entry(index).or_default();
+        let current = newest(&rows) >= newest(before);
+        whole &= complete && current;
+        if current {
+            *before = rows;
+        }
+    }
+    Ok(whole)
+}
+
 /// The newest `count` finished segments of the newest series that has any.
-fn completed_segments(dir: &Path, count: usize) -> io::Result<(u32, Vec<(PathBuf, f64)>)> {
+fn completed_segments(
+    dir: &Path,
+    known: &mut Known,
+    count: usize,
+) -> io::Result<(u32, Vec<(PathBuf, f64)>)> {
+    learn(dir, known)?;
     let indexes = segment_indexes(dir)?;
     for group in indexes.chunk_by(|a, b| a.0 == b.0).rev() {
         let mut files = Vec::new();
         for (_, index) in group {
-            files.extend(indexed_segments(dir, index)?);
+            files.extend(existing_segments(
+                dir,
+                known.get(index).into_iter().flatten(),
+            )?);
         }
         if !files.is_empty() {
             files.drain(..files.len().saturating_sub(count));
@@ -953,14 +990,13 @@ fn completed_segments(dir: &Path, count: usize) -> io::Result<(u32, Vec<(PathBuf
 }
 
 /// Every listed segment with its series and run, including files that were already pruned.
-fn all_segments(dir: &Path) -> io::Result<Vec<(u32, PathBuf, String, f64)>> {
+fn all_segments(dir: &Path, known: &mut Known) -> io::Result<Vec<(u32, PathBuf, String, f64)>> {
+    learn(dir, known)?;
     let mut segments = Vec::new();
     for (series, index) in segment_indexes(dir)? {
-        segments.extend(
-            index_rows(&index)?
-                .into_iter()
-                .map(|(name, duration)| (series, index.clone(), name, duration)),
-        );
+        for (name, duration) in known.get(&index).into_iter().flatten() {
+            segments.push((series, index.clone(), name.clone(), *duration));
+        }
     }
     Ok(segments)
 }
@@ -971,10 +1007,11 @@ fn is_segment_name(name: &str) -> bool {
         .is_some_and(|number| number.len() >= 9 && number.bytes().all(|c| c.is_ascii_digit()))
 }
 
-fn index_rows(index: &Path) -> io::Result<Vec<(String, f64)>> {
+/// The complete rows of an index, and whether it ends with one.
+fn index_rows(index: &Path) -> io::Result<(Vec<(String, f64)>, bool)> {
     let csv = match fs::read_to_string(index) {
         Ok(csv) => csv,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
     let mut files = Vec::new();
@@ -1002,23 +1039,30 @@ fn index_rows(index: &Path) -> io::Result<Vec<(String, f64)>> {
             .ok_or_else(invalid)?;
         let duration = end - start;
         if !duration.is_finite()
-            || duration <= 0.0
+            || duration < 0.0
             || fields.next().is_some()
             || !is_segment_name(name)
         {
             return Err(invalid());
         }
+        // FFmpeg lists an empty segment if it ends before its first picture.
+        if duration == 0.0 {
+            continue;
+        }
         files.push((name.to_owned(), duration));
     }
-    Ok(files)
+    Ok((files, csv.is_empty() || csv.ends_with('\n')))
 }
 
-fn indexed_segments(dir: &Path, index: &Path) -> io::Result<Vec<(PathBuf, f64)>> {
+fn existing_segments<'a>(
+    dir: &Path,
+    rows: impl Iterator<Item = &'a (String, f64)>,
+) -> io::Result<Vec<(PathBuf, f64)>> {
     let mut files = Vec::new();
-    for (name, duration) in index_rows(index)? {
-        let file = dir.join(&name);
+    for (name, duration) in rows {
+        let file = dir.join(name);
         match fs::metadata(&file) {
-            Ok(metadata) if metadata.len() > 0 => files.push((file, duration)),
+            Ok(metadata) if metadata.len() > 0 => files.push((file, *duration)),
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1238,7 +1282,9 @@ impl AudioInputs {
 /// Recorder state shared with the capture thread and the interface.
 #[derive(Clone)]
 struct Shared {
-    gate: Arc<Mutex<()>>,
+    fps: u32,
+    /// Held while segments are listed, copied or deleted.
+    gate: Arc<Mutex<Known>>,
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     /// Set once the last encoder has exited and its segments are final.
@@ -1251,6 +1297,28 @@ struct Shared {
     microphone_mute: Arc<MicrophoneMute>,
     sound: Arc<SoundHealth>,
     byte_limit: u64,
+}
+
+impl Shared {
+    /// Whether the finished segments in `dir` reach `moment`.
+    fn covers(&self, dir: &Path, moment: Instant) -> bool {
+        let timeline = self.report.lock().unwrap().timeline.clone();
+        let Some((index, origin)) = timeline else {
+            return false;
+        };
+        // The moment fell between two runs, so what is finished now is the closest footage.
+        if origin > moment {
+            return true;
+        }
+        // FFmpeg's index can end up to two frames after the segment's last picture.
+        let moment = moment + Duration::from_secs_f64(3.0 / f64::from(self.fps));
+        fs::read_to_string(dir.join(index))
+            .ok()
+            .and_then(|csv| csv.lines().last()?.rsplit(',').next()?.parse::<f64>().ok())
+            .is_some_and(|end| {
+                Duration::try_from_secs_f64(end).is_ok_and(|end| origin + end >= moment)
+            })
+    }
 }
 
 /// Where footage that was turned off continues.
@@ -1268,7 +1336,7 @@ pub struct Buffer {
     dir: PathBuf,
     settings: Settings,
     report: BufferReport,
-    gate: Arc<Mutex<()>>,
+    gate: Arc<Mutex<Known>>,
 }
 
 impl Drop for Buffer {
@@ -1605,21 +1673,34 @@ fn record(
     Ok(end)
 }
 
+/// Less than a few seconds of footage need.
+const NEARLY_FULL: u64 = 16 * 1024 * 1024;
+
 /// Delete old footage and say what is ready, on a thread that recording never waits for.
 fn keep_house(dir: &Path, segment_count: usize, shared: &Shared) -> io::Result<()> {
     let mut failures = 0;
     let mut cleaned_before = 0;
+    let mut told = false;
     loop {
         // Often enough that finished footage shows up soon after FFmpeg lists it.
         std::thread::sleep(Duration::from_millis(250));
-        let _lock = shared.gate.lock().unwrap();
+        let mut known = shared.gate.lock().unwrap();
         let done = shared.done.load(Ordering::Acquire);
         let before = if done {
             u32::MAX
         } else {
             shared.run_start.load(Ordering::Acquire)
         };
-        if before > cleaned_before && remove_unlisted_segments(dir, before).is_ok() {
+        // FFmpeg only fails now and then on a full disk, and nothing new arrives meanwhile.
+        let full = crate::platform::free_space(dir).is_some_and(|free| free < NEARLY_FULL);
+        if full && !std::mem::replace(&mut told, full) {
+            *shared.warning.lock().unwrap() = Some(format!(
+                "The disk with the replay buffer is full, so new footage may be missing. Free some space on {}",
+                dir.parent().unwrap_or(dir).display()
+            ));
+        }
+        told &= full;
+        if before > cleaned_before && remove_unlisted_segments(dir, &mut known, before).is_ok() {
             cleaned_before = before;
         }
         if done {
@@ -1640,7 +1721,7 @@ fn keep_house(dir: &Path, segment_count: usize, shared: &Shared) -> io::Result<(
             }
         }
         // An index that cannot be read now is no reason to stop recording either.
-        if let Ok((_, segments)) = completed_segments(dir, segment_count) {
+        if let Ok((_, segments)) = completed_segments(dir, &mut known, segment_count) {
             let seconds = segments.iter().map(|(_, duration)| duration).sum();
             shared.report.lock().unwrap().available_seconds = seconds;
         }
@@ -1754,11 +1835,12 @@ impl FfmpegRecorder {
         + Send
         + 'static,
     ) -> io::Result<Self> {
-        settings.validate()?;
-        fs::create_dir_all(&settings.output)?;
+        // Whoever has footage checks first: it would be lost if anything failed from here on.
         if let Some(buffer) = buffer {
             return Ok(Self::resume(settings, buffer, capture));
         }
+        settings.validate()?;
+        fs::create_dir_all(&settings.output)?;
         let dir = unique_buffer_dir(expected_bytes(&settings))?;
         Ok(Self::start_in(settings, dir, capture))
     }
@@ -1857,10 +1939,12 @@ impl FfmpegRecorder {
         + 'static,
         resumed: Option<Resumed>,
         report: BufferReport,
-        gate: Arc<Mutex<()>>,
+        gate: Arc<Mutex<Known>>,
     ) -> Self {
-        let free = crate::platform::free_space(&dir);
+        // Footage that is continued already uses some of what was free before.
+        let free = crate::platform::free_space(&dir).map(|free| free + report.bytes);
         let shared = Shared {
+            fps: settings.fps,
             gate,
             active: Arc::default(),
             stop: Arc::default(),
@@ -1973,22 +2057,13 @@ impl FfmpegRecorder {
 
     /// Whether finished segments already include everything shown at `moment`.
     fn covers(&self, moment: Instant) -> bool {
-        let timeline = self.shared.report.lock().unwrap().timeline.clone();
-        let Some((index, origin)) = timeline else {
-            return false;
-        };
-        // The moment fell between two runs, so what is finished now is the closest footage.
-        if origin > moment {
-            return true;
-        }
-        // FFmpeg's index can end up to two frames after the segment's last picture.
-        let moment = moment + Duration::from_secs_f64(3.0 / f64::from(self.settings.fps));
-        fs::read_to_string(self.dir.join(index))
-            .ok()
-            .and_then(|csv| csv.lines().last()?.rsplit(',').next()?.parse::<f64>().ok())
-            .is_some_and(|end| {
-                Duration::try_from_secs_f64(end).is_ok_and(|end| origin + end >= moment)
-            })
+        self.shared.covers(&self.dir, moment)
+    }
+
+    /// Where clips go from now on, also those of footage that exists already.
+    pub fn set_output(&mut self, settings: &Settings) {
+        self.settings.output = settings.output.clone();
+        self.settings.filename_prefix = settings.filename_prefix.clone();
     }
 
     /// Snapshot the replay once it includes `moment`, so a clip shows what prompted the save.
@@ -2006,8 +2081,21 @@ impl FfmpegRecorder {
     }
 
     fn snapshot(&self) -> io::Result<ClipSnapshot> {
-        let _lock = self.shared.gate.lock().unwrap();
-        let (series, files) = completed_segments(&self.dir, self.segment_count())?;
+        let mut known = self.shared.gate.lock().unwrap();
+        let (series, mut files) = completed_segments(&self.dir, &mut known, self.segment_count())?;
+        // Housekeeping may not have removed the oldest ones yet.
+        let mut bytes = 0u64;
+        let mut sizes = Vec::new();
+        for (file, _) in &files {
+            sizes.push(fs::metadata(file)?.len());
+            bytes += sizes[sizes.len() - 1];
+        }
+        let mut surplus = 0;
+        while bytes > BUFFER_BYTES && surplus + 1 < files.len() {
+            bytes -= sizes[surplus];
+            surplus += 1;
+        }
+        files.drain(..surplus);
         if files.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -2034,14 +2122,7 @@ impl FfmpegRecorder {
                 .unwrap_or_default(),
             copies: Vec::new(),
         };
-        let mut bytes = 0u64;
         for (index, (file, _)) in files.iter().enumerate() {
-            bytes = bytes.saturating_add(fs::metadata(file)?.len());
-            if bytes > BUFFER_BYTES {
-                return Err(io::Error::other(
-                    "Replay snapshot exceeds the buffer storage budget",
-                ));
-            }
             let destination = snapshot.dir.join(format!("{index:09}.ts"));
             if let Some(input) = crate::platform::snapshot_file(file, &destination)? {
                 snapshot.copies.push((input, destination));
@@ -2072,7 +2153,10 @@ impl FfmpegRecorder {
             if let Some(thread) = self.keeper.take() {
                 let _ = thread.join();
             }
-            if let Ok((_, segments)) = completed_segments(&self.dir, self.segment_count()) {
+            let mut known = self.shared.gate.lock().unwrap();
+            if let Ok((_, segments)) =
+                completed_segments(&self.dir, &mut known, self.segment_count())
+            {
                 self.shared.report.lock().unwrap().available_seconds =
                     segments.iter().map(|(_, duration)| duration).sum();
             }
@@ -2098,6 +2182,13 @@ impl FfmpegRecorder {
             report: self.shared.report.lock().unwrap().clone(),
             gate: self.shared.gate.clone(),
         })
+    }
+
+    /// Take the footage back from a recorder that was to continue it and is not needed after all.
+    pub fn take_back(&mut self, mut buffer: Buffer) {
+        self.dir = std::mem::take(&mut buffer.dir);
+        *self.shared.report.lock().unwrap() = buffer.report.clone();
+        self.handed_over = false;
     }
 
     /// Seconds of the replay that fit the storage at this quality.
@@ -2154,6 +2245,22 @@ fn run_export_tool(command: &mut tokio::process::Command, limit: Duration) -> io
         return Err(io::Error::other("FFmpeg clip export failed"));
     }
     String::from_utf8(output.stdout).map_err(io::Error::other)
+}
+
+fn probe_duration(segment: &Path) -> Option<f64> {
+    let mut command = crate::platform::background_tool("ffprobe");
+    command
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(segment);
+    let seconds = run_export_tool(&mut command, Duration::from_secs(10)).ok()?;
+    seconds.trim().parse().ok().filter(|seconds| *seconds > 0.0)
 }
 
 /// Codec type and packet count per stream.
@@ -2229,6 +2336,12 @@ impl Drop for Intermediates {
 }
 
 /// Join segments that sit directly in `snapshot` into one verified, newly named clip.
+/// How long FFmpeg may take to join this many bytes. A slow external disk that is read and written
+/// at once manages less than 10 MB/s, and a recording that times out would do so on every retry.
+fn export_limit(bytes: u64) -> Duration {
+    Duration::from_secs(60 + bytes / 5_000_000)
+}
+
 fn export_segments(
     snapshot: &Path,
     segments: &[(PathBuf, f64)],
@@ -2293,6 +2406,8 @@ fn export_segments(
             "Corrupt replay segment",
         ));
     }
+    // It may have been removed since recording began.
+    fs::create_dir_all(output_dir)?;
     let temp_dir = output_dir.join(format!(".lith-export-{}-{nonce}", std::process::id()));
     crate::platform::private_dir_builder().create(&temp_dir)?;
     let temp = temp_dir.join("clip.mp4");
@@ -2325,8 +2440,7 @@ fn export_segments(
                 if index == 0 { "default" } else { "0" }.into(),
             ]);
         }
-        // Assume at least 50 MB/s so long recordings get enough time.
-        let limit = Duration::from_secs(60 + total / 50_000_000);
+        let limit = export_limit(total);
         run_export_tool(command.arg(&temp), limit)?;
         // Concat can stop early and still succeed, so count packets independently of it.
         // The concat protocol opens every file at once, so stay well below the descriptor limit.
@@ -2364,6 +2478,8 @@ fn export_segments(
                 "Exported clip is incomplete; nothing was saved",
             ));
         }
+        // The pieces it was made of are deleted next, so it has to be on the disk by then.
+        fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -2371,7 +2487,11 @@ fn export_segments(
         for suffix in 0..1000 {
             let path = output_dir.join(format!("{prefix}-{timestamp}-{suffix}.mp4"));
             match crate::platform::publish(&temp, &path) {
-                Ok(()) => return Ok(path),
+                Ok(()) => {
+                    #[cfg(unix)]
+                    let _ = File::open(output_dir).and_then(|folder| folder.sync_all());
+                    return Ok(path);
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
@@ -2777,7 +2897,8 @@ pub(crate) mod tests {
         assert!(recorder.is_active());
         recorder.halt();
         assert_eq!(recorder.error.lock().unwrap().clone(), None);
-        let (_, segments) = completed_segments(&buffer.0, recorder.segment_count()).unwrap();
+        let (_, segments) =
+            completed_segments(&buffer.0, &mut Known::new(), recorder.segment_count()).unwrap();
         assert_decodes(&segments.last().unwrap().0);
     }
 
@@ -2872,7 +2993,7 @@ pub(crate) mod tests {
                 Ok(())
             });
         let encoder_index = buffer.0.join(segment_index(0, 0));
-        let listed = || index_rows(&encoder_index).unwrap();
+        let listed = || index_rows(&encoder_index).unwrap().0;
         wait_until("a finished segment", &recorder, || !listed().is_empty());
         // A segment that finishes after the press belongs to the recording, even if the recording
         // has to wait for a save before it can look.
@@ -2902,7 +3023,7 @@ pub(crate) mod tests {
             "a finished segment the collector has not seen",
             &recorder,
             || {
-                let Some((name, _)) = index_rows(&encoder_index).unwrap().pop() else {
+                let Some((name, _)) = index_rows(&encoder_index).unwrap().0.pop() else {
                     return false;
                 };
                 !staged.contains(&name) && fs::remove_file(buffer.0.join(name)).is_ok()
@@ -2936,6 +3057,7 @@ pub(crate) mod tests {
             fs::copy(entry.path(), orphan.join(entry.file_name())).unwrap();
         }
         fs::write(orphan.join("concat.txt"), b"keep").unwrap();
+        fs::write(orphan.join("seg_000009999.ts.part"), b"half").unwrap();
         // The same recording after a power cut that left its last segment incomplete.
         let damaged = output.0.join(".lith-recording-3-0");
         let staged = scratch_dir("damaged");
@@ -2949,6 +3071,7 @@ pub(crate) mod tests {
             .filter(|path| path.extension().is_some_and(|ext| ext == "ts"))
             .max()
             .unwrap();
+        let whole = fs::read(&last).unwrap();
         fs::write(&last, b"cut short").unwrap();
         let clips = recording.finish().unwrap();
         recorder.stop();
@@ -2988,6 +3111,57 @@ pub(crate) mod tests {
         let rescued = session::recover(&output.0, "lith").remove(0).unwrap();
         assert!(rescued.0.exists());
         assert_eq!(rescued.1, Some(damaged.clone()));
+        // Files that have their full length, but whose end never reached the disk.
+        for (folder, kept) in [(4, whole.len() / 376 * 188), (5, 0)] {
+            let mut bytes = whole.clone();
+            bytes[kept..].fill(0);
+            fs::write(&last, bytes).unwrap();
+            let folder = output.0.join(format!(".lith-recording-{folder}-0"));
+            crate::platform::private_dir_builder()
+                .create(&folder)
+                .unwrap();
+            for entry in fs::read_dir(&staged.0).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(entry.path(), folder.join(entry.file_name())).unwrap();
+            }
+            let rescued = session::recover(&output.0, "lith").remove(0).unwrap();
+            assert!(rescued.0.exists());
+            assert_eq!(rescued.1, Some(folder));
+        }
+        // The segments are whole, but the index is empty, short or gone.
+        fs::write(&last, &whole).unwrap();
+        let index = fs::read_to_string(staged.0.join("index.csv")).unwrap();
+        for text in [
+            Some(""),
+            index.find('\n').map(|end| &index[..end + 9]),
+            None,
+        ] {
+            let folder = output.0.join(".lith-recording-6-0");
+            crate::platform::private_dir_builder()
+                .create(&folder)
+                .unwrap();
+            for entry in fs::read_dir(&staged.0).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() != "concat.txt" {
+                    fs::copy(entry.path(), folder.join(entry.file_name())).unwrap();
+                }
+            }
+            match text {
+                Some(text) => fs::write(folder.join("index.csv"), text).unwrap(),
+                None => fs::remove_file(folder.join("index.csv")).unwrap(),
+            }
+            let (clip, damaged) = session::recover(&output.0, "lith").remove(0).unwrap();
+            let streams = stream_packets(
+                &mut tokio::process::Command::new("ffprobe"),
+                &clip,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            assert!(streams[0].1 >= 120, "{streams:?}");
+            assert_eq!(damaged, None);
+            assert!(!folder.exists());
+            fs::remove_file(clip).unwrap();
+        }
         assert!(session::recover(&output.0, "lith").is_empty());
         #[cfg(unix)]
         {
@@ -2997,8 +3171,8 @@ pub(crate) mod tests {
         }
         fs::remove_dir_all(&damaged).unwrap();
         fs::remove_file(rescued.0).unwrap();
-        // Working folders are gone, except where someone else's file was kept.
-        assert_eq!(fs::read_dir(&output.0).unwrap().count(), 3);
+        // Working folders are gone, except where someone else's file or damaged footage was kept.
+        assert_eq!(fs::read_dir(&output.0).unwrap().count(), 7);
         let kept = fs::read_dir(&orphan).unwrap().collect::<Vec<_>>();
         assert_eq!(kept.len(), 1);
         assert_eq!(fs::read(orphan.join("concat.txt")).unwrap(), b"keep");
@@ -3057,6 +3231,196 @@ pub(crate) mod tests {
             ..Settings::default()
         };
         FfmpegRecorder::start_in(settings, replay, counting_capture(0, Arc::default()))
+    }
+
+    #[test]
+    fn a_cancelled_resume_gives_the_footage_back() {
+        let root = scratch_dir("cancelled");
+        let mut kept = synthetic(&root.0);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while kept.report().available_seconds < 4.0 {
+            assert!(Instant::now() < deadline, "no footage");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let buffer = kept.hand_over().unwrap();
+        let settings = kept.settings.clone();
+        let mut resumed =
+            FfmpegRecorder::resume(settings, buffer, counting_capture(0, Arc::default()));
+        kept.take_back(resumed.hand_over().unwrap());
+        drop(resumed);
+        assert!(kept.report().available_seconds >= 4.0);
+        assert!(kept.snapshot().unwrap().save().unwrap().exists());
+        // It is deleted with its owner again, and can be continued again.
+        assert!(kept.hand_over().is_some());
+    }
+
+    #[test]
+    fn a_run_without_a_picture_does_not_spoil_the_footage_before_it() {
+        let dir = scratch_dir("no-picture");
+        fs::write(dir.0.join("seg_000000000.ts"), b"footage").unwrap();
+        fs::write(dir.0.join("seg_000000001.ts"), b"").unwrap();
+        fs::write(
+            dir.0.join(segment_index(0, 0)),
+            "seg_000000000.ts,0.000000,2.000000\n",
+        )
+        .unwrap();
+        // What FFmpeg 9.1 writes if its input is closed before the first picture.
+        fs::write(
+            dir.0.join(segment_index(0, 1)),
+            "seg_000000001.ts,0.000000,0.000000\n",
+        )
+        .unwrap();
+        assert_eq!(
+            completed_segments(&dir.0, &mut Known::new(), 9)
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
+        assert_eq!(next_segment(&dir.0).unwrap(), 2);
+    }
+
+    #[test]
+    fn an_index_that_a_full_disk_emptied_does_not_cost_the_footage() {
+        let dir = scratch_dir("emptied");
+        let index = dir.0.join(segment_index(0, 0));
+        let rows = ["seg_000000000.ts,0,2\n", "seg_000000001.ts,2,4\n"];
+        for row in rows {
+            fs::write(dir.0.join(row.split(',').next().unwrap()), b"footage").unwrap();
+        }
+        fs::write(&index, rows.concat()).unwrap();
+        let mut known = Known::new();
+        assert!(learn(&dir.0, &mut known).unwrap());
+        // A run that has written nothing yet has an empty index, too.
+        let next = dir.0.join(segment_index(0, 1));
+        fs::write(&next, b"").unwrap();
+        // Empty, cut short at the end of a row, and in the middle of one.
+        for damaged in [String::new(), rows[0].into(), rows.concat() + "seg_00"] {
+            fs::write(&index, damaged).unwrap();
+            assert!(!learn(&dir.0, &mut known).unwrap());
+            assert!(remove_unlisted_segments(&dir.0, &mut known, u32::MAX).is_err());
+            let (_, segments) = completed_segments(&dir.0, &mut known, 9).unwrap();
+            assert_eq!(segments.len(), 2);
+        }
+        // Nor is anything deleted if the first thing ever read is half of it.
+        assert!(remove_unlisted_segments(&dir.0, &mut Known::new(), u32::MAX).is_err());
+        // FFmpeg goes on. What it really left out is not footage.
+        fs::write(&index, rows.concat() + "seg_000000002.ts,4,6\n").unwrap();
+        for name in ["seg_000000002.ts", "seg_000000003.ts"] {
+            fs::write(dir.0.join(name), b"footage").unwrap();
+        }
+        remove_unlisted_segments(&dir.0, &mut known, u32::MAX).unwrap();
+        let (_, segments) = completed_segments(&dir.0, &mut known, 9).unwrap();
+        assert_eq!(segments.len(), 3);
+        assert!(!dir.0.join("seg_000000003.ts").exists());
+        fs::remove_file(&index).unwrap();
+        learn(&dir.0, &mut known).unwrap();
+        assert!(!known.contains_key(&index), "a removed one is forgotten");
+    }
+
+    /// `unshare -rm sh -c 'mount -t tmpfs -o size=24m none /mnt && LITH_SMALL_DISK=/mnt cargo test
+    /// full_disk -- --ignored'`
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "fills the disk that LITH_SMALL_DISK names"]
+    fn a_full_disk_does_not_cost_the_replay() {
+        let root = PathBuf::from(std::env::var_os("LITH_SMALL_DISK").unwrap());
+        let mut recorder = synthetic(&root);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while recorder.report().available_seconds < 6.0 {
+            assert!(Instant::now() < deadline, "no footage");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let filler = root.join("filler");
+        let mut file = File::create(&filler).unwrap();
+        while file.write_all(&[7; 4096]).is_ok() {}
+        // It may go on with what housekeeping frees, or give up. The footage must be there.
+        let filled = Instant::now();
+        let mut least = f64::MAX;
+        while filled.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(500));
+            least = least.min(recorder.report().available_seconds);
+        }
+        let warning = recorder.take_warning().unwrap();
+        assert!(warning.contains("full"), "{warning}");
+        recorder.halt();
+        drop(file);
+        fs::remove_file(&filler).unwrap();
+        let seconds = recorder.report().available_seconds;
+        eprintln!("{:?}, {seconds} s left", recorder.error.lock().unwrap());
+        assert!(seconds >= 4.0, "{seconds}");
+        assert!(recorder.snapshot().unwrap().save().unwrap().exists());
+    }
+
+    #[test]
+    fn joining_gets_time_for_slow_disks() {
+        // Three hours at 15 Mbit/s on a disk that copies 6 MB per second.
+        assert!(export_limit(20_000_000_000) > Duration::from_secs(20_000 / 6));
+        assert!(export_limit(0) >= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn clips_follow_a_new_folder_and_a_large_replay_can_be_saved() {
+        let root = scratch_dir("follow");
+        let mut recorder = synthetic(&root.0);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while recorder.report().available_seconds < 4.0 {
+            assert!(Instant::now() < deadline, "no footage");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        recorder.halt();
+        // The settings changed, and that folder was even removed again.
+        let settings = Settings {
+            output: root.0.join("new/clips"),
+            filename_prefix: "moved".into(),
+            ..Settings::default()
+        };
+        recorder.set_output(&settings);
+        let clip = recorder.snapshot().unwrap().save().unwrap();
+        assert!(clip.starts_with(&settings.output));
+        assert!(
+            clip.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("moved-")
+        );
+        // More than the limit, because housekeeping comes a moment later than the save.
+        let (_, segments) = completed_segments(&recorder.dir, &mut Known::new(), 99).unwrap();
+        let count = segments.len();
+        let first = fs::OpenOptions::new()
+            .write(true)
+            .open(&segments[0].0)
+            .unwrap();
+        first.set_len(BUFFER_BYTES).unwrap();
+        let snapshot = recorder.snapshot().unwrap();
+        assert_eq!(snapshot.segments.len(), count - 1);
+        assert!(snapshot.save().unwrap().exists());
+    }
+
+    #[test]
+    fn a_recording_reaches_the_moment_it_was_stopped() {
+        let root = scratch_dir("reach");
+        let mut recorder = synthetic(&root.0);
+        let ready = |more: f64| {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let before = recorder.report().available_seconds;
+            while recorder.report().available_seconds < before + more {
+                assert!(Instant::now() < deadline, "no footage");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        ready(2.0);
+        let recording = recorder.start_recording().unwrap();
+        ready(2.0);
+        // Shortly after a boundary the piece that is listed next ended before this.
+        let pressed = Instant::now() + Duration::from_millis(100);
+        std::thread::sleep(Duration::from_millis(100));
+        recording.finish().unwrap();
+        assert!(
+            recorder.covers(pressed),
+            "it ended without its last moments"
+        );
+        recorder.stop();
     }
 
     #[test]
@@ -3390,7 +3754,7 @@ pub(crate) mod tests {
         };
         let (video, audio) = (value("black_end:"), value("silence_start: "));
         recorder.halt();
-        let (_, segments) = completed_segments(&buffer.0, 100).unwrap();
+        let (_, segments) = completed_segments(&buffer.0, &mut Known::new(), 100).unwrap();
         let probe = Command::new("ffprobe")
             .args(["-v", "error", "-show_entries", "stream=duration"])
             .args(["-of", "csv=p=0"])
@@ -3524,7 +3888,8 @@ pub(crate) mod tests {
         assert!(available >= 58.0, "recording clock fell behind");
         assert!(accepted >= 3564, "too few frames accepted");
         assert!(drops * 100 <= accepted + drops, "over 1% queue drops");
-        let (_, segments) = completed_segments(&buffer.0, recorder.segment_count()).unwrap();
+        let (_, segments) =
+            completed_segments(&buffer.0, &mut Known::new(), recorder.segment_count()).unwrap();
         assert_decodes(&segments.last().unwrap().0);
     }
 
@@ -3583,9 +3948,9 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         let index = recorder.dir.join("segments-000000-000009.csv");
-        fs::write(&index, "seg_000000000.ts,2.0,2.0\n").unwrap();
-        let error = completed_segments(&recorder.dir, 10).unwrap_err();
-        assert!(error.to_string().ends_with("seg_000000000.ts,2.0,2.0"));
+        fs::write(&index, "seg_000000000.ts,2.0,1.0\n").unwrap();
+        let error = completed_segments(&recorder.dir, &mut Known::new(), 10).unwrap_err();
+        assert!(error.to_string().ends_with("seg_000000000.ts,2.0,1.0"));
         std::thread::sleep(Duration::from_millis(700));
         assert!(recorder.is_active());
         assert_eq!(recorder.error.lock().unwrap().clone(), None);
@@ -3629,9 +3994,9 @@ pub(crate) mod tests {
         assert_eq!(next_segment(&dir.0).unwrap(), 2);
 
         prune_segments(&dir.0, 2, 10).unwrap();
-        remove_unlisted_segments(&dir.0, 1).unwrap();
+        remove_unlisted_segments(&dir.0, &mut Known::new(), 1).unwrap();
         assert!(dir.0.join("seg_000000001.ts").exists());
-        remove_unlisted_segments(&dir.0, 2).unwrap();
+        remove_unlisted_segments(&dir.0, &mut Known::new(), 2).unwrap();
         assert_eq!(next_segment(&dir.0).unwrap(), 1);
     }
 
@@ -3932,7 +4297,7 @@ pub(crate) mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        let (_, segments) = completed_segments(&snapshot, 10).unwrap();
+        let (_, segments) = completed_segments(&snapshot, &mut Known::new(), 10).unwrap();
         assert_eq!(segments.len(), 2);
         let durations: Vec<f64> = segments.into_iter().map(|(_, duration)| duration).collect();
         assert_ne!(durations[0], 2.0);
