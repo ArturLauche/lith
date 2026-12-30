@@ -72,6 +72,7 @@
 - Long recordings had a short hole or a cut in their sound every few minutes, because no sound device keeps time exactly like the computer. Sound now stays within about 10 ms without them.
 - A recording that a crash interrupted is recovered as soon as Lith opens, not only when instant replay is turned on.
 - Screens wider than 4096 pixels, such as 5120×1440, could not be recorded with a graphics card, and **Automatic** used the processor, which was too slow for them. The picture is now made to fit.
+- Sound was thrown away when FFmpeg was held up for more than about 200 ms, which was heard as crackling while the PC was busy. It can now wait for two seconds.
 - On Windows, two copies of Lith could run at once. A second one now shows a message.
 - The first seconds of a continuous recording could be missing if a replay was being saved when it began.
 - On Linux, a sound source that hung made clips silent without a word. It is now started again.

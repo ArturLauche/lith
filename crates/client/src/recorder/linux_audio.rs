@@ -19,7 +19,8 @@ const CHANNELS: u16 = 2;
 const FRAMES: usize = RATE as usize / 50;
 const FRAME_BYTES: usize = CHANNELS as usize * 2;
 const BLOCK_BYTES: usize = FRAMES * FRAME_BYTES;
-const QUEUE: usize = 8;
+/// Two seconds of sound, as long as video may wait for an encoder that is held up.
+const QUEUE: usize = 100;
 const LEAD: Duration = Duration::from_millis(120);
 const RECONNECT: Duration = Duration::from_secs(1);
 /// Sources deliver samples even while nothing plays, so a pause this long is a fault.
@@ -649,6 +650,49 @@ mod tests {
             .count();
         eprintln!("{} samples, {jumps} discontinuities", samples.len());
         assert_eq!(jumps, 0);
+        drop(input);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_encoder_that_pauses_for_a_second_loses_no_sound() {
+        let root = root();
+        let health = Arc::new(SoundHealth::default());
+        let source = health.clone();
+        let mut input = AudioInput::from_reader(
+            "test",
+            &root,
+            MicrophoneMute::new(false),
+            Arc::default(),
+            Arc::default(),
+            health.clone(),
+            move |stop, packets, _| {
+                let mut time = Instant::now();
+                while !stop.load(Ordering::Relaxed) {
+                    let data = vec![42; BLOCK_BYTES];
+                    source.hand_on(&packets, Packet { time, data });
+                    time += Duration::from_millis(20);
+                    thread::sleep(time.saturating_duration_since(Instant::now()));
+                }
+            },
+        )
+        .unwrap();
+        let path = input.path.clone();
+        input.start(Instant::now() + Duration::from_millis(50));
+        let mut reader = File::open(path).unwrap();
+        let mut second = vec![0; RATE as usize * FRAME_BYTES];
+        reader.read_exact(&mut second).unwrap();
+        thread::sleep(Duration::from_secs(1));
+        for _ in 0..2 {
+            reader.read_exact(&mut second).unwrap();
+            assert!(
+                second.iter().all(|byte| *byte == 42),
+                "{:?}",
+                health.report()
+            );
+        }
+        let report = health.report();
+        assert_eq!((report.lost, report.gaps), (0, 0), "{report:?}");
         drop(input);
         fs::remove_dir_all(root).unwrap();
     }

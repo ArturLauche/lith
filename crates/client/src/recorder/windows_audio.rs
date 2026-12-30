@@ -30,7 +30,8 @@ use windows_sys::Win32::System::Pipes::{
 
 pub const DEFAULT: &str = "@DEFAULT_MONITOR@";
 pub const DEFAULT_MICROPHONE: &str = "@DEFAULT_SOURCE@";
-const QUEUE: usize = 32;
+/// Two seconds of the usual 10 ms blocks, as long as video may wait for an encoder that is held up.
+const QUEUE: usize = 200;
 /// Time between two attempts to connect to a device.
 const RETRY: Duration = Duration::from_millis(500);
 
@@ -674,6 +675,7 @@ mod tests {
 
     fn fake(
         devices: Arc<Mutex<Option<Fake>>>,
+        health: Arc<SoundHealth>,
         opened: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Connect {
         Box::new(move |packets| {
@@ -687,6 +689,7 @@ mod tests {
             let (gone, lost) = mpsc::sync_channel(1);
             let alive = Arc::new(());
             let (packets, held) = (packets.clone(), Arc::downgrade(&alive));
+            let health = health.clone();
             let (play, played) = mpsc::sync_channel(1);
             thread::spawn(move || {
                 if played.recv().is_err() {
@@ -699,7 +702,7 @@ mod tests {
                         return;
                     }
                     let data = vec![42; shape.rate as usize / 100 * shape.frame_bytes];
-                    let _ = packets.try_send(Packet { time: next, data });
+                    health.hand_on(&packets, Packet { time: next, data });
                     next += Duration::from_millis(10);
                     thread::sleep(next.saturating_duration_since(Instant::now()));
                 }
@@ -740,7 +743,7 @@ mod tests {
         })));
         let opened = Arc::default();
         let mut input = AudioInput::from_devices(
-            fake(devices.clone(), Arc::clone(&opened)),
+            fake(devices.clone(), Arc::default(), Arc::clone(&opened)),
             USUAL,
             None,
             Arc::default(),
@@ -790,6 +793,33 @@ mod tests {
     }
 
     #[test]
+    fn an_encoder_that_pauses_for_a_second_loses_no_sound() {
+        let health = Arc::new(SoundHealth::default());
+        let device = Fake {
+            shape: USUAL,
+            plugged: Arc::new(AtomicBool::new(true)),
+        };
+        let devices = Arc::new(Mutex::new(Some(device)));
+        let connect = fake(devices, health.clone(), Arc::default());
+        let mut input = AudioInput::from_devices(connect, USUAL, None, health.clone()).unwrap();
+        let mut reader = File::open(&input.path).unwrap();
+        input.start(Instant::now() + Duration::from_millis(50));
+        let mut second = vec![0; USUAL.rate as usize * USUAL.frame_bytes];
+        reader.read_exact(&mut second).unwrap();
+        thread::sleep(Duration::from_secs(1));
+        for _ in 0..2 {
+            reader.read_exact(&mut second).unwrap();
+            assert!(
+                second.iter().all(|byte| *byte == 42),
+                "{:?}",
+                health.report()
+            );
+        }
+        let report = health.report();
+        assert_eq!((report.lost, report.gaps), (0, 0), "{report:?}");
+    }
+
+    #[test]
     fn a_device_with_another_format_never_reaches_the_encoder() {
         let mono = Shape {
             channels: 1,
@@ -801,6 +831,7 @@ mod tests {
                 shape: mono,
                 plugged: Arc::new(AtomicBool::new(true)),
             }))),
+            Arc::default(),
             Arc::default(),
         );
         let (packets, input) = mpsc::sync_channel(QUEUE);
@@ -821,7 +852,7 @@ mod tests {
     fn a_device_that_is_missing_at_the_start_is_used_once_it_appears() {
         let devices = Arc::new(Mutex::new(None));
         let input = AudioInput::from_devices(
-            fake(devices.clone(), Arc::default()),
+            fake(devices.clone(), Arc::default(), Arc::default()),
             USUAL,
             None,
             Arc::default(),
