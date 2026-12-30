@@ -4,6 +4,7 @@
 
 ### Added
 
+- Lith has its logo: in the sidebar, as the icon of the program, its window and its entry in application menus on Linux and Windows, and in the tray on Linux, with a dot while instant replay is on and a triangle for a problem.
 - Lith is licensed under the GNU General Public License, version 3 or later.
 - New interface: one panel for the recorder with a line that fills as footage is ready, large clip pictures with actions on hover, game filters, favorites, selecting several clips, and dark and light themes in ivory and grey.
 - Studio is a timeline with film, a waveform for each sound track, text, pictures and music. Everything is edited by dragging, saved automatically and can be undone, and exports show their progress.
